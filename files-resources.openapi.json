@@ -1,0 +1,1006 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "org.example.files.resources",
+    "version": "1.0.0",
+    "description": "Files capability for same-organization applications (prds/files-capabilities.md). Browser modules call it with the member's own session through the Shell Gateway after a deliberate member action; it is authorized as the Files route permission org.example.files.workspace. Every response re-resolves the member's current access (owner, individual grant, or current group grant on the entry or a folder above it); withdrawn access fails the next request with 404 NOT_FOUND. Content moves through the browser in verified chunks of at most 4,128,768 bytes. There are no workload-to-workload calls, public links or background copies. Consumers store references, never names or content copies they did not receive deliberately."
+  },
+  "servers": [
+    {
+      "url": "/"
+    }
+  ],
+  "paths": {
+    "/api/v1/plugins/org.example.files/resources": {
+      "get": {
+        "operationId": "listResources",
+        "summary": "Browse for a picker: \"root\" is the member's own space, \"shared\" lists the top-level entries shared with the member, a folder identifier lists that folder. Folders first, then names, with keyset pages.",
+        "security": [
+          {
+            "platformDelegation": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "folder",
+                    "items",
+                    "nextCursor"
+                  ],
+                  "properties": {
+                    "folder": {
+                      "type": "object",
+                      "required": [
+                        "reference",
+                        "name",
+                        "access",
+                        "path"
+                      ],
+                      "properties": {
+                        "reference": {
+                          "oneOf": [
+                            {
+                              "$ref": "#/components/schemas/Reference"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "name": {
+                          "type": "string"
+                        },
+                        "access": {
+                          "enum": [
+                            "owner",
+                            "editor",
+                            "viewer"
+                          ]
+                        },
+                        "path": {
+                          "type": "array",
+                          "description": "Ancestors visible to the member (from the topmost shared folder for shared entries)",
+                          "items": {
+                            "type": "object",
+                            "required": [
+                              "id",
+                              "name"
+                            ],
+                            "properties": {
+                              "id": {
+                                "type": "string",
+                                "format": "uuid"
+                              },
+                              "name": {
+                                "type": "string"
+                              }
+                            }
+                          }
+                        }
+                      }
+                    },
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/Item"
+                      }
+                    },
+                    "nextCursor": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "parameters": [
+          {
+            "name": "parent",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "root",
+              "description": "\"root\", \"shared\" or a folder identifier"
+            }
+          },
+          {
+            "name": "kinds",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "pattern": "^(folder|file|link)(,(folder|file|link)){0,2}$"
+            },
+            "description": "Comma-separated kinds to include (default all)"
+          },
+          {
+            "name": "after",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 512
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 200,
+              "default": 100
+            }
+          }
+        ]
+      }
+    },
+    "/api/v1/plugins/org.example.files/resources/search": {
+      "get": {
+        "operationId": "searchResources",
+        "summary": "Case-insensitive name search across everything the member can read: their own entries and entries shared with them individually or through a current group, including entries inside shared folders. Access is resolved for every result.",
+        "security": [
+          {
+            "platformDelegation": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "items",
+                    "nextCursor"
+                  ],
+                  "properties": {
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/Item"
+                      }
+                    },
+                    "nextCursor": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "parameters": [
+          {
+            "name": "q",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            }
+          },
+          {
+            "name": "kinds",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "pattern": "^(folder|file|link)(,(folder|file|link)){0,2}$"
+            },
+            "description": "Comma-separated kinds to include (default all)"
+          },
+          {
+            "name": "after",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 512
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 200,
+              "default": 100
+            }
+          }
+        ]
+      }
+    },
+    "/api/v1/plugins/org.example.files/resources/resolve": {
+      "get": {
+        "operationId": "resolveResource",
+        "summary": "The entry when the member can currently read it (and the revision exists), otherwise 404 NOT_FOUND.",
+        "security": [
+          {
+            "platformDelegation": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Item"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "parameters": [
+          {
+            "name": "id",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "revision",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1
+            }
+          }
+        ]
+      }
+    },
+    "/api/v1/plugins/org.example.files/links": {
+      "post": {
+        "operationId": "createLink",
+        "summary": "Add a link to another application's resource in a folder the member can edit. Files stores only the reference and a display name; it never copies the resource. Links have no content and use no quota. Sharing the folder does not grant access to the target. NAME_TAKEN is avoided by numbering.",
+        "security": [
+          {
+            "platformDelegation": []
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Item"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "parent",
+                  "name",
+                  "target"
+                ],
+                "properties": {
+                  "parent": {
+                    "type": "string",
+                    "description": "\"root\" or a folder identifier"
+                  },
+                  "name": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 255
+                  },
+                  "target": {
+                    "$ref": "#/components/schemas/Reference"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/plugins/org.example.files/content/chunk": {
+      "get": {
+        "operationId": "downloadChunk",
+        "summary": "One verified chunk of a readable file (current or named revision) as base64 JSON. Links and folders are NOT_FOUND.",
+        "security": [
+          {
+            "platformDelegation": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Chunk"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "parameters": [
+          {
+            "name": "id",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "seq",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "revision",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1
+            }
+          }
+        ]
+      }
+    },
+    "/api/v1/plugins/org.example.files/archives": {
+      "post": {
+        "operationId": "createArchive",
+        "summary": "A bounded ZIP of a readable folder (stored entries; at most 10,000 entries and 2 GiB; links are omitted) that expires after one hour. ARCHIVE_TOO_LARGE, TOO_MANY_ARCHIVES.",
+        "security": [
+          {
+            "platformDelegation": []
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "id",
+                    "name",
+                    "size",
+                    "chunks",
+                    "entries"
+                  ],
+                  "properties": {
+                    "id": {
+                      "type": "string",
+                      "format": "uuid"
+                    },
+                    "name": {
+                      "type": "string"
+                    },
+                    "size": {
+                      "type": "integer"
+                    },
+                    "chunks": {
+                      "type": "integer"
+                    },
+                    "entries": {
+                      "type": "integer"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "id"
+                ],
+                "properties": {
+                  "id": {
+                    "type": "string",
+                    "format": "uuid"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/plugins/org.example.files/archive/chunk": {
+      "get": {
+        "operationId": "downloadArchiveChunk",
+        "summary": "One chunk of the member's archive as base64 JSON.",
+        "security": [
+          {
+            "platformDelegation": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Chunk"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "parameters": [
+          {
+            "name": "id",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "seq",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        ]
+      }
+    },
+    "/api/v1/plugins/org.example.files/uploads": {
+      "post": {
+        "operationId": "beginUpload",
+        "summary": "Start a resumable upload into a folder the member can edit (\"root\" is the member's own space), reserving quota on the folder owner. TOO_LARGE, QUOTA_EXCEEDED, TOO_MANY_UPLOADS, PERMISSION_DENIED.",
+        "security": [
+          {
+            "platformDelegation": []
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Upload"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "parent",
+                  "name",
+                  "size"
+                ],
+                "properties": {
+                  "parent": {
+                    "type": "string",
+                    "description": "\"root\" or a folder identifier"
+                  },
+                  "name": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 255
+                  },
+                  "size": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 1099511627776
+                  },
+                  "replace": {
+                    "type": "string",
+                    "format": "uuid",
+                    "description": "Upload the next revision of this file (editor or owner); charged to the file's owner"
+                  },
+                  "source": {
+                    "$ref": "#/components/schemas/Source"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/plugins/org.example.files/upload": {
+      "get": {
+        "operationId": "readUpload",
+        "summary": "Progress of the member's upload, for resumption after interruption.",
+        "security": [
+          {
+            "platformDelegation": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Upload"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "parameters": [
+          {
+            "name": "id",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ]
+      },
+      "put": {
+        "operationId": "uploadChunk",
+        "summary": "Store the next raw chunk. CHECKSUM_MISMATCH (422), OFFSET_MISMATCH (409, resume from received).",
+        "security": [
+          {
+            "platformDelegation": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "received"
+                  ],
+                  "properties": {
+                    "received": {
+                      "type": "integer"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "parameters": [
+          {
+            "name": "id",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "description": "Byte offset of this chunk: a multiple of 4,128,768 equal to the received count (a repeated identical chunk is acknowledged)"
+          },
+          {
+            "name": "sha256",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            "description": "Lower-case hex SHA-256 of this chunk"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/octet-stream": {
+              "schema": {
+                "type": "string",
+                "format": "binary",
+                "maxLength": 4128768
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "operationId": "cancelUpload",
+        "summary": "Discard an unfinished upload and release its reservation.",
+        "security": [
+          {
+            "platformDelegation": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "cancelled": {
+                      "const": true
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "parameters": [
+          {
+            "name": "id",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ]
+      }
+    },
+    "/api/v1/plugins/org.example.files/upload/complete": {
+      "post": {
+        "operationId": "completeUpload",
+        "summary": "Commit the received upload. A new file takes the next free numbered name in its folder; access is checked again. UPLOAD_INCOMPLETE.",
+        "security": [
+          {
+            "platformDelegation": []
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Item"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "parameters": [
+          {
+            "name": "id",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ]
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "platformDelegation": {
+        "type": "http",
+        "scheme": "bearer"
+      }
+    },
+    "responses": {
+      "Error": {
+        "description": "Versioned platform error",
+        "content": {
+          "application/json": {
+            "schema": {
+              "type": "object",
+              "required": [
+                "code",
+                "message",
+                "requestId"
+              ],
+              "properties": {
+                "code": {
+                  "type": "string"
+                },
+                "message": {
+                  "type": "string"
+                },
+                "requestId": {
+                  "type": "string",
+                  "format": "uuid"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "schemas": {
+      "Reference": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "provider",
+          "organization",
+          "id",
+          "revision"
+        ],
+        "description": "Identifies one resource owned by one application in one organization. Not a bearer token: resolving it always requires the member's current access through the provider.",
+        "properties": {
+          "provider": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9-]*(\\.[a-z][a-z0-9-]*){2,}$",
+            "maxLength": 128,
+            "description": "Plugin identifier of the owning application"
+          },
+          "organization": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "id": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9._:-]{1,128}$"
+          },
+          "revision": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1,
+            "description": "A specific revision, or null for the current one"
+          }
+        }
+      },
+      "Source": {
+        "type": [
+          "object",
+          "null"
+        ],
+        "additionalProperties": false,
+        "required": [
+          "provider",
+          "label"
+        ],
+        "description": "Display-only origin of an imported file. Never used for authorization.",
+        "properties": {
+          "provider": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9-]*(\\.[a-z][a-z0-9-]*){2,}$",
+            "maxLength": 128
+          },
+          "label": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          }
+        }
+      },
+      "Item": {
+        "type": "object",
+        "required": [
+          "reference",
+          "name",
+          "kind",
+          "contentType",
+          "size",
+          "revision",
+          "updatedAt",
+          "access",
+          "target",
+          "source"
+        ],
+        "properties": {
+          "reference": {
+            "$ref": "#/components/schemas/Reference"
+          },
+          "name": {
+            "type": "string",
+            "maxLength": 255
+          },
+          "kind": {
+            "enum": [
+              "folder",
+              "file",
+              "link"
+            ],
+            "description": "A link is a Files entry that refers to another application's resource"
+          },
+          "contentType": {
+            "type": "string",
+            "description": "Sniffed from content for files; empty for folders and links"
+          },
+          "size": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "revision": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "updatedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "access": {
+            "enum": [
+              "owner",
+              "editor",
+              "viewer"
+            ],
+            "description": "The member's effective Files access to this entry"
+          },
+          "target": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Reference"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Links only: the referenced resource. Opening it is authorized by the target application, not by Files."
+          },
+          "source": {
+            "$ref": "#/components/schemas/Source"
+          },
+          "location": {
+            "type": "string",
+            "description": "Search results only: the containing folder as the member sees it"
+          }
+        }
+      },
+      "Chunk": {
+        "type": "object",
+        "required": [
+          "seq",
+          "chunks",
+          "size",
+          "data"
+        ],
+        "properties": {
+          "seq": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "chunks": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "size": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "data": {
+            "type": "string",
+            "contentEncoding": "base64",
+            "description": "At most 4,128,768 bytes before encoding"
+          }
+        }
+      },
+      "Upload": {
+        "type": "object",
+        "required": [
+          "id",
+          "parent",
+          "name",
+          "size",
+          "received",
+          "chunkSize"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "parent": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
+          },
+          "name": {
+            "type": "string"
+          },
+          "size": {
+            "type": "integer"
+          },
+          "received": {
+            "type": "integer"
+          },
+          "chunkSize": {
+            "type": "integer",
+            "const": 4128768
+          }
+        }
+      }
+    }
+  }
+}

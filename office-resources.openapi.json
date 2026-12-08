@@ -1,0 +1,853 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Office resources (common interface)",
+    "version": "1.0.0",
+    "description": "Common interface implemented by each Office application under its own capability identifier: org.example.documents.resources, org.example.spreadsheets.resources and org.example.presentations.resources, each version 1.0.0 on the application's existing route and authorized by that route's permission. The Registry binds one provider per capability identifier, so the identifiers are application-specific while this document is byte-identical in every provider and consumer package. Each provider keeps its own data and authorization: every response re-resolves the member's current access to the specific resource under the provider's own sharing rules, and withdrawn access fails the next request with 404 NOT_FOUND. Resource state is never copied into a consumer. Import and export bytes move through the member's browser in SHA-256-verified chunks of at most 4,128,768 bytes; there are no workload-to-workload calls. Providers audit their own operations with identifiers only."
+  },
+  "servers": [
+    {
+      "url": "/api/v1/plugins/{plugin}",
+      "variables": {
+        "plugin": {
+          "default": "org.example.documents",
+          "enum": [
+            "org.example.documents",
+            "org.example.spreadsheets",
+            "org.example.presentations"
+          ]
+        }
+      }
+    }
+  ],
+  "paths": {
+    "/resources": {
+      "get": {
+        "operationId": "listOfficeResources",
+        "summary": "Resources the member can read in this application (owned and shared), most recently updated first; with q, a case-insensitive title search over the same authorized set.",
+        "security": [
+          {
+            "platformDelegation": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "items",
+                    "nextCursor"
+                  ],
+                  "properties": {
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/Resource"
+                      }
+                    },
+                    "nextCursor": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "parameters": [
+          {
+            "name": "q",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            }
+          },
+          {
+            "name": "after",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 512
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100,
+              "default": 50
+            }
+          }
+        ]
+      },
+      "post": {
+        "operationId": "createOfficeResource",
+        "summary": "Create a blank resource owned by the member. The consumer then opens it through the Shell.",
+        "security": [
+          {
+            "platformDelegation": []
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Resource"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "description": "Repeating the request with the same key and body returns the original result"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "title"
+                ],
+                "properties": {
+                  "title": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 255
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/resources/resolve": {
+      "get": {
+        "operationId": "resolveOfficeResource",
+        "summary": "The resource when the member can currently read it, otherwise 404 NOT_FOUND.",
+        "security": [
+          {
+            "platformDelegation": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Resource"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "parameters": [
+          {
+            "name": "id",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9._:-]{1,128}$"
+            }
+          }
+        ]
+      }
+    },
+    "/resources/formats": {
+      "get": {
+        "operationId": "officeFormats",
+        "summary": "Import and export formats this provider supports, with its per-format size limit. An empty list means the provider offers none; consumers hide the corresponding actions.",
+        "security": [
+          {
+            "platformDelegation": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "import",
+                    "export"
+                  ],
+                  "properties": {
+                    "import": {
+                      "type": "array",
+                      "maxItems": 32,
+                      "items": {
+                        "$ref": "#/components/schemas/Format"
+                      }
+                    },
+                    "export": {
+                      "type": "array",
+                      "maxItems": 32,
+                      "items": {
+                        "$ref": "#/components/schemas/Format"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/imports": {
+      "post": {
+        "operationId": "beginImport",
+        "summary": "Start a resumable import that becomes a new resource owned by the member. Refused before any bytes move when the format is unsupported (415 UNSUPPORTED_FORMAT) or the size exceeds the format limit (413 TOO_LARGE). At most 8 unfinished imports per member (429 TOO_MANY_TRANSFERS); unfinished imports expire after 24 hours.",
+        "security": [
+          {
+            "platformDelegation": []
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Transfer"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "description": "Repeating the request with the same key and body returns the original result"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "name",
+                  "size",
+                  "contentType"
+                ],
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 255,
+                    "description": "Source file name; its extension must match a supported format"
+                  },
+                  "size": {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  "contentType": {
+                    "type": "string",
+                    "maxLength": 255
+                  },
+                  "title": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 255,
+                    "description": "Defaults to the name without its extension"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/import": {
+      "get": {
+        "operationId": "readImport",
+        "summary": "Progress of the member's import, for resumption.",
+        "security": [
+          {
+            "platformDelegation": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Transfer"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "parameters": [
+          {
+            "name": "id",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ]
+      },
+      "put": {
+        "operationId": "importChunk",
+        "summary": "Store the next raw chunk. CHECKSUM_MISMATCH (422), OFFSET_MISMATCH (409, resume from received).",
+        "security": [
+          {
+            "platformDelegation": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "received"
+                  ],
+                  "properties": {
+                    "received": {
+                      "type": "integer"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "parameters": [
+          {
+            "name": "id",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "description": "Byte offset of this chunk: a multiple of 4,128,768 equal to the received count (a repeated identical chunk is acknowledged)"
+          },
+          {
+            "name": "sha256",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            "description": "Lower-case hex SHA-256 of this chunk"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/octet-stream": {
+              "schema": {
+                "type": "string",
+                "format": "binary",
+                "maxLength": 4128768
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "operationId": "cancelImport",
+        "summary": "Discard an unfinished import.",
+        "security": [
+          {
+            "platformDelegation": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "cancelled": {
+                      "const": true
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "parameters": [
+          {
+            "name": "id",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ]
+      }
+    },
+    "/import/complete": {
+      "post": {
+        "operationId": "completeImport",
+        "summary": "Convert the fully received bytes into a new native resource. UPLOAD_INCOMPLETE (409); IMPORT_FAILED (422) when the content is not a valid file of the declared format. A failed conversion creates nothing.",
+        "security": [
+          {
+            "platformDelegation": []
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Resource"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "parameters": [
+          {
+            "name": "id",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ]
+      }
+    },
+    "/exports": {
+      "post": {
+        "operationId": "createExport",
+        "summary": "Render a readable resource (current revision) into a supported export format as a temporary export owned by the member that expires after one hour. UNSUPPORTED_FORMAT (415), TOO_LARGE (413) when the rendering exceeds the format limit, TOO_MANY_TRANSFERS (429, at most 8 live exports per member).",
+        "security": [
+          {
+            "platformDelegation": []
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Export"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "id",
+                  "contentType"
+                ],
+                "properties": {
+                  "id": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9._:-]{1,128}$"
+                  },
+                  "contentType": {
+                    "type": "string",
+                    "maxLength": 255
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/export/chunk": {
+      "get": {
+        "operationId": "downloadExportChunk",
+        "summary": "One verified chunk of the member's export as base64 JSON. Access to the source resource is re-checked; withdrawn access fails with 404 NOT_FOUND.",
+        "security": [
+          {
+            "platformDelegation": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Chunk"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "parameters": [
+          {
+            "name": "id",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "seq",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        ]
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "platformDelegation": {
+        "type": "http",
+        "scheme": "bearer"
+      }
+    },
+    "responses": {
+      "Error": {
+        "description": "Versioned platform error",
+        "content": {
+          "application/json": {
+            "schema": {
+              "type": "object",
+              "required": [
+                "code",
+                "message",
+                "requestId"
+              ],
+              "properties": {
+                "code": {
+                  "type": "string"
+                },
+                "message": {
+                  "type": "string"
+                },
+                "requestId": {
+                  "type": "string",
+                  "format": "uuid"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "schemas": {
+      "Reference": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "provider",
+          "organization",
+          "id",
+          "revision"
+        ],
+        "description": "Identifies one resource owned by one application in one organization. Not a bearer token: resolving it always requires the member's current access through the provider.",
+        "properties": {
+          "provider": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9-]*(\\.[a-z][a-z0-9-]*){2,}$",
+            "maxLength": 128,
+            "description": "Plugin identifier of the owning application"
+          },
+          "organization": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "id": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9._:-]{1,128}$"
+          },
+          "revision": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1,
+            "description": "A specific revision, or null for the current one"
+          }
+        }
+      },
+      "Resource": {
+        "type": "object",
+        "required": [
+          "reference",
+          "title",
+          "kind",
+          "updatedAt",
+          "access",
+          "open"
+        ],
+        "properties": {
+          "reference": {
+            "$ref": "#/components/schemas/Reference"
+          },
+          "title": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 255
+          },
+          "kind": {
+            "enum": [
+              "document",
+              "spreadsheet",
+              "presentation"
+            ]
+          },
+          "updatedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "access": {
+            "enum": [
+              "owner",
+              "editor",
+              "commenter",
+              "viewer"
+            ],
+            "description": "The member's effective access in the provider"
+          },
+          "open": {
+            "type": "string",
+            "pattern": "^/[A-Za-z0-9._~!$&'()*+,;=:@%/?-]*$",
+            "maxLength": 512,
+            "description": "Application-relative workspace path. The member opens /apps/{organization}/{provider}{open}; the Shell authorizes and mounts the provider normally."
+          }
+        }
+      },
+      "Format": {
+        "type": "object",
+        "required": [
+          "contentType",
+          "extension",
+          "maxBytes"
+        ],
+        "properties": {
+          "contentType": {
+            "type": "string",
+            "maxLength": 255
+          },
+          "extension": {
+            "type": "string",
+            "pattern": "^\\.[a-z0-9]{1,10}$"
+          },
+          "maxBytes": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 1073741824
+          }
+        }
+      },
+      "Transfer": {
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "size",
+          "received",
+          "chunkSize",
+          "expiresAt"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "name": {
+            "type": "string"
+          },
+          "size": {
+            "type": "integer"
+          },
+          "received": {
+            "type": "integer"
+          },
+          "chunkSize": {
+            "type": "integer",
+            "const": 4128768
+          },
+          "expiresAt": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "Chunk": {
+        "type": "object",
+        "required": [
+          "seq",
+          "chunks",
+          "size",
+          "data"
+        ],
+        "properties": {
+          "seq": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "chunks": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "size": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "data": {
+            "type": "string",
+            "contentEncoding": "base64",
+            "description": "At most 4,128,768 bytes before encoding"
+          }
+        }
+      },
+      "Export": {
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "contentType",
+          "size",
+          "chunks",
+          "sha256",
+          "expiresAt"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "name": {
+            "type": "string",
+            "maxLength": 255,
+            "description": "Suggested file name with extension"
+          },
+          "contentType": {
+            "type": "string"
+          },
+          "size": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "chunks": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$",
+            "description": "SHA-256 of the complete export"
+          },
+          "expiresAt": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      }
+    }
+  }
+}

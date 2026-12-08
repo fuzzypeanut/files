@@ -1,0 +1,372 @@
+//! Chunked resumable uploads, quota reservations and streaming downloads (prds/files-native.md, transfer design).
+
+use std::sync::Arc;
+use axum::{body::{Body, Bytes}, extract::State, http::{HeaderMap, StatusCode, header}, response::{IntoResponse, Response}};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use serde::Deserialize;
+use serde_json::json;
+use sha2::{Digest, Sha256};
+use uuid::Uuid;
+use crate::{Query, App, Actor, Fault, INVALID, MISSING, QUOTA, Reply, actor, audit, body, created, nodes, ok, store::CHUNK};
+
+const MAX_FILE: i64 = 1 << 40;
+
+pub fn chunk_count(size: i64) -> i64 { (size + CHUNK as i64 - 1) / CHUNK as i64 }
+const MAX_ACTIVE_UPLOADS: i64 = 64;
+const CORRUPT: Fault = Fault(StatusCode::BAD_GATEWAY, "CONTENT_CORRUPT", "Stored content failed its integrity check.");
+
+/// Stored bytes (every retained revision's content, counted once), active reservations and the effective quota.
+pub async fn standing(conn: &mut sqlx::PgConnection, organization: &str, owner: Uuid, default: i64) -> Result<(i64, i64, i64), Fault> {
+    Ok(sqlx::query_as("SELECT (SELECT coalesce(sum(size),0)::int8 FROM blob WHERE organization=$1 AND owner=$2 AND state='ready' AND purpose='content'),
+            coalesce((SELECT reserved FROM usage WHERE organization=$1 AND owner=$2), 0),
+            coalesce((SELECT bytes FROM quota WHERE organization=$1 AND owner=$2), $3)")
+        .bind(organization).bind(owner).bind(default).fetch_one(&mut *conn).await?)
+}
+
+/// Reserve quota on `owner` for content about to be stored.
+pub async fn reserve(app: &App, organization: &str, owner: Uuid, bytes: i64) -> Result<(), Fault> {
+    let mut tx = app.db.begin().await?;
+    sqlx::query("INSERT INTO usage (organization,owner) VALUES ($1,$2) ON CONFLICT DO NOTHING")
+        .bind(organization).bind(owner).execute(&mut *tx).await?;
+    sqlx::query("SELECT 1 FROM usage WHERE organization=$1 AND owner=$2 FOR UPDATE").bind(organization).bind(owner).execute(&mut *tx).await?;
+    let (used, reserved, quota) = standing(&mut tx, organization, owner, app.quota).await?;
+    if used.saturating_add(reserved).saturating_add(bytes) > quota { return Err(QUOTA) }
+    sqlx::query("UPDATE usage SET reserved=reserved+$3 WHERE organization=$1 AND owner=$2")
+        .bind(organization).bind(owner).bind(bytes).execute(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+pub async fn release(app: &App, organization: &str, owner: Uuid, bytes: i64) -> Result<(), Fault> {
+    sqlx::query("UPDATE usage SET reserved=greatest(reserved-$3,0) WHERE organization=$1 AND owner=$2")
+        .bind(organization).bind(owner).bind(bytes).execute(&app.db).await?;
+    Ok(())
+}
+
+pub async fn usage(State(app): State<Arc<App>>, headers: HeaderMap) -> Reply {
+    let who = actor(&app, &headers).await?;
+    let (used, reserved, quota) = standing(&mut *app.db.acquire().await?, &who.organization, who.id, app.quota).await?;
+    ok(json!({"used": used, "reserved": reserved, "quota": quota}))
+}
+
+/// Content type from magic bytes, or a text type for UTF-8 content. Never the browser's claim.
+pub fn sniff(first: &[u8], name: &str) -> String {
+    if let Some(kind) = infer::get(first) { return kind.mime_type().to_owned() }
+    let text = match std::str::from_utf8(first) {
+        Ok(_) => true,
+        // A multi-byte character may be cut at the chunk boundary.
+        Err(error) => error.error_len().is_none() && first.len() - error.valid_up_to() < 4,
+    };
+    if !text || first.contains(&0) { return "application/octet-stream".into() }
+    match name.rsplit_once('.').map(|(_, ext)| ext.to_ascii_lowercase()).as_deref() {
+        Some("md" | "markdown") => "text/markdown", Some("csv") => "text/csv", Some("json") => "application/json",
+        _ => "text/plain",
+    }.into()
+}
+
+#[derive(sqlx::FromRow)]
+struct Upload { id: Uuid, owner: Uuid, parent: Option<Uuid>, replace: Option<Uuid>, name: String, size: i64, blob: Uuid, received: i64, content_type: String,
+    source_provider: Option<String>, source_label: Option<String> }
+
+impl Upload {
+    fn json(&self) -> serde_json::Value {
+        json!({"id": self.id, "parent": self.parent, "replace": self.replace, "name": self.name, "size": self.size,
+            "received": self.received, "chunkSize": CHUNK})
+    }
+}
+
+const UPLOAD: &str = "id, owner, parent, replace, name, size, blob, received, content_type, source_provider, source_label";
+
+async fn upload(tx: &mut sqlx::PgConnection, who: &Actor, id: Uuid) -> Result<Upload, Fault> {
+    sqlx::query_as(&format!("SELECT {UPLOAD} FROM upload
+        WHERE id=$1 AND organization=$2 AND actor=$3 AND expires_at > clock_timestamp() FOR UPDATE"))
+        .bind(id).bind(&who.organization).bind(who.id).fetch_optional(&mut *tx).await?.ok_or(MISSING)
+}
+
+/// The member's active uploads, so a reloaded browser can resume them.
+pub async fn uploads(State(app): State<Arc<App>>, headers: HeaderMap) -> Reply {
+    let who = actor(&app, &headers).await?;
+    let rows: Vec<Upload> = sqlx::query_as(&format!("SELECT {UPLOAD} FROM upload
+        WHERE organization=$1 AND actor=$2 AND expires_at > clock_timestamp() ORDER BY created_at"))
+        .bind(&who.organization).bind(who.id).fetch_all(&app.db).await?;
+    ok(json!({"items": rows.iter().map(Upload::json).collect::<Vec<_>>()}))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Begin { parent: String, name: String, size: i64, replace: Option<Uuid>, source: Option<nodes::Source> }
+
+pub async fn begin(State(app): State<Arc<App>>, headers: HeaderMap, bytes: Bytes) -> Reply {
+    let who = actor(&app, &headers).await?;
+    let request: Begin = body(&headers, &bytes)?;
+    let mut parent = nodes::destination(&request.parent)?;
+    let name = nodes::valid_name(&request.name)?;
+    let (source_provider, source_label) = nodes::valid_source(request.source)?;
+    if !(0..=MAX_FILE).contains(&request.size) { return Err(Fault(StatusCode::PAYLOAD_TOO_LARGE, "TOO_LARGE", "This file is larger than Files allows.")) }
+    let owner = {
+        let mut conn = app.db.acquire().await?;
+        let active: i64 = sqlx::query_scalar("SELECT count(*) FROM upload WHERE organization=$1 AND actor=$2")
+            .bind(&who.organization).bind(who.id).fetch_one(&mut *conn).await?;
+        if active >= MAX_ACTIVE_UPLOADS { return Err(Fault(StatusCode::TOO_MANY_REQUESTS, "TOO_MANY_UPLOADS", "Finish or cancel some uploads first.")) }
+        match request.replace {
+            // A new revision of a file the member can edit, charged to the file's owner.
+            Some(id) => {
+                let (node, level) = nodes::access(&mut conn, &who, id).await?;
+                if node.kind != "file" || node.trashed_at.is_some() { return Err(MISSING) }
+                if level < nodes::Level::Editor { return Err(Fault(StatusCode::FORBIDDEN, "PERMISSION_DENIED", "You do not have permission to change this item.")) }
+                parent = node.parent;
+                node.owner
+            }
+            None => nodes::writable_folder(&mut conn, &who, parent).await?,
+        }
+    };
+    reserve(&app, &who.organization, owner, request.size).await?;
+    let (id, blob) = (Uuid::new_v4(), Uuid::new_v4());
+    let chunks = chunk_count(request.size) as i32;
+    let mut tx = app.db.begin().await?;
+    sqlx::query("INSERT INTO blob (id,organization,owner,size,chunk_size,chunks,state) VALUES ($1,$2,$3,$4,$5,$6,'uploading')")
+        .bind(blob).bind(&who.organization).bind(owner).bind(request.size).bind(CHUNK as i32).bind(chunks).execute(&mut *tx).await?;
+    sqlx::query("INSERT INTO upload (id,organization,actor,owner,parent,replace,name,size,blob,expires_at,source_provider,source_label)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,clock_timestamp()+interval '24 hours',$10,$11)")
+        .bind(id).bind(&who.organization).bind(who.id).bind(owner).bind(parent).bind(request.replace).bind(&name).bind(request.size).bind(blob)
+        .bind(&source_provider).bind(&source_label).execute(&mut *tx).await?;
+    let row = upload(&mut tx, &who, id).await?;
+    tx.commit().await?;
+    created(row.json())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Target { id: Uuid }
+
+pub async fn status(State(app): State<Arc<App>>, headers: HeaderMap, Query(target): Query<Target>) -> Reply {
+    let who = actor(&app, &headers).await?;
+    let mut tx = app.db.begin().await?;
+    let row = upload(&mut tx, &who, target.id).await?;
+    tx.commit().await?;
+    ok(row.json())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Part { id: Uuid, offset: i64, sha256: String }
+
+fn digest_param(value: &str) -> Result<Vec<u8>, Fault> {
+    if value.len() != 64 { return Err(INVALID) }
+    (0..32).map(|i| u8::from_str_radix(&value[i * 2..i * 2 + 2], 16).map_err(|_| INVALID)).collect()
+}
+
+/// Store the next chunk. The body is the raw chunk; its Content-Type is not interpreted.
+pub async fn chunk(State(app): State<Arc<App>>, headers: HeaderMap, Query(part): Query<Part>, data: Bytes) -> Reply {
+    let who = actor(&app, &headers).await?;
+    let expected = digest_param(&part.sha256)?;
+    let mut tx = app.db.begin().await?;
+    let row = upload(&mut tx, &who, part.id).await?;
+    if part.offset % CHUNK as i64 != 0 || part.offset > row.size { return Err(INVALID) }
+    let seq = (part.offset / CHUNK as i64) as i32;
+    let length = (row.size - part.offset).min(CHUNK as i64);
+    if data.len() as i64 != length || length == 0 { return Err(INVALID) }
+    if Sha256::digest(&data).as_slice() != expected.as_slice() {
+        return Err(Fault(StatusCode::UNPROCESSABLE_ENTITY, "CHECKSUM_MISMATCH", "The uploaded data did not match its checksum. Try again."));
+    }
+    if part.offset < row.received {
+        // A repeated chunk (for example after a lost response) is acknowledged if identical.
+        let stored: Option<Vec<u8>> = sqlx::query_scalar("SELECT sha256 FROM chunk WHERE blob=$1 AND seq=$2").bind(row.blob).bind(seq)
+            .fetch_optional(&mut *tx).await?;
+        if stored.as_deref() != Some(expected.as_slice()) { return Err(Fault(StatusCode::CONFLICT, "OFFSET_MISMATCH", "Resume from the reported offset.")) }
+        return ok(json!({"received": row.received}));
+    }
+    if part.offset != row.received {
+        return Err(Fault(StatusCode::CONFLICT, "OFFSET_MISMATCH", "Resume from the reported offset."));
+    }
+    let _permit = app.transfers.acquire().await.map_err(|_| crate::UNAVAILABLE)?;
+    let sniffed = (seq == 0).then(|| sniff(&data[..data.len().min(8192)], &row.name));
+    app.content.put(&who.organization, row.blob, seq, data).await?;
+    sqlx::query("INSERT INTO chunk (blob,seq,size,sha256) VALUES ($1,$2,$3,$4)").bind(row.blob).bind(seq).bind(length as i32).bind(&expected)
+        .execute(&mut *tx).await?;
+    sqlx::query("UPDATE upload SET received=received+$2, content_type=coalesce($3,content_type) WHERE id=$1")
+        .bind(row.id).bind(length).bind(sniffed).execute(&mut *tx).await?;
+    tx.commit().await?;
+    ok(json!({"received": row.received + length}))
+}
+
+/// Commit a fully received upload as a new file (numbering the name if it is taken) or as the next revision of a file.
+pub async fn complete(State(app): State<Arc<App>>, headers: HeaderMap, Query(target): Query<Target>) -> Reply {
+    let who = actor(&app, &headers).await?;
+    let mut tx = app.db.begin().await?;
+    let row = upload(&mut tx, &who, target.id).await?;
+    if row.received != row.size { return Err(Fault(StatusCode::CONFLICT, "UPLOAD_INCOMPLETE", "The upload has not finished.")) }
+    let digests: Vec<Vec<u8>> = sqlx::query_scalar("SELECT sha256 FROM chunk WHERE blob=$1 ORDER BY seq").bind(row.blob).fetch_all(&mut *tx).await?;
+    if digests.len() as i64 != chunk_count(row.size) { return Err(crate::UNAVAILABLE) }
+    let checksum = digests.iter().fold(Sha256::new(), |mut hash, digest| { hash.update(digest); hash }).finalize().to_vec();
+    let content_type = if row.size == 0 { "application/octet-stream".into() } else { row.content_type.clone() };
+    sqlx::query("UPDATE blob SET state='ready', checksum=$2 WHERE id=$1").bind(row.blob).bind(&checksum).execute(&mut *tx).await?;
+    let id = match row.replace {
+        Some(id) => {
+            // Access is checked again at commit: a withdrawn editor cannot finish a new revision.
+            let (node, level) = nodes::access(&mut tx, &who, id).await?;
+            if level < nodes::Level::Editor || node.trashed_at.is_some() { return Err(MISSING) }
+            nodes::add_revision(&mut tx, id, row.blob, row.size, &content_type, who.id).await?;
+            id
+        }
+        None => {
+            if nodes::writable_folder(&mut tx, &who, row.parent).await? != row.owner { return Err(MISSING) }
+            let name = nodes::free_name(&mut tx, &who.organization, row.owner, row.parent, &row.name, true).await?;
+            let id = Uuid::new_v4();
+            sqlx::query("INSERT INTO node (organization,owner,id,parent,kind,name,name_key,blob,size,content_type,source_provider,source_label)
+                VALUES ($1,$2,$3,$4,'file',$5,$6,$7,$8,$9,$10,$11)")
+                .bind(&who.organization).bind(row.owner).bind(id).bind(row.parent).bind(&name).bind(nodes::key(&name)).bind(row.blob)
+                .bind(row.size).bind(&content_type).bind(&row.source_provider).bind(&row.source_label).execute(&mut *tx).await?;
+            sqlx::query("INSERT INTO revision (node,number,blob,size,content_type,created_by) VALUES ($1,1,$2,$3,$4,$5)")
+                .bind(id).bind(row.blob).bind(row.size).bind(&content_type).bind(who.id).execute(&mut *tx).await?;
+            id
+        }
+    };
+    sqlx::query("UPDATE usage SET reserved=greatest(reserved-$3,0) WHERE organization=$1 AND owner=$2")
+        .bind(&who.organization).bind(row.owner).bind(row.size).execute(&mut *tx).await?;
+    sqlx::query("DELETE FROM upload WHERE id=$1").bind(row.id).execute(&mut *tx).await?;
+    let (node, level) = nodes::access(&mut tx, &who, id).await?;
+    // Audit inside the transaction: once the file is committed the response must report success, or a client such
+    // as Mail would discard and retry a save that already happened. Recent-files bookkeeping is best effort.
+    audit(&mut *tx, &who, if row.replace.is_some() { "file.revise" } else { "file.upload" }, Some(id), "success").await?;
+    tx.commit().await?;
+    if nodes::touch(&app.db, &who, id).await.is_err() { eprintln!("files: recent-files update skipped for {id}") }
+    created(node.json(level))
+}
+
+pub async fn cancel(State(app): State<Arc<App>>, headers: HeaderMap, Query(target): Query<Target>) -> Reply {
+    let who = actor(&app, &headers).await?;
+    let mut tx = app.db.begin().await?;
+    let row = upload(&mut tx, &who, target.id).await?;
+    sqlx::query("DELETE FROM upload WHERE id=$1").bind(row.id).execute(&mut *tx).await?;
+    sqlx::query("UPDATE blob SET state='deleting' WHERE id=$1").bind(row.blob).execute(&mut *tx).await?;
+    sqlx::query("UPDATE usage SET reserved=greatest(reserved-$3,0) WHERE organization=$1 AND owner=$2")
+        .bind(&who.organization).bind(row.owner).bind(row.size).execute(&mut *tx).await?;
+    tx.commit().await?;
+    audit(&app.db, &who, "upload.cancel", Some(row.id), "success").await?;
+    ok(json!({"cancelled": true}))
+}
+
+/// Content the member may read: (node, blob, size, chunks, checksum) of the current or a given revision.
+async fn readable(app: &App, who: &Actor, id: Uuid, revision: Option<i32>) -> Result<(nodes::Node, Uuid, i64, i32, Vec<u8>), Fault> {
+    let (node, _) = nodes::access(&mut *app.db.acquire().await?, who, id).await?;
+    if node.kind != "file" || node.trashed_at.is_some() { return Err(MISSING) }
+    let blob = match revision {
+        None => node.blob.ok_or(MISSING)?,
+        Some(number) => sqlx::query_scalar("SELECT blob FROM revision WHERE node=$1 AND number=$2").bind(node.id).bind(number)
+            .fetch_optional(&app.db).await?.ok_or(MISSING)?,
+    };
+    let (size, chunks, checksum): (i64, i32, Option<Vec<u8>>) = sqlx::query_as("SELECT size, chunks, checksum FROM blob WHERE id=$1 AND state='ready'")
+        .bind(blob).fetch_optional(&app.db).await?.ok_or(MISSING)?;
+    Ok((node, blob, size, chunks, checksum.unwrap_or_default()))
+}
+
+/// Fetch one chunk and verify it against its recorded digest.
+pub async fn verified(app: &App, organization: &str, blob: Uuid, seq: i32) -> Result<Bytes, Fault> {
+    let digest: Vec<u8> = sqlx::query_scalar("SELECT sha256 FROM chunk WHERE blob=$1 AND seq=$2").bind(blob).bind(seq)
+        .fetch_optional(&app.db).await?.ok_or(CORRUPT)?;
+    let data = app.content.get(organization, blob, seq).await?;
+    if Sha256::digest(&data).as_slice() != digest.as_slice() {
+        eprintln!("files: integrity check failed for blob {blob} chunk {seq}");
+        return Err(CORRUPT);
+    }
+    Ok(data)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChunkTarget { id: Uuid, seq: i32, revision: Option<i32> }
+
+/// One verified chunk as JSON, for the Shell module (its request helper accepts JSON responses only).
+pub async fn download_chunk(State(app): State<Arc<App>>, headers: HeaderMap, Query(target): Query<ChunkTarget>) -> Reply {
+    let who = actor(&app, &headers).await?;
+    let (node, blob, size, chunks, _) = readable(&app, &who, target.id, target.revision).await?;
+    if target.seq < 0 || target.seq >= chunks { return Err(INVALID) }
+    let _permit = app.transfers.acquire().await.map_err(|_| crate::UNAVAILABLE)?;
+    let data = verified(&app, &who.organization, blob, target.seq).await?;
+    if target.seq == 0 { nodes::touch(&app.db, &who, node.id).await?; }
+    ok(json!({"seq": target.seq, "chunks": chunks, "size": size, "data": STANDARD.encode(&data)}))
+}
+
+/// Parse a single `bytes=` range against `size`.
+pub fn range(value: Option<&str>, size: i64) -> Result<Option<(i64, i64)>, ()> {
+    let Some(value) = value else { return Ok(None) };
+    let spec = value.strip_prefix("bytes=").ok_or(())?;
+    if spec.contains(',') { return Err(()) }
+    let (start, end) = spec.split_once('-').ok_or(())?;
+    let (start, end) = match (start.parse::<i64>().ok(), end.parse::<i64>().ok()) {
+        (Some(s), Some(e)) if s <= e => (s, e.min(size - 1)),
+        (Some(s), None) if end.is_empty() => (s, size - 1),
+        (None, Some(n)) if start.is_empty() && n > 0 => ((size - n).max(0), size - 1),
+        _ => return Err(()),
+    };
+    if start >= size || start > end { return Err(()) }
+    Ok(Some((start, end)))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Download { id: Uuid, revision: Option<i32> }
+
+/// Stream a file's content chunk by chunk, verifying each chunk, with single-range support.
+pub async fn download(State(app): State<Arc<App>>, headers: HeaderMap, Query(target): Query<Download>) -> Reply {
+    let who = actor(&app, &headers).await?;
+    let (node, blob, size, _, checksum) = readable(&app, &who, target.id, target.revision).await?;
+    let requested = range(crate::single(&headers, "range"), size)
+        .map_err(|_| Fault(StatusCode::RANGE_NOT_SATISFIABLE, "RANGE_NOT_SATISFIABLE", "The requested range is not available."))?;
+    let (start, end) = requested.unwrap_or((0, size - 1));
+    nodes::touch(&app.db, &who, node.id).await?;
+    audit(&app.db, &who, "file.download", Some(node.id), "success").await?;
+    let organization = who.organization.clone();
+    let chunk = CHUNK as i64;
+    let first = if size == 0 { 0 } else { (start / chunk) as i32 };
+    let last = if size == 0 { -1 } else { (end / chunk) as i32 };
+    let stream = futures::stream::unfold(first, move |seq| {
+        let (app, organization) = (app.clone(), organization.clone());
+        async move {
+            if seq > last { return None }
+            let result = match verified(&app, &organization, blob, seq).await {
+                Ok(data) => {
+                    let base = seq as i64 * chunk;
+                    let from = (start - base).max(0) as usize;
+                    let to = ((end - base + 1).min(data.len() as i64)) as usize;
+                    Ok(data.slice(from..to))
+                }
+                Err(_) => Err(std::io::Error::other("content unavailable")),
+            };
+            Some((result, seq + 1))
+        }
+    });
+    let length = if size == 0 { 0 } else { end - start + 1 };
+    let mut response = Response::builder()
+        .header(header::CONTENT_TYPE, "application/octet-stream").header(header::CONTENT_LENGTH, length)
+        .header(header::ACCEPT_RANGES, "bytes").header(header::ETAG, format!("\"{}\"", crate::store::hex(&checksum)));
+    if requested.is_some() {
+        response = response.status(StatusCode::PARTIAL_CONTENT).header(header::CONTENT_RANGE, format!("bytes {start}-{end}/{size}"));
+    }
+    Ok(response.body(Body::from_stream(stream)).map_err(|_| crate::UNAVAILABLE)?.into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn sniffs_content_and_parses_ranges() {
+        assert_eq!(sniff(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR", "x.txt"), "image/png");
+        assert_eq!(sniff(b"<svg xmlns='http://www.w3.org/2000/svg'/>", "logo.svg"), "text/plain");
+        assert_eq!(sniff(b"<html><script>alert(1)</script>", "page.png"), "text/html");
+        assert_eq!(nodes::preview("file", "text/html", 40), Some("text"), "markup is previewed only as text");
+        assert_eq!(sniff(b"a,b\n1,2\n", "data.CSV"), "text/csv");
+        assert_eq!(sniff(b"bin\0ary", "x.txt"), "application/octet-stream");
+        assert_eq!(sniff("caf\u{e9}".as_bytes().split_at(4).0, "cut.txt"), "text/plain");
+        assert_eq!(sniff(&[0xff, 0xfe, 0xfd, 0x41], "x.bin"), "application/octet-stream");
+        assert_eq!(range(None, 10), Ok(None));
+        assert_eq!(range(Some("bytes=0-3"), 10), Ok(Some((0, 3))));
+        assert_eq!(range(Some("bytes=5-"), 10), Ok(Some((5, 9))));
+        assert_eq!(range(Some("bytes=-4"), 10), Ok(Some((6, 9))));
+        assert_eq!(range(Some("bytes=8-100"), 10), Ok(Some((8, 9))));
+        for bad in ["bytes=10-", "bytes=4-2", "bytes=0-1,3-4", "items=0-1", "bytes=-0"] { assert!(range(Some(bad), 10).is_err(), "{bad}") }
+        assert_eq!(digest_param(&"ab".repeat(32)).unwrap().len(), 32);
+        assert!(digest_param("zz").is_err());
+    }
+}

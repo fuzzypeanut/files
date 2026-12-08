@@ -1,0 +1,174 @@
+#!/usr/bin/env bash
+# Disposable Files verification: the real Authorization service, PostgreSQL over TLS and an isolated
+# self-hosted S3-compatible server (versitygw, test-only) over TLS with a POSIX backend. Synthetic data only.
+set -euo pipefail
+root=$(mktemp -d /tmp/fp-files-test.XXXXXXXX)
+project="fp-files-$(basename "$root" | cut -d . -f 2 | tr '[:upper:]' '[:lower:]')"
+export FP_SECRETS_DIR="$root"
+postgres=postgres@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328
+python=python@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
+storage_image=versity/versitygw@sha256:8319a530d08d537426e2f855bae5280709795dc73a3f0c347973ef915d6343c5
+authorization=${FP_TEST_AUTHORIZATION_IMAGE:-fuzzypeanut-authorization:controlled-0004}
+files=${FP_TEST_FILES_IMAGE:-fuzzypeanut-files:dev}
+tests="$PWD/components/files/tests"
+network="${project}_postgres"
+# Object data lives on a disposable Docker volume (disk-backed; a tmpfs would count against the server's memory).
+volume="${project}-storage"
+compose() { docker compose -p "$project" -f components/deploy/compose.yaml -f components/deploy/tests/compose.test.yaml "$@"; }
+as_owner() { compose exec -T postgres sh -ec 'PGPASSWORD="$(cat /fixture/second-migration)" psql -X -Atq -U fp_files_migration -d fp_files -v ON_ERROR_STOP=1'; }
+as_runtime() { compose exec -T postgres sh -ec 'PGPASSWORD="$(cat /fixture/second-runtime)" psql -X -Atq -U fp_files_runtime -d "${1:-fp_files}" -v ON_ERROR_STOP=1' sh "$@"; }
+cleanup() {
+    docker rm -f "$project-files" "$project-authorization" "$project-storage" "$project-host" "$project-identity" >/dev/null 2>&1 || true
+    compose down --volumes >/dev/null 2>&1 || true
+    docker volume rm "$volume" >/dev/null 2>&1 || true
+    docker run --rm --network none -v "$root:/fixture" --entrypoint sh "$postgres" -ec 'find /fixture -mindepth 1 -delete'
+    rmdir "$root"
+}
+trap cleanup EXIT
+docker run --rm --network none -v "$root:/fixtures" -v "$PWD/components/deploy/tests:/tests:ro" \
+    --entrypoint sh "$postgres" /tests/make-fixtures.sh
+# The storage server certificate, signed by the disposable fixture CA, and its POSIX data directory.
+docker run --rm --network none -v "$root:/fixtures" --entrypoint sh "$postgres" -ec '
+    umask 077; mkdir -p /fixtures/storage-tls
+    openssl req -new -newkey rsa:2048 -nodes -subj "/CN=storage" -keyout /fixtures/storage-tls/tls.key -out /fixtures/storage-tls/tls.csr 2>/dev/null
+    printf "subjectAltName=DNS:storage\nextendedKeyUsage=serverAuth\nbasicConstraints=critical,CA:FALSE\n" > /fixtures/storage-tls/ext
+    openssl x509 -req -in /fixtures/storage-tls/tls.csr -CA /fixtures/ca/cert -CAkey /fixtures/ca/key -CAcreateserial -days 2 \
+        -extfile /fixtures/storage-tls/ext -out /fixtures/storage-tls/tls.crt 2>/dev/null
+    openssl rand -hex 20 > /fixtures/storage-tls/access; openssl rand -hex 32 > /fixtures/storage-tls/secret
+    mkdir -p /fixtures/identity-tls
+    openssl req -new -newkey rsa:2048 -nodes -subj "/CN=identity" -keyout /fixtures/identity-tls/tls.key -out /fixtures/identity-tls/tls.csr 2>/dev/null
+    printf "subjectAltName=DNS:identity\nextendedKeyUsage=serverAuth\nbasicConstraints=critical,CA:FALSE\n" > /fixtures/identity-tls/ext
+    openssl x509 -req -in /fixtures/identity-tls/tls.csr -CA /fixtures/ca/cert -CAkey /fixtures/ca/key -CAcreateserial -days 2 \
+        -extfile /fixtures/identity-tls/ext -out /fixtures/identity-tls/tls.crt 2>/dev/null
+    chown -R 999:999 /fixtures/storage-tls /fixtures/identity-tls'
+docker volume create "$volume" >/dev/null
+docker run --rm --network none -v "$volume:/data" --entrypoint sh "$postgres" -ec \
+    'mkdir -p /data/fuzzypeanut-files && chown -R 999:999 /data && chmod 0700 /data'
+fixture() {
+    docker run --rm --network "$network" --user 999:999 -v "$root/client:/fixture" -v "$volume:/storage" \
+        -v "$tests:/tests:ro" -e FP_PROJECT="$project" "$python" python -B /tests/files.py "$@"
+}
+compose up -d --wait postgres
+docker run --rm --network none --user 999:999 -v "$root/storage-tls:/s:ro" -v "$root/client:/fixture" "$python" python -c '
+import json
+open("/fixture/files-storage-credential","w").write(json.dumps({"accessKeyId":open("/s/access").read().strip(),"secretAccessKey":open("/s/secret").read().strip()}))'
+fixture prepare
+compose exec -T postgres sh -ec 'export PGUSER=postgres PGPASSWORD="$(cat /run/fp/admin-password)"
+    sh /etc/fp/provision-db.sh authorization /fixture/first-migration /fixture/first-runtime >/dev/null
+    sh /etc/fp/provision-db.sh files /fixture/second-migration /fixture/second-runtime >/dev/null'
+run_authority() {
+    docker run --rm --network "$network" --user 999:999 -v "$root/client:/fixture:ro" \
+        -e FP_DATABASE_URL_FILE=/fixture/authorization-migration "$authorization" "$@"
+}
+run_authority migrate
+run_authority workload-key admit files-test fixture-issuer /fixture/issuer.pub
+# The Files workload signs its recipient-directory proofs with its readiness key.
+run_authority workload-key admit files-test "fp.workload.$(printf "%064d" 0)" /fixture/readiness.pub
+for org in org-first org-second; do run_authority install-policy files-test "$org" 0 "/fixture/policy-$org"; done
+# TEST FIXTURE ONLY: Identity's private sharing-names projection for Authorization's recipient broker.
+docker run -d --name "$project-identity" --network "$network" --network-alias identity --user 999:999 --read-only \
+    -v "$root/identity-tls:/tls:ro" -v "$root/client/identity-names.json:/names.json:ro" -v "$tests/identity_stub.py:/identity_stub.py:ro" \
+    "$python" python -B /identity_stub.py /names.json >/dev/null
+docker run -d --name "$project-authorization" --network "$network" --network-alias fp-client \
+    --user 999:999 -v "$root/client:/run/fp:ro" -v "$root/client:/fixture:ro" -e FP_DATABASE_URL_FILE=/run/fp/authorization-runtime \
+    -e FP_WORKLOAD_TRUST_FILE=/run/fp/trust -e FP_INSTALLATION_CEILING_FILE=/run/fp/ceiling \
+    -e FP_GROUP_CHECK_POLICY_FILE=/fixture/group-admission.json \
+    -e FP_SHARING_DIRECTORY_ADMISSION_FILE=/run/fp/sharing-admission.json -e FP_SHARING_IDENTITY_ORIGIN=https://identity:8443 \
+    -e FP_SHARING_IDENTITY_CA_FILE=/run/fp/ca.crt -e FP_SHARING_IDENTITY_KEY_FILE=/run/fp/sharing-identity.key \
+    -e FP_SHARING_CURSOR_KEY_FILE=/run/fp/sharing-cursor.key "$authorization" >/dev/null
+docker run -d --name "$project-storage" --network "$network" --network-alias storage --user 999:999 \
+    --read-only --cap-drop ALL --security-opt no-new-privileges --memory 256m --cpus 1 \
+    -v "$volume:/data" -v "$root/storage-tls:/tls:ro" \
+    --entrypoint sh "$storage_image" -ec 'export ROOT_ACCESS_KEY="$(cat /tls/access)" ROOT_SECRET_KEY="$(cat /tls/secret)"
+        exec versitygw --port :7070 --cert /tls/tls.crt --key /tls/tls.key --quiet posix /data' >/dev/null
+docker run --rm --network "$network" -v "$root/client:/fixture:ro" -e FP_DATABASE_URL_FILE=/fixture/files-migration "$files" migrate
+start_files() {
+    docker run -d --name "$project-files" --network "$network" --network-alias client \
+        --read-only --cap-drop ALL --security-opt no-new-privileges --memory 256m --cpus 1 \
+        -v "$root/client:/run/fp/workload:ro" \
+        -v "$root/client/files-storage-credential:/run/fp/application/secrets/files-storage-credential:ro" \
+        -v "$root/client/files-object-storage.json:/run/fp/application/egress/files-object-storage.json:ro" "$files" >/dev/null
+}
+start_files
+on_failure() { docker logs --tail 60 "$project-files" 2>&1 || true; docker logs --tail 20 "$project-storage" 2>&1 || true; docker logs --tail 30 "$project-authorization" 2>&1 || true; docker logs --tail 20 "$project-identity" 2>&1 || true; }
+run_phase() { fixture "$@" || { on_failure; exit 1; }; }
+
+if [ "${FP_TEST_SUITE:-api}" = ui ]; then
+    run_phase ui_seed
+    docker run -d --name "$project-host" --network "$network" --user 999:999 -v "$root/client:/fixture" -v "$tests:/tests:ro" \
+        -v "${FP_TEST_DIST:-$PWD/components/files/dist}:/dist:ro" -v "$PWD/components/design-system/src:/design-system/src:ro" "$python" python -B /tests/ui/host.py >/dev/null
+    evidence=${FP_FILES_SCREENSHOTS:-$root/evidence}
+    mkdir -p "$evidence"
+    docker run --rm --network "container:$project-host" --shm-size 512m --user "$(id -u):$(id -g)" -e HOME=/tmp \
+        -v "$tests/ui/browser.mjs:/fixture-test/files.mjs:ro" -v "$evidence:/evidence" \
+        --entrypoint node "${FP_TEST_BROWSER_IMAGE:-fuzzypeanut-shell-browser:controlled-0004}" files.mjs \
+        || { docker logs --tail 40 "$project-host"; on_failure; docker rm -f "$project-host" >/dev/null; exit 1; }
+    docker rm -f "$project-host" >/dev/null
+    run_phase ui_verify
+    echo 'PASS Files browser verification'
+    exit 0
+fi
+
+run_phase setup
+run_phase transfer
+run_phase structure
+run_phase isolation
+run_phase quota
+# Increment 2: sharing, scoped group membership, revisions, retention, operator quotas and folder archives.
+run_phase sharing
+run_phase groups
+# Cross-application capabilities (prds/files-capabilities.md).
+run_phase capabilities
+run_authority install-policy files-test org-first 1 /fixture/policy-org-first-carol-out
+run_phase groups_withdrawn
+run_phase capabilities_withdrawn
+run_phase revisions
+run_phase retention
+echo "UPDATE node SET trashed_at = trashed_at - interval '2 days' WHERE trashed_at IS NOT NULL;" | as_owner >/dev/null
+run_phase retention_applied
+quota() { docker run --rm --network "$network" -v "$root/client:/fixture:ro" -e FP_DATABASE_URL_FILE=/fixture/files-migration "$files" quota "$@"; }
+used=$(fixture used_bytes | tail -1)
+quota set org-first bffffa2f-48e8-4113-9d7c-d0c24c34b64e "$((used + 1000))" >/dev/null
+quota show org-first | grep -q '"bytes":' || { echo "FAIL quota show"; exit 1; }
+run_phase quota_override
+quota set org-first bffffa2f-48e8-4113-9d7c-d0c24c34b64e default >/dev/null
+run_phase quota_default
+run_phase archives
+# Restart recovery: an interrupted upload resumes, and the startup sweep removes unreferenced objects.
+run_phase interrupted
+docker restart "$project-files" >/dev/null
+run_phase resumed
+# Expired uploads: age one in the metadata and let the reconciler remove its content and reservation.
+run_phase expiring
+echo "UPDATE upload SET expires_at = clock_timestamp() - interval '1 minute';" | as_owner >/dev/null
+run_phase expired
+( while docker stats --no-stream --format '{{.Name}} {{.CPUPerc}} {{.MemUsage}}' "$project-files" "$project-storage" 2>/dev/null; do sleep 2; done ) > "$root/stats" &
+sampler=$!
+run_phase performance
+kill "$sampler" 2>/dev/null || true
+awk '{gsub("%","",$2); split($3,m,"MiB"); n[$1]++; cpu[$1]+=$2; if ($2>peak[$1]) peak[$1]=$2; if (m[1]+0>mem[$1]) mem[$1]=m[1]+0}
+    END {for (k in n) { name=k; sub(/.*-/,"",name); printf "MEASURE {\"service\": \"%s\", \"cpu_avg_percent\": %.1f, \"cpu_peak_percent\": %.1f, \"memory_peak_mib\": %.1f, \"samples\": %d}\n", name, cpu[k]/n[k], peak[k], mem[k], n[k] } }' "$root/stats"
+# Storage outage: requests fail clearly and recover.
+docker pause "$project-storage" >/dev/null
+run_phase outage
+docker unpause "$project-storage" >/dev/null
+run_phase recovered
+# Permission withdrawal applies to the next request.
+run_authority install-policy files-test org-first 2 /fixture/policy-org-first-revoked
+run_phase withdrawn
+if echo "DELETE FROM files_audit;" | as_runtime >/dev/null 2>&1; then echo "FAIL runtime role deleted audit records"; exit 1; fi
+if echo "SELECT 1;" | as_runtime fp_authorization >/dev/null 2>&1; then echo "FAIL runtime role reached another service database"; exit 1; fi
+[ "$(as_owner <<'SQL'
+SELECT count(*) FROM files_audit WHERE outcome !~ '^(success|[0-9]+)$' OR action !~ '^[a-z]+\.[a-z]+$';
+SQL
+)" = 0 ] || { echo "FAIL audit contains more than identifiers and outcomes"; exit 1; }
+[ "$(as_owner <<'SQL'
+SELECT count(*) FROM pg_tables WHERE schemaname='public' AND tablename IN ('blob','chunk','node') ;
+SQL
+)" = 3 ] || { echo "FAIL schema"; exit 1; }
+[ "$(as_owner <<'SQL'
+SELECT count(*) FROM information_schema.columns WHERE table_schema='public' AND data_type='bytea' AND column_name NOT IN ('checksum','sha256');
+SQL
+)" = 0 ] || { echo "FAIL file content columns in PostgreSQL"; exit 1; }
+echo 'PASS independent PostgreSQL ownership with metadata only, append-only and content-free audit'
+echo 'PASS Files verification'

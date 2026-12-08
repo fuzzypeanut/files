@@ -1,0 +1,832 @@
+"""Files verification against the real Authorization service, PostgreSQL and a TLS S3-compatible server.
+
+All identities and files are synthetic. Each phase prints PASS lines for the evidence log."""
+import base64
+import concurrent.futures
+import hashlib
+import json
+import os
+from pathlib import Path
+import statistics
+import subprocess
+import sys
+import time
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlencode
+from urllib.request import Request, urlopen
+from uuid import uuid4
+import ssl
+
+root = Path("/fixture")
+storage = Path("/storage/fuzzypeanut-files/files")
+state_file = root / "files-state.json"
+action = "org.example.files.workspace"
+alice = "bffffa2f-48e8-4113-9d7c-d0c24c34b64e"
+other = "46de3c9a-04d8-41ce-a54e-dde67e4dcbac"
+carol = "7c1e2f4a-9b3d-4e6f-8a1b-2c3d4e5f6a7b"
+WORKLOAD = "fp.workload." + "0" * 64
+NAMES = {alice: "Alice Example", other: "Owen Other", carol: "Carol Example"}
+base = "https://client:8080/api/v1/plugins/org.example.files"
+CHUNK = 4 * 1024 * 1024 - 64 * 1024
+QUOTA = 2 * 1024 ** 3
+
+def write(name, value):
+    (root / name).write_text(value if isinstance(value, str) else json.dumps(value))
+
+def load_state():
+    return json.loads(state_file.read_text()) if state_file.exists() else {}
+
+def save_state(**values):
+    state = load_state()
+    state.update(values)
+    state_file.write_text(json.dumps(state))
+
+def run(*args):
+    return subprocess.check_output(args, cwd=root)
+
+def resource(org):
+    return dict(organizationId=org, owner="org.example.files", type="platform.route", id="workspace", capabilityVersion="1.0.0")
+
+def policy(org, members):
+    return dict(organization={"allow": [action]}, groups={}, members={who: {"scopes": {"allow": [action]}} for who in members},
+                entitlements=[dict(actorId=who, action=action, effect="allow", resource=resource(org)) for who in members])
+
+def prepare():
+    for service, position in (("authorization", "first"), ("files", "second")):
+        for role in ("migration", "runtime"):
+            password = (root / f"{position}-{role}").read_text().strip()
+            write(f"{service}-{role}", f"postgresql://fp_{service}_{role}:{password}@postgres/fp_{service}?sslrootcert=/fixture/ca.crt")
+    run("openssl", "genpkey", "-algorithm", "ED25519", "-out", "issuer.pem")
+    run("openssl", "pkey", "-in", "issuer.pem", "-pubout", "-out", "issuer.pub")
+    run("openssl", "genpkey", "-algorithm", "ED25519", "-outform", "DER", "-out", "readiness.pk8")
+    run("openssl", "pkey", "-inform", "DER", "-in", "readiness.pk8", "-pubout", "-out", "readiness.pub")
+    write("trust", {"fixture-issuer": {"public_key_file": "/run/fp/issuer.pub", "scopes": ["authorization:check"]},
+                    WORKLOAD: {"public_key_file": "/run/fp/readiness.pub", "scopes": ["authorization:sharing-directory"]}})
+    # Recipient discovery (contracts/recipient-discovery/v1.md): Authorization's broker, with the test-only Identity stub.
+    run("openssl", "genpkey", "-algorithm", "ED25519", "-out", "sharing-identity.key")
+    (root / "sharing-cursor.key").write_bytes(os.urandom(32))
+    write("identity-names.json", NAMES)
+    write("sharing-admission.json", [dict(issuer=WORKLOAD, route=resource(org), action=action, resourceType="node", groupIds=["files-team"])
+                                     for org in ("org-first", "org-second")])
+    write("ceiling", {"allow": [action]})
+    # Scoped group membership: files-team is admitted for Files in org-first; carol is a member until withdrawn.
+    for name, members, groups in (("policy-org-first", [alice, other, carol], ["files-team"]),
+                                  ("policy-org-first-carol-out", [alice, other, carol], []),
+                                  ("policy-org-first-revoked", [other, carol], [])):
+        grouped = policy("org-first", members)
+        grouped["groups"] = {"files-team": {}, "other-team": {}}
+        grouped["members"][carol]["groupIds"] = groups
+        grouped["sharing_directory"] = {"visibleAccounts": [alice, other, carol], "visibleGroups": {"files-team": "Files team", "other-team": "Other team"}}
+        write(name, grouped)
+    write("group-admission.json", [dict(organizationId="org-first", action=action, resource=resource("org-first"), groupIds=["files-team"])])
+    write("policy-org-second", dict(policy("org-second", [alice]), sharing_directory={"visibleAccounts": [alice]}))
+    write("gateway-ca.crt", (root / "ca.crt").read_text())
+    write("application.json", dict(databaseUrl=(root / "files-runtime").read_text(), authorizationOrigin="https://fp-client:8443",
+                                   workloadIdentity=WORKLOAD))
+    write("files-object-storage.json", dict(endpoint=dict(host="storage", port=7070), ca=(root / "ca.crt").read_text(),
+                                            bucket="fuzzypeanut-files", prefix="files", memberQuotaBytes=QUOTA))
+
+def encoded(value):
+    return base64.urlsafe_b64encode(value).decode().rstrip("=")
+
+def token(org, who):
+    now = int(time.time())
+    header = encoded(b'{"alg":"EdDSA","typ":"JWT"}')
+    claims = encoded(json.dumps(dict(iss="fixture-issuer", aud="fp.authorization", sub=who, scope="authorization:check",
+        iat=now, nbf=now, exp=now + 5, jti=str(uuid4()), organization_id=org, action=action,
+        resource_owner="org.example.files", resource_type="platform.route", resource_id="workspace", capability_version="1.0.0")).encode())
+    payload = f"{header}.{claims}"
+    from tempfile import NamedTemporaryFile
+    with NamedTemporaryFile(dir=root) as message:
+        message.write(payload.encode())
+        message.flush()
+        signed = run("openssl", "pkeyutl", "-sign", "-rawin", "-inkey", "issuer.pem", "-in", message.name)
+    return payload + "." + encoded(signed)
+
+def tls():
+    context = ssl.create_default_context(cafile=root / "ca.crt")
+    context.load_cert_chain(root / "tls.crt", root / "tls.key")
+    return context
+
+def request(method, path, body=None, who=alice, org="org-first", expected=200, headers=None, params=None, raw=None, binary=False, auth=True):
+    all_headers = {"Authorization": "Bearer " + token(org, who)} if auth else {}
+    data = None
+    if body is not None:
+        all_headers["Content-Type"] = "application/json"
+        data = json.dumps(body).encode()
+    if raw is not None:
+        all_headers["Content-Type"] = "application/octet-stream"
+        data = raw
+    all_headers.update(headers or {})
+    target = base + path + ("?" + urlencode(params) if params else "")
+    try:
+        answer = urlopen(Request(target, method=method, headers=all_headers, data=data), context=tls(), timeout=300)
+    except HTTPError as error:
+        answer = error
+    with answer:
+        payload = answer.read()
+        allowed = expected if isinstance(expected, (tuple, list, set)) else (expected,)
+        assert answer.status in allowed, (method, path, answer.status, expected, payload[:300])
+        if binary:
+            return payload, answer.headers
+        return json.loads(payload) if payload else None
+
+api = request
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+def upload(name, data, parent="root", **who):
+    begun = api("POST", "/uploads", dict(parent=parent, name=name, size=len(data)), expected=201, **who)
+    assert begun["chunkSize"] == CHUNK and begun["received"] == 0
+    for offset in range(0, len(data), CHUNK):
+        part = data[offset:offset + CHUNK]
+        api("PUT", "/upload", raw=part, params=dict(id=begun["id"], offset=offset, sha256=sha(part)), **who)
+    return api("POST", "/upload/complete", params=dict(id=begun["id"]), expected=201, **who)
+
+def download(node, **who):
+    return api("GET", "/content", params=dict(id=node), binary=True, **who)[0]
+
+def children(parent="root", **params):
+    who = {k: params.pop(k) for k in ("who", "org") if k in params}
+    items, after = [], None
+    while True:
+        page = api("GET", "/nodes", params=dict(parent=parent, **params, **({"after": after} if after else {})), **who)
+        items += page["items"]
+        after = page["nextCursor"]
+        if not after:
+            return items, page["folder"]
+
+def namespace(org):
+    return storage / hashlib.sha256(org.encode()).hexdigest()[:32]
+
+def objects(org="org-first"):
+    directory = namespace(org)
+    return sorted(str(p.relative_to(directory)) for p in directory.rglob("*") if p.is_file()) if directory.exists() else []
+
+def wait(predicate, what, seconds=120, interval=1.0):
+    deadline = time.time() + seconds
+    last = None
+    while time.time() < deadline:
+        last = predicate()
+        if last:
+            return last
+        time.sleep(interval)
+    raise AssertionError(f"timed out waiting for {what}: {last}")
+
+def ready():
+    deadline = time.time() + 150
+    while time.time() < deadline:
+        try:
+            api("GET", "/usage")
+            return
+        except (URLError, ConnectionError, AssertionError, OSError):
+            time.sleep(1)
+    raise AssertionError("Files did not become ready")
+
+PNG = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==")
+
+def setup():
+    ready()
+    assert children() == ([], {"id": None, "name": "My files", "path": [], "access": "owner", "shared": False})
+    assert api("GET", "/usage") == {"used": 0, "reserved": 0, "quota": QUOTA}
+    docs = api("POST", "/folders", dict(parent="root", name="Documents"), expected=201)
+    assert docs["kind"] == "folder" and docs["revision"] == 1 and docs["preview"] is None
+    assert api("POST", "/folders", dict(parent="root", name="documents"), expected=409)["code"] == "NAME_TAKEN"
+    for bad in ("a/b", "..", ".", "", " ", "x\\y", "tab\tname", "x" * 256):
+        assert api("POST", "/folders", dict(parent="root", name=bad), expected=400)["code"] in ("INVALID_NAME", "INVALID_REQUEST"), bad
+    nested = api("POST", "/folders", dict(parent=docs["id"], name="Reports"), expected=201)
+    deep = api("POST", "/folders", dict(parent=nested["id"], name="2026"), expected=201)
+    items, current = children(deep["id"])
+    assert items == [] and [p["name"] for p in current["path"]] == ["Documents", "Reports", "2026"]
+    api("GET", "/nodes", params=dict(parent=str(uuid4())), expected=404)
+    api("GET", "/nodes", params=dict(parent="../etc"), expected=400)
+    save_state(docs=docs["id"], reports=nested["id"], year=deep["id"])
+    print("PASS folders with breadcrumbs; names reject separators, traversal segments, controls and case-insensitive duplicates")
+
+def transfer():
+    state = load_state()
+    before = objects()
+    notes = upload("notes.txt", b"Synthetic notes about pineapples.\n", parent=state["docs"])
+    assert notes["contentType"] == "text/plain" and notes["preview"] == "text" and notes["size"] == 34
+    again = upload("Notes.TXT", b"second", parent=state["docs"])
+    assert again["name"] == "Notes (1).TXT"
+    image = upload("pixel.png", PNG)
+    assert image["contentType"] == "image/png" and image["preview"] == "image"
+    disguised = upload("photo.png", b"<html><script>alert(1)</script></html>")
+    assert disguised["contentType"] == "text/html" and disguised["preview"] == "text"
+    binary = upload("random.png", os.urandom(4096))
+    assert binary["contentType"] == "application/octet-stream" and binary["preview"] is None
+    empty = upload("empty.txt", b"")
+    assert empty["size"] == 0 and download(empty["id"]) == b""
+    print("PASS content type sniffed from bytes, never trusted from the name; previews only for canvas images and text")
+
+    data = os.urandom(10 * 1024 * 1024 + 123)
+    big = upload("archive.bin", data, parent=state["docs"])
+    assert download(big["id"]) == data
+    body, headers = api("GET", "/content", params=dict(id=big["id"]), headers={"Range": f"bytes={CHUNK - 100}-{CHUNK + 99}"}, binary=True, expected=206)
+    assert body == data[CHUNK - 100:CHUNK + 100] and headers["Content-Range"] == f"bytes {CHUNK - 100}-{CHUNK + 99}/{len(data)}"
+    api("GET", "/content", params=dict(id=big["id"]), headers={"Range": f"bytes={len(data)}-"}, expected=416)
+    part = api("GET", "/content/chunk", params=dict(id=big["id"], seq=1))
+    assert base64.b64decode(part["data"]) == data[CHUNK:2 * CHUNK] and part["chunks"] == 3 and part["size"] == len(data)
+    api("GET", "/content/chunk", params=dict(id=big["id"], seq=3), expected=400)
+    props = api("GET", "/node", params=dict(id=big["id"]))
+    composite = hashlib.sha256(b"".join(hashlib.sha256(data[o:o + CHUNK]).digest() for o in range(0, len(data), CHUNK))).hexdigest()
+    assert props["checksum"] == f"sha256-chunked-{CHUNK}:{composite}" and [p["name"] for p in props["path"]] == ["Documents"]
+    assert len(objects()) - len(before) == 3 + 1 + 1 + 1 + 1 + 1 + 0
+    save_state(big=big["id"], big_sha=sha(data), notes=notes["id"], image=image["id"])
+    print("PASS 10 MiB file uploaded in verified chunks, streamed back identically with ranges and chunked reads, checksum recorded")
+
+    begun = api("POST", "/uploads", dict(parent="root", name="interrupted.bin", size=2 * CHUNK), expected=201)
+    chunk = os.urandom(CHUNK)
+    params = dict(id=begun["id"], offset=0)
+    assert api("PUT", "/upload", raw=chunk, params=dict(params, sha256=sha(b"other")), expected=422)["code"] == "CHECKSUM_MISMATCH"
+    assert api("PUT", "/upload", raw=chunk, params=dict(id=begun["id"], offset=CHUNK, sha256=sha(chunk)), expected=409)["code"] == "OFFSET_MISMATCH"
+    assert api("PUT", "/upload", raw=chunk[:100], params=dict(params, sha256=sha(chunk[:100])), expected=400)
+    assert api("PUT", "/upload", raw=chunk, params=dict(params, sha256=sha(chunk)))["received"] == CHUNK
+    assert api("PUT", "/upload", raw=chunk, params=dict(params, sha256=sha(chunk)), headers={"Content-Type": "application/json"})["received"] == CHUNK
+    assert api("POST", "/upload/complete", params=dict(id=begun["id"]), expected=409)["code"] == "UPLOAD_INCOMPLETE"
+    assert api("GET", "/upload", params=dict(id=begun["id"]))["received"] == CHUNK
+    reserved = api("GET", "/usage")["reserved"]
+    assert reserved == 2 * CHUNK
+    with_partial = len(objects())
+    api("DELETE", "/upload", params=dict(id=begun["id"]))
+    assert api("GET", "/usage")["reserved"] == 0
+    api("GET", "/upload", params=dict(id=begun["id"]), expected=404)
+    wait(lambda: len(objects()) == with_partial - 1, "cancelled upload content removal", 90)
+    print("PASS corrupted and out-of-order chunks refused, repeated chunks acknowledged once, cancellation releases quota and removes stored chunks")
+
+def structure():
+    state = load_state()
+    docs, reports, year, big = state["docs"], state["reports"], state["year"], state["big"]
+    node = api("GET", "/node", params=dict(id=big))
+    moved = api("PUT", "/node", dict(parent=reports), params=dict(id=big), headers={"If-Match": f'"{node["revision"]}"'})
+    assert moved["parent"] == reports
+    assert api("PUT", "/node", dict(name="stale.bin"), params=dict(id=big), headers={"If-Match": f'"{node["revision"]}"'}, expected=412)["code"] == "STALE_REVISION"
+    api("PUT", "/node", dict(name="x"), params=dict(id=big), expected=428)
+    folder = api("GET", "/node", params=dict(id=docs))
+    assert api("PUT", "/node", dict(parent=year), params=dict(id=docs), headers={"If-Match": f'"{folder["revision"]}"'}, expected=400)["code"] == "INVALID_MOVE"
+    assert api("POST", "/nodes/move", dict(ids=[docs], parent=docs), expected=400)["code"] == "INVALID_MOVE"
+    renamed = api("PUT", "/node", dict(name="Archive.bin"), params=dict(id=big), headers={"If-Match": f'"{moved["revision"]}"'})
+    assert renamed["name"] == "Archive.bin"
+    clash = upload("Archive.bin", b"clash", parent=docs)
+    assert api("POST", "/nodes/move", dict(ids=[clash["id"], state["notes"]], parent=reports), expected=409)["code"] == "NAME_TAKEN"
+    assert children(docs)[0] and any(i["id"] == state["notes"] for i in children(docs)[0])
+    print("PASS rename and move with optimistic revisions; cycles refused; a conflicting bulk move changes nothing")
+
+    before = len(objects())
+    copied = api("POST", "/nodes/copy", dict(ids=[docs], parent="root"))["copied"]
+    [copy] = [i for i in children()[0] if i["id"] in copied]
+    assert copy["name"] == "Documents (1)"
+    copy_reports = next(i for i in children(copy["id"])[0] if i["name"] == "Reports")
+    copy_big = next(i for i in children(copy_reports["id"])[0] if i["name"] == "Archive.bin")
+    assert sha(download(copy_big["id"])) == state["big_sha"] and copy_big["id"] != big
+    assert len(objects()) - before == 3 + 1 + 1 + 1
+    assert api("POST", "/nodes/copy", dict(ids=[docs], parent=year), expected=400)["code"] == "INVALID_MOVE"
+    print("PASS recursive copy duplicates content inside the organization namespace and numbers the new name")
+
+    usage_before = api("GET", "/usage")["used"]
+    api("POST", "/nodes/trash", dict(ids=[copy["id"]]))
+    assert copy["id"] not in [i["id"] for i in children()[0]]
+    assert all(i["id"] != copy_big["id"] for i in api("GET", "/search", params=dict(q="archive"))["items"])
+    trash = api("GET", "/trash")
+    assert [i["id"] for i in trash["items"]] == [copy["id"]] and trash["retentionDays"] == 30
+    api("GET", "/content", params=dict(id=copy_big["id"]), expected=404)
+    restored = api("POST", "/nodes/restore", dict(ids=[copy["id"]]))["restored"]
+    assert restored[0]["parent"] is None and sha(download(copy_big["id"])) == state["big_sha"]
+    api("POST", "/nodes/delete", dict(ids=[copy["id"]]), expected=409)
+    api("POST", "/nodes/trash", dict(ids=[copy_reports["id"]]))
+    api("POST", "/nodes/trash", dict(ids=[copy["id"]]))
+    # The inner folder's original location is trashed, so it restores to My files.
+    inner = api("POST", "/nodes/restore", dict(ids=[copy_reports["id"]]))["restored"][0]
+    assert inner["parent"] is None and inner["name"] == "Reports"
+    api("POST", "/nodes/trash", dict(ids=[copy_reports["id"]]))
+    with_copy = len(objects())
+    assert api("POST", "/trash/empty")["deleted"] == 2
+    assert api("GET", "/trash")["items"] == []
+    wait(lambda: len(objects()) == with_copy - 6, "permanent deletion of stored content", 120)
+    assert api("GET", "/usage")["used"] < usage_before
+    print("PASS trash hides whole subtrees from listing, search and download; restore returns to the folder or My files; deleting forever removes stored content and frees quota")
+
+    api("PUT", "/favorite", params=dict(id=state["notes"]))
+    api("PUT", "/favorite", params=dict(id=reports))
+    assert [i["name"] for i in api("GET", "/favorites")["items"]] == ["Reports", "notes.txt"]
+    assert all(i["favorite"] for i in api("GET", "/favorites")["items"])
+    api("DELETE", "/favorite", params=dict(id=reports))
+    assert [i["name"] for i in api("GET", "/favorites")["items"]] == ["notes.txt"]
+    download(state["notes"])
+    assert api("GET", "/recent")["items"][0]["id"] == state["notes"]
+    assert api("GET", "/recent")["items"][0]["kind"] == "file"
+    hits = api("GET", "/search", params=dict(q="ARCHIVE"))["items"]
+    assert {(h["name"], h["location"]) for h in hits} == {("Archive.bin", "Reports"), ("Archive.bin", "Documents")}
+    assert api("GET", "/search", params=dict(q="%"))["items"] == []
+    upload("100%_done.txt", b"x")
+    assert [h["name"] for h in api("GET", "/search", params=dict(q="%_"))["items"]] == ["100%_done.txt"]
+    print("PASS favorites, recent files and case-insensitive name search with literal wildcards")
+
+    for name in ("b-small", "a-large", "c-mid"):
+        upload(name, os.urandom({"b-small": 10, "a-large": 3000, "c-mid": 200}[name]), parent=year)
+    api("POST", "/folders", dict(parent=year, name="z-folder"), expected=201)
+    by_name = [i["name"] for i in children(year, sort="name")[0]]
+    assert by_name == ["z-folder", "a-large", "b-small", "c-mid"], by_name
+    by_size = [i["name"] for i in children(year, sort="size", order="desc")[0]]
+    assert by_size == ["z-folder", "a-large", "c-mid", "b-small"], by_size
+    paged = children(year, sort="modified", order="desc", limit=1)[0]
+    assert [i["name"] for i in paged] == ["z-folder", "c-mid", "a-large", "b-small"], paged
+    api("GET", "/nodes", params=dict(parent=year, sort="owner"), expected=400)
+    print("PASS sorting by name, size and modified with folders first and stable keyset pagination")
+
+def isolation():
+    state = load_state()
+    peer = dict(who=other)
+    elsewhere = dict(org="org-second")
+    for who in (peer, elsewhere):
+        api("GET", "/node", params=dict(id=state["big"]), expected=404, **who)
+        api("GET", "/nodes", params=dict(parent=state["docs"]), expected=404, **who)
+        api("GET", "/content", params=dict(id=state["big"]), expected=404, **who)
+        api("GET", "/content/chunk", params=dict(id=state["big"], seq=0), expected=404, **who)
+        api("POST", "/nodes/trash", dict(ids=[state["big"]]), expected=404, **who)
+        api("POST", "/nodes/copy", dict(ids=[state["big"]], parent="root"), expected=404, **who)
+        api("POST", "/nodes/move", dict(ids=[state["big"]], parent="root"), expected=404, **who)
+        api("POST", "/folders", dict(parent=state["docs"], name="intrusion"), expected=404, **who)
+        api("POST", "/uploads", dict(parent=state["docs"], name="intrusion", size=1), expected=404, **who)
+        api("PUT", "/favorite", params=dict(id=state["big"]), expected=404, **who)
+        assert children(**who)[0] == [] or all(i["name"] != "Documents" for i in children(**who)[0])
+        assert api("GET", "/search", params=dict(q="archive"), **who)["items"] == []
+    begun = api("POST", "/uploads", dict(parent="root", name="mine.bin", size=10), expected=201)
+    api("GET", "/upload", params=dict(id=begun["id"]), expected=404, **peer)
+    api("PUT", "/upload", raw=b"0123456789", params=dict(id=begun["id"], offset=0, sha256=sha(b"0123456789")), expected=404, **peer)
+    api("DELETE", "/upload", params=dict(id=begun["id"]), expected=404, **peer)
+    api("DELETE", "/upload", params=dict(id=begun["id"]))
+    upload("second-org.txt", b"another organization", **elsewhere)
+    assert namespace("org-second").exists() and namespace("org-second") != namespace("org-first")
+    assert objects("org-second") and not set(objects("org-second")) & set(objects("org-first"))
+    api("GET", "/usage", auth=False, expected=401)
+    api("GET", "/usage", org="org-third", expected=403)
+    print("PASS other members and organizations cannot read, list, change or upload into a member's files; storage namespaces are organization-scoped")
+
+def quota():
+    usage = api("GET", "/usage")
+    room = QUOTA - usage["used"]
+    assert api("POST", "/uploads", dict(parent="root", name="huge.bin", size=room + 1), expected=507)["code"] == "QUOTA_EXCEEDED"
+    first = api("POST", "/uploads", dict(parent="root", name="half.bin", size=room // 2 + 1), expected=201)
+    assert api("POST", "/uploads", dict(parent="root", name="half2.bin", size=room // 2 + 1), expected=507)["code"] == "QUOTA_EXCEEDED"
+    assert api("GET", "/usage")["reserved"] == room // 2 + 1
+    assert api("POST", "/nodes/copy", dict(ids=[load_state()["docs"]], parent="root"), expected=(200, 507))
+    api("DELETE", "/upload", params=dict(id=first["id"]))
+    assert api("GET", "/usage")["reserved"] == 0
+    other_usage = api("GET", "/usage", who=other)
+    assert other_usage["used"] == 0 and other_usage["quota"] == QUOTA
+    api("POST", "/uploads", dict(parent="root", name="too-big", size=(1 << 40) + 1), expected=413)
+    print("PASS per-member quota counts stored content and active reservations; oversize uploads refused")
+
+def interrupted():
+    data = os.urandom(3 * CHUNK - 5)
+    begun = api("POST", "/uploads", dict(parent="root", name="resumable.bin", size=len(data)), expected=201)
+    api("PUT", "/upload", raw=data[:CHUNK], params=dict(id=begun["id"], offset=0, sha256=sha(data[:CHUNK])))
+    (root / "resumable.bin").write_bytes(data)
+    stray = namespace("org-first") / uuid4().hex / "00000000"
+    stray.parent.mkdir(parents=True)
+    stray.write_bytes(b"unreferenced")
+    old = time.time() - 3 * 86400
+    os.utime(stray, (old, old))
+    save_state(resumable=begun["id"], stray=str(stray))
+    print("PASS an upload was interrupted after its first chunk and an unreferenced object was planted")
+
+def resumed():
+    ready()
+    state = load_state()
+    data = (root / "resumable.bin").read_bytes()
+    [pending] = [u for u in api("GET", "/uploads")["items"] if u["id"] == state["resumable"]]
+    assert pending["received"] == CHUNK and pending["name"] == "resumable.bin"
+    for offset in range(pending["received"], len(data), CHUNK):
+        api("PUT", "/upload", raw=data[offset:offset + CHUNK], params=dict(id=pending["id"], offset=offset, sha256=sha(data[offset:offset + CHUNK])))
+    done = api("POST", "/upload/complete", params=dict(id=pending["id"]), expected=201)
+    assert download(done["id"]) == data
+    wait(lambda: not Path(state["stray"]).exists(), "orphaned object reconciliation", 120)
+    print("PASS after a Files restart the interrupted upload resumed from the stored offset with identical content; the unreferenced object was reconciled away")
+
+def expiring():
+    data = os.urandom(CHUNK + 10)
+    begun = api("POST", "/uploads", dict(parent="root", name="abandoned.bin", size=len(data)), expected=201)
+    api("PUT", "/upload", raw=data[:CHUNK], params=dict(id=begun["id"], offset=0, sha256=sha(data[:CHUNK])))
+    save_state(abandoned=begun["id"], abandoned_objects=len(objects()))
+    assert api("GET", "/usage")["reserved"] == len(data)
+
+def expired():
+    state = load_state()
+    wait(lambda: api("GET", "/usage")["reserved"] == 0 and len(objects()) == state["abandoned_objects"] - 1, "expired upload cleanup", 120)
+    api("GET", "/upload", params=dict(id=state["abandoned"]), expected=404)
+    print("PASS an expired upload released its reservation and its stored chunks were removed")
+
+def timed(fn):
+    start = time.perf_counter()
+    result = fn()
+    return result, time.perf_counter() - start
+
+def performance():
+    data = os.urandom(256 * 1024 * 1024)
+    node, up = timed(lambda: upload("large-256mib.bin", data))
+    got, down = timed(lambda: download(node["id"]))
+    assert sha(got) == sha(data)
+    print("PASS 256 MiB file uploaded and streamed back with an identical SHA-256")
+    print("MEASURE " + json.dumps({"upload_256mib_seconds": round(up, 2), "upload_mib_per_s": round(256 / up, 1),
+                                    "download_256mib_seconds": round(down, 2), "download_mib_per_s": round(256 / down, 1)}))
+    del got, data
+    blobs = [os.urandom(32 * 1024 * 1024) for _ in range(4)]
+    def one(i):
+        n = upload(f"parallel-{i}.bin", blobs[i])
+        return sha(download(n["id"])) == sha(blobs[i])
+    (results, parallel) = timed(lambda: list(concurrent.futures.ThreadPoolExecutor(4).map(one, range(4))))
+    assert all(results)
+    print("PASS four concurrent 32 MiB transfers completed with identical content")
+    print("MEASURE " + json.dumps({"concurrent_4x32mib_round_trip_seconds": round(parallel, 2)}))
+    del blobs
+    big = api("POST", "/folders", dict(parent="root", name="Large folder"), expected=201)
+    def make(i):
+        api("POST", "/folders", dict(parent=big["id"], name=f"item-{i:05d}"), expected=201)
+    _, created = timed(lambda: list(concurrent.futures.ThreadPoolExecutor(8).map(make, range(5000))))
+    pages = []
+    after = None
+    while True:
+        page, seconds = timed(lambda: api("GET", "/nodes", params=dict(parent=big["id"], limit=500, **({"after": after} if after else {}))))
+        pages.append(seconds)
+        after = page["nextCursor"]
+        if not after:
+            break
+    total, listing = timed(lambda: children(big["id"], limit=500)[0])
+    assert len(total) == 5000 and [i["name"] for i in total] == sorted(i["name"] for i in total)
+    searches = [timed(lambda: api("GET", "/search", params=dict(q=f"item-0{i}")))[1] for i in range(20)]
+    print("PASS a 5,000-item folder lists completely and in order through keyset pages; search answers across it")
+    print("MEASURE " + json.dumps({"create_5000_folders_seconds": round(created, 1), "list_page_500_p50_ms": round(statistics.median(pages) * 1000, 1),
+        "list_page_500_max_ms": round(max(pages) * 1000, 1), "list_all_5000_seconds": round(listing, 2),
+        "search_p50_ms": round(statistics.median(searches) * 1000, 1), "search_max_ms": round(max(searches) * 1000, 1)}))
+
+def outage():
+    state = load_state()
+    assert children()[0]
+    failed = api("GET", "/content/chunk", params=dict(id=state["notes"], seq=0), expected=503)
+    assert failed["code"] == "STORAGE_UNAVAILABLE"
+    print("PASS with storage unreachable, folders stay browsable and transfers fail with a clear storage error")
+
+def recovered():
+    state = load_state()
+    wait(lambda: (lambda r: r)(_quiet_download(state["big"])), "storage recovery", 120)
+    assert sha(download(state["big"])) == state["big_sha"]
+    print("PASS transfers resume after storage recovers")
+
+def _quiet_download(node):
+    try:
+        return download(node)
+    except AssertionError:
+        return None
+
+def withdrawn():
+    api("GET", "/usage", expected=403)
+    api("GET", "/nodes", expected=403)
+    api("GET", "/usage", who=other)
+    print("PASS withdrawn permission denies the next request while other members keep access")
+
+def sharing():
+    state = load_state()
+    docs, reports, year, big = state["docs"], state["reports"], state["year"], state["big"]
+    peer = dict(who=other)
+    api("GET", "/shares", params=dict(id=docs), expected=404, **peer)
+    api("POST", "/shares", dict(granteeId=other, role="viewer"), params=dict(id=docs), expected=404, **peer)
+    assert api("POST", "/shares", dict(granteeId=alice, role="viewer"), params=dict(id=docs), expected=400)
+    api("POST", "/shares", dict(granteeId=other, role="owner"), params=dict(id=docs), expected=400)
+    granted = api("POST", "/shares", dict(granteeId=other, role="viewer"), params=dict(id=docs))
+    assert [(g["actorId"], g["role"]) for g in granted["people"]] == [(other, "viewer")]
+    assert next(i for i in children()[0] if i["id"] == docs)["shared"] is True
+    shared = api("GET", "/shared", **peer)["items"]
+    assert [(i["name"], i["access"], i["shared"]) for i in shared] == [("Documents", "viewer", False)], shared
+    inside, folder = children(docs, **peer)
+    assert folder["access"] == "viewer" and folder["shared"] is True and [p["name"] for p in folder["path"]] == ["Documents"]
+    assert all(i["access"] == "viewer" for i in inside)
+    _, deep = children(year, **peer)
+    assert [p["name"] for p in deep["path"]] == ["Documents", "Reports", "2026"]
+    assert sha(download(big, **peer)) == state["big_sha"]
+    print("PASS a folder shared with a viewer appears in Shared with me; everything inside is readable through inherited access")
+
+    denied = "PERMISSION_DENIED"
+    assert api("POST", "/folders", dict(parent=docs, name="viewer folder"), expected=403, **peer)["code"] == denied
+    assert api("POST", "/uploads", dict(parent=docs, name="viewer.txt", size=1), expected=403, **peer)["code"] == denied
+    node = api("GET", "/node", params=dict(id=state["notes"]), **peer)
+    assert node["access"] == "viewer" and node["inShared"] is True
+    assert api("PUT", "/node", dict(name="x.txt"), params=dict(id=state["notes"]), headers={"If-Match": f'"{node["revision"]}"'}, expected=403, **peer)["code"] == denied
+    assert api("POST", "/nodes/trash", dict(ids=[state["notes"]]), expected=403, **peer)["code"] == denied
+    assert api("POST", "/uploads", dict(parent="root", name="v", size=1, replace=state["notes"]), expected=403, **peer)["code"] == denied
+    before = api("GET", "/usage")["used"]
+    copied = api("POST", "/nodes/copy", dict(ids=[big], parent="root"), **peer)["copied"]
+    assert api("GET", "/usage", **peer)["used"] >= 10 * 1024 * 1024 and api("GET", "/usage")["used"] == before
+    assert sha(download(copied[0], **peer)) == state["big_sha"]
+    api("POST", "/nodes/trash", dict(ids=copied), **peer)
+    api("POST", "/trash/empty", **peer)
+    print("PASS viewers cannot create, upload, rename, revise or trash; copying into their own files charges their own quota")
+
+    api("POST", "/shares", dict(granteeId=other, role="editor"), params=dict(id=docs))
+    made = api("POST", "/folders", dict(parent=docs, name="From editor"), expected=201, **peer)
+    assert made["access"] == "editor"
+    alice_before = api("GET", "/usage")["used"]
+    contributed = upload("editor.txt", b"written by an editor", parent=docs, **peer)
+    assert api("GET", "/usage")["used"] == alice_before + 20, "content added by an editor counts against the owner"
+    assert any(i["id"] == contributed["id"] for i in children(docs)[0])
+    renamed = api("PUT", "/node", dict(name="editor-notes.txt"), params=dict(id=contributed["id"]),
+                  headers={"If-Match": f'"{contributed["revision"]}"'}, **peer)
+    api("POST", "/nodes/move", dict(ids=[contributed["id"]], parent=made["id"]), **peer)
+    assert api("POST", "/nodes/move", dict(ids=[contributed["id"]], parent="root"), expected=400, **peer)["code"] == "CROSS_OWNER_MOVE"
+    assert api("POST", "/nodes/trash", dict(ids=[docs]), expected=403, **peer)["code"] == denied
+    api("POST", "/nodes/trash", dict(ids=[contributed["id"]]), **peer)
+    assert [i["id"] for i in api("GET", "/trash")["items"]] == [renamed["id"]]
+    assert api("GET", "/trash", **peer)["items"] == []
+    api("POST", "/nodes/restore", dict(ids=[contributed["id"]]))
+    api("PUT", "/favorite", params=dict(id=docs), **peer)
+    assert [i["name"] for i in api("GET", "/favorites", **peer)["items"]] == ["Documents"]
+    print("PASS editors add, rename and move inside the shared folder (owner charged); they cannot move items out or trash the shared folder; their deletions go to the owner's trash")
+
+    api("DELETE", "/shares", params=dict(id=docs, actor=other))
+    api("GET", "/node", params=dict(id=docs), expected=404, **peer)
+    api("GET", "/content", params=dict(id=big), expected=404, **peer)
+    api("POST", "/folders", dict(parent=docs, name="after withdrawal"), expected=404, **peer)
+    assert api("GET", "/shared", **peer)["items"] == [] and api("GET", "/favorites", **peer)["items"] == []
+    assert api("GET", "/recent", **peer)["items"] == []
+    save_state(editor_folder=made["id"], editor_file=contributed["id"])
+    print("PASS withdrawing a share denies the very next request and removes the items from Shared with me, Favorites and Recent")
+
+def groups():
+    state = load_state()
+    member = dict(who=carol)
+    # The recipient directory refuses a group that is not admitted for Files before Files' own admission check.
+    assert api("POST", "/shares", dict(groupId="other-team", role="viewer"), params=dict(id=state["reports"]), expected=403)["code"] == "ACCESS_DENIED"
+    api("POST", "/shares", dict(groupId="files-team", role="editor"), params=dict(id=state["reports"]))
+    assert [g["groupId"] for g in api("GET", "/shares", params=dict(id=state["reports"]))["groups"]] == ["files-team"]
+    assert [(i["name"], i["access"]) for i in api("GET", "/shared", **member)["items"]] == [("Reports", "editor")]
+    upload("group.txt", b"from a group member", parent=state["reports"], **member)
+    api("GET", "/node", params=dict(id=state["reports"]), expected=404, who=other)
+    print("PASS an admitted group grant gives current members inherited editor access; unadmitted groups are refused")
+
+def groups_withdrawn():
+    state = load_state()
+    member = dict(who=carol)
+    api("GET", "/node", params=dict(id=state["reports"]), expected=404, **member)
+    assert api("GET", "/shared", **member)["items"] == []
+    api("DELETE", "/shares", params=dict(id=state["reports"], group="files-team"))
+    print("PASS leaving the group withdrew group-derived access on the next request")
+
+def revisions():
+    state = load_state()
+    notes = state["notes"]
+    first = download(notes)
+    begun = api("POST", "/uploads", dict(parent="root", name="ignored", size=13, replace=notes), expected=201)
+    api("PUT", "/upload", raw=b"second edition", params=dict(id=begun["id"], offset=0, sha256=sha(b"second edition")), expected=400)
+    api("PUT", "/upload", raw=b"second editio", params=dict(id=begun["id"], offset=0, sha256=sha(b"second editio")))
+    revised = api("POST", "/upload/complete", params=dict(id=begun["id"]), expected=201)
+    assert revised["id"] == notes and revised["name"] == "notes.txt" and revised["size"] == 13
+    history = api("GET", "/revisions", params=dict(id=notes))["items"]
+    assert [(r["number"], r["current"]) for r in history] == [(2, True), (1, False)] and all(r["byMe"] for r in history)
+    assert download(notes) == b"second editio"
+    assert api("GET", "/content", params=dict(id=notes, revision=1), binary=True)[0] == first
+    assert base64.b64decode(api("GET", "/content/chunk", params=dict(id=notes, seq=0, revision=1))["data"]) == first
+    api("GET", "/content", params=dict(id=notes, revision=9), expected=404)
+    used = api("GET", "/usage")["used"]
+    stale = api("POST", "/revision/restore", params=dict(id=notes, number=1), headers={"If-Match": '"1"'}, expected=412)
+    assert stale["code"] == "STALE_REVISION"
+    restored = api("POST", "/revision/restore", params=dict(id=notes, number=1), headers={"If-Match": f'"{revised["revision"]}"'})
+    assert restored["size"] == len(first) and download(notes) == first
+    assert [r["number"] for r in api("GET", "/revisions", params=dict(id=notes))["items"]] == [3, 2, 1]
+    assert api("GET", "/usage")["used"] == used, "restoring reuses stored content"
+    api("POST", "/shares", dict(granteeId=other, role="viewer"), params=dict(id=notes))
+    assert len(api("GET", "/revisions", params=dict(id=notes), who=other)["items"]) == 3
+    api("POST", "/revision/restore", params=dict(id=notes, number=2), headers={"If-Match": f'"{restored["revision"]}"'}, expected=403, who=other)
+    api("DELETE", "/shares", params=dict(id=notes, actor=other))
+    save_state(notes_first=base64.b64encode(first).decode())
+    print("PASS new versions upload resumably as revisions; earlier revisions download and restore without new storage; viewers cannot restore")
+
+def retention():
+    assert api("GET", "/settings") == {"trashDays": 30, "keepRevisions": 25, "revisionDays": None}
+    for bad in (dict(trashDays=0, keepRevisions=5), dict(trashDays=30, keepRevisions=0), dict(trashDays=366, keepRevisions=5),
+                dict(trashDays=30, keepRevisions=5, revisionDays=0)):
+        api("PUT", "/settings", bad, expected=400)
+    # The second revision's content is one stored object holding exactly its bytes.
+    pruned = lambda: [f for f in namespace("org-first").rglob("*") if f.is_file() and f.stat().st_size == 13 and f.read_bytes() == b"second editio"]
+    assert len(pruned()) == 1
+    used = api("GET", "/usage")["used"]
+    assert api("PUT", "/settings", dict(trashDays=1, keepRevisions=1)) == {"trashDays": 1, "keepRevisions": 1, "revisionDays": None}
+    state = load_state()
+    wait(lambda: len(api("GET", "/revisions", params=dict(id=state["notes"]))["items"]) == 1, "revision retention", 120)
+    assert base64.b64encode(download(state["notes"])).decode() == state["notes_first"]
+    wait(lambda: not pruned(), "pruned revision content removal", 120)
+    assert api("GET", "/usage")["used"] == used - 13
+    doomed = upload("expiring.txt", b"trash me")
+    api("POST", "/nodes/trash", dict(ids=[doomed["id"]]))
+    save_state(expiring=doomed["id"])
+    print("PASS retention settings validated; keeping one revision pruned older revisions and their unshared content")
+
+def retention_applied():
+    state = load_state()
+    wait(lambda: all(i["id"] != state["expiring"] for i in api("GET", "/trash")["items"]), "trash retention", 120)
+    api("PUT", "/settings", dict(trashDays=30, keepRevisions=25))
+    print("PASS trash older than the member's retention period was deleted automatically")
+
+def quota_override():
+    usage = api("GET", "/usage")
+    assert usage["quota"] == usage["used"] + 1000, usage
+    assert api("POST", "/uploads", dict(parent="root", name="over.bin", size=1001), expected=507)["code"] == "QUOTA_EXCEEDED"
+    assert api("GET", "/usage", who=other)["quota"] == QUOTA
+    print("PASS an operator quota override applies to that member only")
+
+def quota_default():
+    assert api("GET", "/usage")["quota"] == QUOTA
+    print("PASS clearing the override restores the storage profile default")
+
+def zip_of(archive):
+    data = b""
+    for seq in range(archive["chunks"]):
+        data += base64.b64decode(api("GET", "/archive/chunk", params=dict(id=archive["id"], seq=seq))["data"])
+    return data
+
+def archives():
+    import io, zipfile
+    state = load_state()
+    archive = api("POST", "/archives", dict(id=state["docs"]), expected=201)
+    assert archive["name"] == "Documents.zip"
+    data = zip_of(archive)
+    assert len(data) == archive["size"]
+    with zipfile.ZipFile(io.BytesIO(data)) as bundle:
+        assert bundle.testzip() is None
+        names = bundle.namelist()
+        assert "Documents/" in names and "Documents/Reports/" in names and "Documents/notes.txt" in names, names
+        assert hashlib.sha256(bundle.read("Documents/Reports/Archive.bin")).hexdigest() == state["big_sha"]
+        assert bundle.read("Documents/notes.txt") == download(state["notes"])
+        assert not any("expiring" in n for n in names)
+    api("POST", "/archives", dict(id=state["notes"]), expected=404)
+    api("POST", "/archives", dict(id=state["docs"]), expected=404, who=other)
+    api("GET", "/archive/chunk", params=dict(id=archive["id"], seq=0), expected=404, who=other)
+    api("POST", "/shares", dict(granteeId=other, role="viewer"), params=dict(id=state["reports"]))
+    shared = api("POST", "/archives", dict(id=state["reports"]), expected=201, who=other)
+    api("GET", "/archive/chunk", params=dict(id=shared["id"], seq=0), who=other)
+    api("DELETE", "/shares", params=dict(id=state["reports"], actor=other))
+    api("GET", "/archive/chunk", params=dict(id=shared["id"], seq=0), expected=404, who=other)
+    empty = api("POST", "/folders", dict(parent="root", name="Empty"), expected=201)
+    with zipfile.ZipFile(io.BytesIO(zip_of(api("POST", "/archives", dict(id=empty["id"]), expected=201)))) as bundle:
+        assert bundle.namelist() == ["Empty/"]
+    print("PASS folder downloads are valid ZIP archives with verified content, exclude trash, follow shared access and stop when access is withdrawn")
+
+def used_bytes():
+    print(api("GET", "/usage")["used"])
+
+def ui_seed():
+    ready()
+    print("PASS Files ready for the browser verification")
+
+def capabilities():
+    """org.example.files.resources 1.0.0 (prds/files-capabilities.md, C-1 to C-4)."""
+    org = "org-first"
+    share = api("POST", "/folders", dict(parent="root", name="Capability share"), expected=201)
+    deep = api("POST", "/folders", dict(parent=share["id"], name="Deep"), expected=201)
+    report = upload("needle-report.txt", b"shared needle", parent=deep["id"])
+    private = upload("needle-private.txt", b"private needle")
+    api("POST", "/shares", dict(granteeId=other, role="viewer"), params=dict(id=share["id"]))
+    api("POST", "/shares", dict(groupId="files-team", role="editor"), params=dict(id=share["id"]))
+
+    def names(page):
+        return sorted(i["name"] for i in page["items"])
+    mine = api("GET", "/resources/search", params=dict(q="NEEDLE"))
+    assert names(mine) == ["needle-private.txt", "needle-report.txt"], mine
+    item = next(i for i in mine["items"] if i["name"] == "needle-report.txt")
+    assert item["reference"] == dict(provider="org.example.files", organization=org, id=report["id"], revision=None)
+    assert item["kind"] == "file" and item["access"] == "owner" and item["revision"] == 1 and item["location"] == "Deep"
+    assert item["target"] is None and item["source"] is None and item["size"] == len(b"shared needle")
+    for who, access in ((other, "viewer"), (carol, "editor")):
+        found = api("GET", "/resources/search", params=dict(q="needle"), who=who)
+        assert [(i["name"], i["access"], i["location"]) for i in found["items"]] == [("needle-report.txt", access, "Deep")], found
+        assert [i["name"] for i in api("GET", "/search", params=dict(q="needle"), who=who)["items"]] == ["needle-report.txt"]
+        top = api("GET", "/resources/search", params=dict(q="capability"), who=who)["items"]
+        assert [(i["name"], i["location"]) for i in top] == [("Capability share", "Shared with me")], top
+    assert api("GET", "/resources/search", params=dict(q="needle", kinds="folder"))["items"] == []
+    page = api("GET", "/resources/search", params=dict(q="needle", limit=1))
+    assert len(page["items"]) == 1 and page["nextCursor"]
+    rest = api("GET", "/resources/search", params=dict(q="needle", limit=1, after=page["nextCursor"]))
+    assert [i["name"] for i in page["items"] + rest["items"]] == ["needle-private.txt", "needle-report.txt"]
+    api("GET", "/resources/search", params=dict(q=""), expected=400)
+    print("PASS search covers the member's own entries and entries shared individually or through a current group, inside shared folders, never unshared entries; location stops at the topmost share")
+
+    shared = api("GET", "/resources", params=dict(parent="shared"), who=other)
+    assert [(i["name"], i["kind"], i["access"]) for i in shared["items"]] == [("Capability share", "folder", "viewer")], shared
+    assert shared["folder"]["name"] == "Shared with me" and shared["folder"]["reference"] is None
+    inside = api("GET", "/resources", params=dict(parent=share["id"]), who=other)
+    assert inside["folder"]["reference"]["id"] == share["id"] and inside["folder"]["access"] == "viewer" and inside["folder"]["path"] == []
+    assert [i["name"] for i in inside["items"]] == ["Deep"]
+    deeper = api("GET", "/resources", params=dict(parent=deep["id"]), who=other)
+    assert [p["name"] for p in deeper["folder"]["path"]] == ["Capability share"], deeper["folder"]
+    root = api("GET", "/resources", params=dict(kinds="folder"))
+    assert "Capability share" in [i["name"] for i in root["items"]] and all(i["kind"] == "folder" for i in root["items"])
+    assert root["folder"] == dict(reference=None, name="My files", access="owner", path=[])
+    api("GET", "/resources", params=dict(parent=private["id"]), expected=404, who=other)
+    api("GET", "/resources", params=dict(kinds="file,file"), expected=400)
+    print("PASS resources browse the member's own space, Shared with me and readable folders with references, access and visible paths only")
+
+    resolved = api("GET", "/resources/resolve", params=dict(id=report["id"]), who=other)
+    assert resolved["access"] == "viewer" and resolved["reference"]["revision"] is None
+    api("GET", "/resources/resolve", params=dict(id=private["id"]), expected=404, who=other)
+    first = api("GET", "/resources/resolve", params=dict(id=report["id"], revision=1), who=other)
+    assert first["reference"]["revision"] == 1 and first["size"] == len(b"shared needle")
+    api("GET", "/resources/resolve", params=dict(id=report["id"], revision=2), expected=404)
+    api("GET", "/resources/resolve", params=dict(id=share["id"], revision=1), expected=404)
+    print("PASS resolve returns an entry or named revision only while the member can read it")
+
+    before = api("GET", "/usage")["used"]
+    target = dict(provider="org.example.documents", organization=org, id="doc-1", revision=None)
+    link = api("POST", "/links", dict(parent=share["id"], name="Plan", target=target), expected=201)
+    assert link["kind"] == "link" and link["target"] == target and link["size"] == 0 and link["contentType"] == ""
+    again = api("POST", "/links", dict(parent=share["id"], name="Plan", target=target), expected=201)
+    assert again["name"] == "Plan (1)"
+    assert api("GET", "/usage")["used"] == before
+    for bad in (dict(target, provider="org.example.files"), dict(target, organization="org-second"), dict(target, id="bad id"),
+                dict(target, provider="Documents"), dict(target, revision=0)):
+        api("POST", "/links", dict(parent=share["id"], name="Bad", target=bad), expected=400)
+    assert api("POST", "/links", dict(parent=share["id"], name="Viewer link", target=target), expected=403, who=other)["code"] == "PERMISSION_DENIED"
+    api("POST", "/links", dict(parent=share["id"], name="Editor link", target=target), expected=201, who=carol)
+    link_id = link["reference"]["id"]
+    assert api("GET", "/node", params=dict(id=link_id))["target"] == target
+    # Contract errors: a link, a missing entry and an unreadable entry are the same NOT_FOUND (no existence signal); a
+    # malformed identifier (for example a client sending "undefined") is the versioned INVALID_REQUEST JSON error.
+    unreadable = api("POST", "/folders", dict(parent="root", name="Unreadable"), expected=201, who=other)["id"]
+    shapes = set()
+    for who, ident in ((alice, link_id), (alice, str(uuid4())), (alice, unreadable), (carol, link_id), (other, link_id)):
+        error = api("GET", "/content/chunk", params=dict(id=ident, seq=0), expected=404, who=who)
+        shapes.add((error["code"], error["message"], tuple(sorted(error))))
+    assert shapes == {("NOT_FOUND", "This item could not be found.", ("code", "message", "requestId"))}, shapes
+    for params in (dict(id="undefined", seq=0), dict(id=link_id), dict(id=link_id, seq="x"), dict(id=link_id, seq=0, extra=1)):
+        error = api("GET", "/content/chunk", params=params, expected=400)
+        assert error["code"] == "INVALID_REQUEST" and set(error) == {"code", "message", "requestId"}, error
+    api("GET", "/content", params=dict(id=link_id), expected=404)
+    api("POST", "/uploads", dict(parent="root", name="x", size=1, replace=link_id), expected=404)
+    listed = api("GET", "/nodes", params=dict(parent=share["id"]))["items"]
+    assert [i["kind"] for i in listed] == ["folder", "link", "link", "link"], listed
+    copied = api("POST", "/nodes/copy", dict(ids=[link_id], parent="root"))["copied"]
+    assert api("GET", "/node", params=dict(id=copied[0]))["target"] == target
+    api("POST", "/nodes/move", dict(ids=[copied[0]], parent=deep["id"]))
+    api("POST", "/nodes/trash", dict(ids=[copied[0]]))
+    api("POST", "/nodes/restore", dict(ids=[copied[0]]))
+    archive = api("POST", "/archives", dict(id=share["id"]), expected=201)
+    assert archive["entries"] == 3, archive  # the folder, Deep and needle-report.txt; links are omitted
+    assert [i["name"] for i in api("GET", "/resources/search", params=dict(q="plan", kinds="link"))["items"]] == ["Plan", "Plan", "Plan (1)"]
+    print("PASS links store only a same-organization reference: no content or quota, numbered names, editors only; they copy, move, trash and restore, and are omitted from archives and content reads")
+    print("PASS link content reads are NOT_FOUND exactly like missing or unreadable entries, and malformed queries are the versioned INVALID_REQUEST error")
+
+    source = dict(provider="org.example.mail", label="Mail attachment")
+    begun = api("POST", "/uploads", dict(parent=share["id"], name="needle-report.txt", size=5, source=source), expected=201, who=carol)
+    api("PUT", "/upload", raw=b"mail!", params=dict(id=begun["id"], offset=0, sha256=sha(b"mail!")), who=carol)
+    saved = api("POST", "/upload/complete", params=dict(id=begun["id"]), expected=201, who=carol)
+    assert saved["source"] == source and saved["access"] == "editor"
+    imported = api("GET", "/resources/resolve", params=dict(id=saved["id"]))
+    assert imported["source"] == source and imported["access"] == "owner"
+    numbered = upload("needle-report.txt", b"twice", parent=deep["id"])
+    assert numbered["name"] == "needle-report (1).txt"
+    for bad in (dict(source, label="x" * 129), dict(source, label=" "), dict(source, provider="mail"), dict(source, extra=1)):
+        api("POST", "/uploads", dict(parent="root", name="s.txt", size=1, source=bad), expected=400)
+    assert api("GET", "/usage")["used"] == before + len(b"mail!") + len(b"twice"), "imports are charged to the folder owner"
+    save_state(cap_share=share["id"], cap_report=report["id"], cap_private=private["id"])
+    print("PASS the display-only source label is validated, stored and returned; imports into a shared folder are charged to its owner and numbered on conflict")
+
+def capabilities_withdrawn():
+    state = load_state()
+    member = dict(who=carol)
+    api("GET", "/resources/resolve", params=dict(id=state["cap_report"]), expected=404, **member)
+    assert api("GET", "/resources/search", params=dict(q="needle"), **member)["items"] == []
+    assert api("GET", "/resources", params=dict(parent="shared"), **member)["items"] == []
+    peer = dict(who=other)
+    assert api("GET", "/resources/resolve", params=dict(id=state["cap_report"]), **peer)["access"] == "viewer"
+    api("DELETE", "/shares", params=dict(id=state["cap_share"], actor=other))
+    api("GET", "/resources/resolve", params=dict(id=state["cap_report"]), expected=404, **peer)
+    api("GET", "/content/chunk", params=dict(id=state["cap_report"], seq=0), expected=404, **peer)
+    assert api("GET", "/resources/search", params=dict(q="needle"), **peer)["items"] == []
+    api("DELETE", "/shares", params=dict(id=state["cap_share"], group="files-team"))
+    ids = [state["cap_share"], state["cap_private"]]
+    api("POST", "/nodes/trash", dict(ids=ids))
+    api("POST", "/nodes/delete", dict(ids=ids))
+    print("PASS leaving the group or withdrawing an individual share removes the entries from resolve, browse, search and content reads on the next request")
+
+def ui_verify():
+    root_items = children()[0]
+    assert {i["name"] for i in root_items} == {"Projects"}, root_items
+    projects = children(root_items[0]["id"])[0]
+    assert {i["name"] for i in projects} == {"dropped.txt", "big.bin", "photo.png"}, projects
+    assert api("GET", "/trash")["items"] == [] and api("GET", "/uploads")["items"] == []
+    dropped = next(i for i in projects if i["name"] == "dropped.txt")
+    assert [r["number"] for r in api("GET", "/revisions", params=dict(id=dropped["id"]))["items"]] == [3, 2, 1]
+    assert download(dropped["id"]) == b"dropped content"
+    assert api("GET", "/settings")["keepRevisions"] == 10
+    assert api("GET", "/shares", params=dict(id=root_items[0]["id"])) == {"people": [], "groups": []}
+    usage = api("GET", "/usage")
+    # Stored bytes include the retained second version of dropped.txt.
+    assert usage["reserved"] == 0 and usage["used"] == sum(i["size"] for i in projects) + len(b"second version of the dropped file"), usage
+    print("PASS the service state matches the browser actions: moves, copies, permanent deletion and the cancelled upload")
+
+phases = dict(capabilities=capabilities, capabilities_withdrawn=capabilities_withdrawn, used_bytes=used_bytes, sharing=sharing, groups=groups, groups_withdrawn=groups_withdrawn, revisions=revisions, retention=retention,
+              retention_applied=retention_applied, quota_override=quota_override, quota_default=quota_default, archives=archives, ui_seed=ui_seed, ui_verify=ui_verify, prepare=prepare, setup=setup, transfer=transfer, structure=structure, isolation=isolation, quota=quota,
+              interrupted=interrupted, resumed=resumed, expiring=expiring, expired=expired, performance=performance,
+              outage=outage, recovered=recovered, withdrawn=withdrawn)
+if __name__ == "__main__":
+    phases[sys.argv[1]]()

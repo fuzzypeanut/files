@@ -1,0 +1,53 @@
+# Isolated signed Files qualification. Layered on compose.yaml and owner-dev.compose.yaml with a
+# separate project name, secrets directory, loopback ports and branch-built images.
+services:
+  identity: {image: "fp-files-qual-identity:${FP_QUAL_TAG}"}
+  fp-auth:
+    image: "fp-files-qual-fp-auth:${FP_QUAL_TAG}"
+    environment: {FP_BROWSER_ORIGIN: "https://fp-app.localhost:38443"}
+  admin-auth:
+    image: "fp-files-qual-fp-auth:${FP_QUAL_TAG}"
+    environment: {FP_BROWSER_ORIGIN: "https://fp-admin.localhost:38444"}
+  authorization: {image: "fp-files-qual-authorization:${FP_QUAL_TAG}"}
+  audit: {image: "fp-files-qual-audit:${FP_QUAL_TAG}"}
+  registry: {image: "fp-files-qual-registry:${FP_QUAL_TAG}"}
+  app:
+    image: "fp-files-qual-shell:${FP_QUAL_TAG}"
+    ports: !override ["127.0.0.1:38443:8443"]
+  admin:
+    image: "fp-files-qual-shell:${FP_QUAL_TAG}"
+    ports: !override ["127.0.0.1:38444:8443"]
+  controller:
+    image: "fp-files-qual-deployment-controller:${FP_QUAL_TAG}"
+    command: [watch-native-installs, compose, owner-development]
+  activator: {image: "fp-files-qual-deployment-controller:${FP_QUAL_TAG}"}
+  # Disposable self-hosted S3-compatible storage (test-only, Apache-2.0 versitygw) with a POSIX backend,
+  # reachable solely on the approved egress network.
+  storage:
+    image: versity/versitygw@sha256:8319a530d08d537426e2f855bae5280709795dc73a3f0c347973ef915d6343c5
+    user: "999:999"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 256m
+    entrypoint: [sh, -ec, 'export ROOT_ACCESS_KEY="$$(cat /tls/access)" ROOT_SECRET_KEY="$$(cat /tls/secret)"; exec versitygw --port :7070 --cert /tls/tls.crt --key /tls/tls.key --quiet posix /data']
+    volumes: ["${FP_SECRETS_DIR}/storage:/tls:ro", "storage-data:/data"]
+    networks:
+      storagenet: {aliases: [storage]}
+# Explicit subnets from the benchmarking range keep this disposable project independent of the host's
+# predefined address pools, which other projects may have exhausted.
+networks:
+  storagenet:
+    internal: true
+    ipam: {config: [{subnet: 198.18.120.0/24}]}
+  connected: {ipam: {config: [{subnet: 198.18.121.0/24}]}}
+  ingress: {ipam: {config: [{subnet: 198.18.122.0/24}]}}
+  otel: {ipam: {config: [{subnet: 198.18.123.0/24}]}}
+  postgres: {ipam: {config: [{subnet: 198.18.124.0/24}]}}
+  rabbitmq: {ipam: {config: [{subnet: 198.18.125.0/24}]}}
+  redis: {ipam: {config: [{subnet: 198.18.126.0/24}]}}
+volumes:
+  # Created and initialized by qualify.sh; removed at teardown.
+  storage-data:
+    name: fp-files-qual-storage
+    external: true

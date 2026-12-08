@@ -1,0 +1,93 @@
+"""Prepare the independently signed Files archive from exact local build outputs.
+
+Usage: package.py ROOT IMAGE@DIGEST FRONTEND_MAIN_JS TRUST_FILE [VERSION]
+ROOT contains operator/, ca/<publisher key> and packages/ (staged blobs), as for Contacts."""
+import base64
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+root, image, frontend, original_trust, *releases = sys.argv[1:]
+version = releases[0] if releases else "1.0.0-dev.1"
+root = Path(root)
+operator = root / "operator"
+private = Path(os.environ.get("FP_PUBLISHER_KEY", root / "ca" / "publisher.key"))
+packages = root / "packages"
+publisher = "org.example"
+plugin = publisher + ".files"
+action = plugin + ".workspace"
+key_id = publisher + ".fixture-key"
+here = Path(__file__).parent
+os.umask(0o077)
+
+def openssl(*args):
+    return subprocess.check_output(["openssl", *map(str, args)])
+
+def encoded(value):
+    return base64.urlsafe_b64encode(value).decode().rstrip("=")
+
+def stage(content):
+    digest = sha256(content).hexdigest()
+    path = packages / digest
+    if not path.exists():
+        path.write_bytes(content)
+        path.chmod(0o444)
+    return "sha256:" + digest
+
+public = openssl("pkey", "-in", private, "-pubout", "-outform", "DER")[-32:]
+trust = json.loads(Path(original_trust).read_text())
+entry = dict(publisher=publisher, namespace=publisher, status="active", public_key=encoded(public))
+if trust.get(key_id) != entry:
+    raise SystemExit("Existing publisher trust requires review.")
+repository, digest = image.split("@")
+if not (packages / digest.removeprefix("sha256:")).is_file():
+    raise SystemExit("The exact OCI manifest is missing.")
+health = dict(path="/health", timeoutSeconds=2, periodSeconds=10)
+api = (here / "files.openapi.json").read_bytes()
+resources = (here / "files-resources.openapi.json").read_bytes()
+office = (here / "office-resources.openapi.json").read_bytes()
+manifest = {
+    "schemaVersion": "1.0.0",
+    "id": plugin,
+    "name": "Files",
+    "description": "Store, organize, find and preview your files.",
+    "publisher": publisher,
+    "version": version,
+    "license": "Apache-2.0",
+    "category": "application",
+    "platform": ">=1.0.0 <2.0.0",
+    "sdks": {"rust": ">=0.1.0 <0.2.0", "typescript": ">=0.1.0 <0.2.0"},
+    "dependencies": [],
+    # prds/files-capabilities.md: Files provides its resources; each Office application provides its own identifier
+    # implementing the common Office interface (the Registry binds one provider per identifier). All are optional.
+    "capabilities": {"provided": [{"id": plugin + ".resources", "version": "1.0.0", "route": "workspace",
+                                   "contract": {"path": "/files-resources.openapi.json", "digest": stage(resources)}}],
+                     "consumed": [{"id": f"org.example.{app}.resources", "range": ">=1.0.0 <2.0.0", "optional": True,
+                                   "contract": {"path": "/office-resources.openapi.json", "digest": stage(office)}}
+                                  for app in ("documents", "spreadsheets", "presentations")]},
+    "permissions": {"definitions": [{"id": action, "description": "Store and organize your own files in this organization"}],
+                    "requests": [{"id": action, "optional": False}]},
+    "services": [{"id": "api", "image": {"repository": repository, "digest": digest}, "port": 8080,
+                  "health": {"liveness": health, "readiness": health}, "resources": {"cpuMillis": 500, "memoryMiB": 256},
+                  "storage": {"database": True}, "migration": {"targetRevision": "0003", "mode": "expand"},
+                  # Operator-provisioned: the object-storage credential and the approved storage destination.
+                  "secretRefs": ["files-storage-credential"], "egressProfiles": ["files-object-storage"]}],
+    "registrations": {"routes": [{"id": "workspace", "prefix": "/api/v1/plugins/" + plugin, "service": "api",
+                                   "methods": ["GET", "POST", "PUT", "DELETE"], "permission": action,
+                                   "contract": {"path": "/files.openapi.json", "digest": stage(api)}}],
+                      "resourceTypes": []},
+    "events": {"published": [], "subscribed": []},
+    "upgrade": {"from": ">=1.0.0-dev.1 <2.0.0", "strategy": "compatible"},
+    "integrity": {"keyId": key_id},
+}
+manifest["frontend"] = {"entrypoint": "/main.js", "mountApi": ">=1.0.0 <2.0.0",
+                        "assets": [{"path": "/main.js", "digest": stage(Path(frontend).read_bytes())}]}
+signed = root / "ca" / "files-manifest.payload"
+signed.write_bytes(json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode())
+manifest["integrity"]["signature"] = encoded(openssl("pkeyutl", "-sign", "-rawin", "-inkey", private, "-in", signed))
+(operator / "files-manifest.json").write_text(json.dumps(manifest))
+(operator / "files-approval.json").write_text(json.dumps({"grants": [action], "frontend": True}))
+print(f"Prepared {plugin} {version}")

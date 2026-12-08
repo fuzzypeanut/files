@@ -1,0 +1,422 @@
+// Chromium verification of the Files module mounted under the Shell CSP against the real Files service and storage.
+import assert from 'node:assert/strict'
+import {createHash, randomBytes} from 'node:crypto'
+import {readFile} from 'node:fs/promises'
+import {chromium} from 'playwright-core'
+
+const origin = 'http://localhost:8080'
+const shots = process.env.FP_FILES_SCREENSHOTS || '/evidence'
+const browser = await chromium.launch({args: ['--no-sandbox']})
+const failures = []
+const external = []
+const pass = text => console.log('PASS ' + text)
+const sha = data => createHash('sha256').update(data).digest('hex')
+let tab
+
+async function page(viewport) {
+  const context = await browser.newContext({viewport, acceptDownloads: true, reducedMotion: 'reduce'})
+  const next = await context.newPage()
+  next.setDefaultTimeout(30_000)
+  next.on('pageerror', error => failures.push(error.message))
+  next.on('console', message => { if ((message.type() === 'error' || message.type() === 'warning') && !message.text().startsWith('Failed to load resource')) failures.push(`console ${message.type()}: ${message.text()}`) })
+  next.on('request', request => { if (!request.url().startsWith(origin) && !request.url().startsWith('blob:')) external.push(request.url()) })
+  await next.goto(origin + '/')
+  await next.locator('html[data-mounted=true]').waitFor()
+  return next
+}
+const items = () => tab.getByRole('list', {name: 'Items', exact: true})
+const item = name => items().locator('li', {has: tab.locator('.files-name', {hasText: new RegExp(`^${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`)})})
+async function rowAction(name, action) {
+  await tab.getByRole('button', {name: `Actions for ${name}`}).click()
+  await tab.getByRole('menuitem', {name: action}).click()
+}
+async function view(name) { await tab.getByRole('navigation', {name: 'File views'}).getByRole('button', {name}).click() }
+async function settled() { await tab.locator('.files-body[aria-busy=false]').waitFor() }
+async function uploaded(name, folder) {
+  await tab.getByRole('region', {name: 'Uploads'}).locator('li', {hasText: name}).getByText(`Uploaded to ${folder}`).waitFor({timeout: 120_000})
+}
+
+// A real PNG made by the browser itself.
+async function png() {
+  const encoded = await tab.evaluate(async () => {
+    const canvas = new OffscreenCanvas(96, 64)
+    const context = canvas.getContext('2d')
+    const gradient = context.createLinearGradient(0, 0, 96, 64)
+    gradient.addColorStop(0, '#125b50'); gradient.addColorStop(1, '#94ddd0')
+    context.fillStyle = gradient; context.fillRect(0, 0, 96, 64)
+    const bytes = new Uint8Array(await (await canvas.convertToBlob({type: 'image/png'})).arrayBuffer())
+    let binary = ''
+    for (const b of bytes) binary += String.fromCharCode(b)
+    return btoa(binary)
+  })
+  return Buffer.from(encoded, 'base64')
+}
+
+try {
+  tab = await page({width: 1440, height: 900})
+  await tab.getByRole('heading', {name: 'Nothing here yet'}).waitFor()
+  await tab.screenshot({path: `${shots}/01-empty.png`})
+
+  await tab.locator('.files-header-actions').getByRole('button', {name: 'New folder'}).click()
+  await tab.getByLabel('Name', {exact: true}).fill('Projects')
+  await tab.getByRole('button', {name: 'Create'}).click()
+  await item('Projects').waitFor()
+  pass('a folder was created from the toolbar')
+
+  const big = randomBytes(9 * 1024 * 1024 + 321)
+  const image = await png()
+  const notes = Buffer.from('Synthetic notes about pineapples.\nSecond line.\n')
+  await tab.locator('input[type=file][multiple]').setInputFiles([
+    {name: 'notes.txt', mimeType: 'text/plain', buffer: notes},
+    {name: 'photo.png', mimeType: 'image/png', buffer: image},
+    {name: 'big.bin', mimeType: 'application/octet-stream', buffer: big},
+  ])
+  for (const name of ['notes.txt', 'photo.png', 'big.bin']) await uploaded(name, 'My files')
+  await item('big.bin').waitFor()
+  await tab.screenshot({path: `${shots}/02-uploaded.png`})
+  pass('three files uploaded together with per-file progress, including a multi-chunk file')
+
+  // Drag and drop from the desktop onto a folder row.
+  const transfer = await tab.evaluateHandle(() => {
+    const data = new DataTransfer()
+    data.items.add(new File(['dropped content'], 'dropped.txt', {type: 'text/plain'}))
+    return data
+  })
+  const target = item('Projects')
+  await target.dispatchEvent('dragenter', {dataTransfer: transfer})
+  await target.dispatchEvent('dragover', {dataTransfer: transfer})
+  await tab.locator('.files-dropzone', {hasText: 'Drop files to upload to Projects'}).waitFor()
+  await tab.screenshot({path: `${shots}/03-drop.png`})
+  await target.dispatchEvent('drop', {dataTransfer: transfer})
+  await uploaded('dropped.txt', 'Projects')
+  pass('a file dropped onto a folder uploaded into that folder')
+
+  await item('Projects').locator('.files-open').click()
+  await tab.getByRole('navigation', {name: 'Folder path'}).getByText('Projects').waitFor()
+  await item('dropped.txt').waitFor()
+  assert.ok(await tab.evaluate(() => window.__navigations) >= 1, 'folder navigation used the Shell address')
+  assert.equal(await tab.evaluate(() => window.__location), (await tab.evaluate(() => window.__location)))
+  await tab.getByRole('navigation', {name: 'Folder path'}).getByRole('button', {name: 'My files'}).click()
+  await item('big.bin').waitFor()
+  pass('folder navigation with breadcrumbs through Shell addresses')
+
+  await item('notes.txt').locator('.files-open').click()
+  const preview = tab.getByRole('dialog', {name: 'Preview of notes.txt'})
+  await preview.locator('pre', {hasText: 'Synthetic notes about pineapples.'}).waitFor()
+  await preview.getByRole('button', {name: 'Close preview'}).click()
+  await item('photo.png').locator('.files-open').click()
+  const picture = tab.getByRole('dialog', {name: 'Preview of photo.png'})
+  await picture.getByRole('img', {name: 'photo.png'}).waitFor()
+  assert.deepEqual(await picture.locator('canvas').evaluate(c => [c.width, c.height]), [96, 64])
+  await tab.screenshot({path: `${shots}/04-preview.png`})
+  await picture.getByRole('button', {name: 'Close preview'}).click()
+  pass('text and image previews render safely under the Shell CSP (text as text, images painted to canvas)')
+
+  const download = tab.waitForEvent('download')
+  await rowAction('big.bin', 'Download')
+  const saved = await download
+  assert.equal(saved.suggestedFilename(), 'big.bin')
+  assert.equal(sha(await readFile(await saved.path())), sha(big))
+  pass('a 9 MiB file downloaded through verified chunks with an identical SHA-256')
+
+  await rowAction('notes.txt', 'Rename')
+  await tab.getByLabel('Name', {exact: true}).fill('Meeting notes.txt')
+  await tab.getByRole('button', {name: 'Rename'}).click()
+  await item('Meeting notes.txt').waitFor()
+  await item('Meeting notes.txt').getByRole('button', {name: 'Add Meeting notes.txt to favorites'}).click()
+  await item('Meeting notes.txt').getByRole('button', {name: 'Remove Meeting notes.txt from favorites'}).waitFor()
+  await rowAction('photo.png', 'Properties')
+  const properties = tab.getByRole('dialog', {name: 'photo.png'})
+  await properties.getByText('PNG image').waitFor()
+  await properties.getByText(/^sha256-chunked-4128768:[0-9a-f]{64}$/).waitFor()
+  await properties.getByRole('button', {name: 'Close'}).click()
+  pass('rename, favorite and properties with type, location and checksum')
+
+  await tab.getByRole('button', {name: 'Grid view'}).click()
+  await tab.locator('.files-items.grid canvas.files-thumb-image').first().waitFor()
+  await tab.waitForFunction(() => [...document.querySelectorAll('canvas.files-thumb-image')].some(c => c.width === 96 && c.height === 64))
+  await tab.getByRole('button', {name: /^Size/}).click()
+  await settled()
+  const order = await items().locator('.files-name').allTextContents()
+  assert.deepEqual(order, ['Projects', 'big.bin', 'photo.png', 'Meeting notes.txt'], 'folders first, then size descending')
+  await tab.waitForFunction(() => [...document.querySelectorAll('canvas.files-thumb-image')].some(c => c.width === 96))
+  await tab.screenshot({path: `${shots}/05-grid.png`})
+  await tab.getByRole('button', {name: 'List view'}).click()
+  await tab.getByRole('button', {name: /^Name/}).click()
+  await settled()
+  pass('grid view with canvas thumbnails, list view, and sorting by size with folders first')
+
+  await tab.getByLabel('Search your files and folders by name').fill('notes')
+  await tab.getByRole('heading', {name: 'Results for “notes”'}).waitFor()
+  await item('Meeting notes.txt').getByText('My files').waitFor()
+  await tab.getByLabel('Search your files and folders by name').fill('')
+  await view('My files')
+  await item('big.bin').waitFor()
+  pass('search shows matches with their folder')
+
+  // Bulk: Shift-select a range and move it into Projects, then copy one back.
+  await item('big.bin').getByRole('checkbox').click()
+  await item('photo.png').getByRole('checkbox').click({modifiers: ['Shift']})
+  await tab.getByRole('toolbar', {name: 'Selected items'}).getByText('3 selected').waitFor()
+  await item('Meeting notes.txt').getByRole('checkbox').click()
+  await tab.getByRole('toolbar', {name: 'Selected items'}).getByText('2 selected').waitFor()
+  await tab.getByRole('toolbar', {name: 'Selected items'}).getByRole('button', {name: 'Move', exact: true}).click()
+  const picker = tab.getByRole('dialog', {name: 'Move 2 items'})
+  await picker.getByRole('button', {name: 'Projects'}).click()
+  await picker.getByRole('navigation', {name: 'Destination path'}).getByRole('button', {name: 'Projects'}).waitFor()
+  await picker.getByRole('button', {name: 'Move here'}).click()
+  await tab.getByText('Moved 2 items.').waitFor()
+  assert.equal(await item('big.bin').count(), 0)
+  await item('Projects').locator('.files-open').click()
+  await item('photo.png').waitFor()
+  await item('photo.png').getByRole('checkbox').click()
+  await tab.getByRole('toolbar', {name: 'Selected items'}).getByRole('button', {name: 'Copy'}).click()
+  const copier = tab.getByRole('dialog', {name: 'Copy “photo.png”'})
+  await copier.getByRole('navigation', {name: 'Destination path'}).getByRole('button', {name: 'My files'}).click()
+  await copier.getByRole('button', {name: 'Copy here'}).click()
+  await tab.getByText('Copied 1 item.').waitFor()
+  pass('bulk range selection with move into a folder and copy back')
+
+  await tab.getByRole('navigation', {name: 'Folder path'}).getByRole('button', {name: 'My files'}).click()
+  await item('photo.png').waitFor()
+  await item('photo.png').getByRole('checkbox').click()
+  await item('Meeting notes.txt').getByRole('checkbox').click()
+  await tab.getByRole('toolbar', {name: 'Selected items'}).getByRole('button', {name: 'Move to trash'}).click()
+  await tab.getByText('Moved 2 items to the trash.').waitFor()
+  await view('Trash')
+  await item('photo.png').waitFor()
+  await rowAction('Meeting notes.txt', 'Restore')
+  await tab.getByText('Restored 1 item.').waitFor()
+  await rowAction('photo.png', 'Delete forever')
+  await tab.getByRole('button', {name: 'Delete forever'}).last().click()
+  await tab.getByText('Deleted 1 item forever.').waitFor()
+  await view('My files')
+  await item('Meeting notes.txt').waitFor()
+  await rowAction('Meeting notes.txt', 'Move to trash')
+  await view('Trash')
+  await tab.getByRole('button', {name: 'Empty trash'}).click()
+  await tab.getByRole('dialog', {name: 'Empty trash?'}).getByRole('button', {name: 'Empty trash'}).click()
+  await tab.getByRole('heading', {name: 'Nothing here yet'}).waitFor()
+  pass('trash, restore, delete forever and empty trash')
+
+  await view('Favorites')
+  await tab.getByRole('heading', {name: 'Nothing here yet'}).waitFor()
+  await view('Recent')
+  await item('big.bin').waitFor()
+  pass('favorites follow the trash and Recent lists opened files')
+
+  // Increment 2: sharing, versions, folder archives and retention settings.
+  const other = '46de3c9a-04d8-41ce-a54e-dde67e4dcbac'
+  await view('My files')
+  await rowAction('Projects', 'Share')
+  const share = tab.getByRole('dialog', {name: 'Share “Projects”'})
+  // Recipient discovery: names come from the directory broker, never typed account IDs.
+  await share.getByLabel('Find a person or group').fill('Owen')
+  await share.getByRole('list', {name: 'Matching recipients'}).getByRole('button', {name: /^Owen Other/}).click()
+  await share.getByRole('button', {name: 'Grant access'}).click()
+  await share.getByText('Access granted.').waitFor()
+  await share.getByRole('list', {name: 'People and groups with access'}).getByText(/^Owen Other/).waitFor()
+  await tab.screenshot({path: `${shots}/08-share.png`})
+  await share.getByRole('button', {name: 'Done'}).click()
+  await item('Projects').getByLabel('Shared').waitFor()
+  pass('a folder was shared with a person as viewer from the share dialog')
+
+  await item('Projects').locator('.files-open').click()
+  await item('dropped.txt').waitFor()
+  await rowAction('dropped.txt', 'Upload new version')
+  await tab.locator('input.files-version-input').setInputFiles([{name: 'anything.txt', mimeType: 'text/plain', buffer: Buffer.from('second version of the dropped file')}])
+  await tab.getByRole('region', {name: 'Uploads'}).locator('li', {hasText: 'dropped.txt'}).getByText('New version uploaded').waitFor({timeout: 60_000})
+  await rowAction('dropped.txt', 'Version history')
+  const versions = tab.getByRole('dialog', {name: 'Version history of “dropped.txt”'})
+  await versions.getByText('Version 2 · Current').waitFor()
+  await versions.getByText('Version 1', {exact: true}).waitFor()
+  await tab.screenshot({path: `${shots}/09-versions.png`})
+  const old = tab.waitForEvent('download')
+  await versions.getByRole('button', {name: 'Download version 1'}).click()
+  assert.equal((await readFile(await (await old).path())).toString(), 'dropped content')
+  await versions.getByRole('button', {name: 'Restore'}).click()
+  await versions.getByText('Version 1 is now the current version.').waitFor()
+  await versions.getByText('Version 3 · Current').waitFor()
+  await versions.getByRole('button', {name: 'Close'}).click()
+  pass('a new version was uploaded in place; an earlier version downloaded and was restored from version history')
+
+  await tab.getByRole('navigation', {name: 'Folder path'}).getByRole('button', {name: 'My files'}).click()
+  const zip = tab.waitForEvent('download')
+  await rowAction('Projects', 'Download as ZIP')
+  const archive = await zip
+  assert.equal(archive.suggestedFilename(), 'Projects.zip')
+  const bytes = await readFile(await archive.path())
+  assert.equal(bytes.subarray(0, 4).toString('latin1'), 'PK\x03\x04')
+  for (const name of ['Projects/', 'Projects/big.bin', 'Projects/dropped.txt', 'Projects/photo.png']) assert.ok(bytes.includes(Buffer.from(name)), name)
+  assert.ok(bytes.includes(big.subarray(0, 4096)), 'archive carries the stored file content')
+  pass('a folder downloaded as a ZIP archive containing its files')
+
+  await tab.getByRole('button', {name: 'Settings'}).click()
+  const settings = tab.getByRole('dialog', {name: 'Files settings'})
+  await settings.locator('fieldset:not([disabled])').waitFor()
+  await settings.getByLabel('Versions to keep for each file').fill('10')
+  await settings.getByRole('button', {name: 'Save settings'}).click()
+  await settings.getByText('Settings saved.').waitFor()
+  await settings.getByRole('button', {name: 'Close'}).click()
+  pass('retention settings saved from the settings dialog')
+
+  // Act as the member the folder was shared with.
+  const as = async actor => {
+    await tab.evaluate(async actor => { await fetch('/fixture/actor', {method: 'POST', body: JSON.stringify({actor})}) }, actor)
+    await tab.reload()
+    await tab.locator('html[data-mounted=true]').waitFor()
+  }
+  await as(other)
+  await view('Shared with me')
+  await item('Projects').getByText('Viewer').waitFor()
+  await item('Projects').locator('.files-open').click()
+  await tab.getByText('View only').waitFor()
+  await tab.getByRole('navigation', {name: 'Folder path'}).getByRole('button', {name: 'Shared with me'}).waitFor()
+  assert.equal(await tab.locator('.files-header-actions').getByRole('button', {name: 'Upload'}).count(), 0, 'viewers get no upload control')
+  await tab.getByRole('button', {name: 'Actions for big.bin'}).click()
+  assert.equal(await tab.getByRole('menuitem', {name: 'Rename'}).count(), 0, 'viewers get no rename control')
+  await tab.keyboard.press('Escape')
+  await tab.screenshot({path: `${shots}/10-shared-with-me.png`})
+  pass('the recipient sees the folder in Shared with me, read-only, with a path starting at the shared folder')
+
+  await as(null)
+  await rowAction('Projects', 'Share')
+  const again = tab.getByRole('dialog', {name: 'Share “Projects”'})
+  await again.getByRole('button', {name: /^Remove Owen Other/}).click()
+  await again.getByText('Their access ended immediately.').waitFor()
+  await again.getByRole('button', {name: 'Done'}).click()
+  await as(other)
+  await view('Shared with me')
+  await tab.getByRole('heading', {name: 'Nothing here yet'}).waitFor()
+  await as(null)
+  pass('removing access took effect on the recipient’s next request')
+
+  await view('My files')
+  await tab.locator('input[type=file][multiple]').setInputFiles([{name: 'cancel-me.bin', mimeType: 'application/octet-stream', buffer: randomBytes(48 * 1024 * 1024)}])
+  const task = tab.getByRole('region', {name: 'Uploads'}).locator('li', {hasText: 'cancel-me.bin'})
+  await task.getByRole('button', {name: 'Cancel'}).click()
+  await task.getByText('Cancelled').waitFor()
+  await tab.waitForTimeout(1500)
+  assert.equal(await item('cancel-me.bin').count(), 0)
+  pass('an upload in progress was cancelled')
+
+  // Cross-application capabilities (prds/files-capabilities.md, C-6) against the clearly identified in-memory Office
+  // fixture in host.py: Documents bound and working, Spreadsheets bound but unavailable.
+  const bind = async bindings => {
+    await tab.evaluate(async b => { await fetch('/fixture/bindings', {method: 'POST', body: JSON.stringify(b)}) }, bindings)
+    await tab.goto(origin + '/')
+    await tab.locator('html[data-mounted=true]').waitFor()
+  }
+  const back = async () => { await tab.goto(origin + '/'); await tab.locator('html[data-mounted=true]').waitFor(); await settled() }
+  const filesApi = (method, path, body) => tab.evaluate(async ([method, path, body]) => {
+    const response = await fetch('/api/v1/plugins/org.example.files' + path, {method, headers: {'X-FP-Organization': 'org-first', 'Content-Type': 'application/json'},
+      body: body ? JSON.stringify(body) : undefined})
+    return response.json()
+  }, [method, path, body])
+  const fixture = () => tab.evaluate(async () => (await fetch('/fixture/office')).json())
+  const opened = path => tab.waitForURL(url => url.pathname === '/apps/org-first/org.example.documents' + path)
+  assert.equal(await tab.getByRole('navigation', {name: 'File views'}).getByRole('button', {name: 'Office'}).count(), 0, 'no Office view while unbound')
+  await bind({'org.example.documents.resources': '1.0.0', 'org.example.spreadsheets.resources': '1.0.0'})
+  await view('Office')
+  const documents = tab.getByRole('region', {name: 'Documents'})
+  await documents.getByRole('button', {name: 'Budget notes', exact: true}).waitFor()
+  await tab.getByRole('region', {name: 'Spreadsheets'}).getByText('Spreadsheets is unavailable right now.').waitFor()
+  await tab.screenshot({path: `${shots}/11-office.png`})
+  pass('the Office view lists each bound provider separately and reports an unavailable provider without breaking the page')
+
+  await documents.getByRole('button', {name: 'Add Budget notes to My files'}).click()
+  await tab.getByText('Added “Budget notes” to My files.').waitFor()
+  await view('My files')
+  await item('Budget notes').waitFor()
+  assert.equal(await item('Budget notes').locator('.files-col-size').textContent(), '—')
+  await item('Budget notes').locator('.files-open').click()
+  await opened('/document/doc-1')
+  await back()
+  const linkNames = async () => (await filesApi('GET', '/nodes?parent=root')).items.filter(i => i.kind === 'link').map(i => i.name)
+  assert.deepEqual(await linkNames(), ['Linked document'])
+  pass('a Documents resource was added to My files as a link that resolves its title and opens the document through the Shell; Files stores a neutral alias, never the title')
+
+  await tab.getByRole('button', {name: 'New', exact: true}).click()
+  await tab.getByRole('menuitem', {name: 'New document'}).click()
+  await tab.getByLabel('Name', {exact: true}).fill('Plan')
+  await tab.getByRole('button', {name: 'Create'}).click()
+  await opened('/document/doc-2')
+  await back()
+  await item('Plan').waitFor()
+  pass('New document created the resource in Documents, linked it in the current folder and opened it')
+
+  const agenda = Buffer.from('Agenda: review the household budget.\n')
+  await tab.locator('input[type=file][multiple]').setInputFiles([{name: 'Agenda.txt', mimeType: 'text/plain', buffer: agenda}])
+  await uploaded('Agenda.txt', 'My files')
+  await rowAction('Agenda.txt', 'Open as document')
+  await opened('/document/doc-3')
+  assert.equal((await fixture())['doc-3'].content, agenda.toString())
+  await back()
+  await item('Agenda').waitFor()
+  pass('a stored file was imported into Documents through verified chunks, linked beside the source file and opened')
+
+  await view('Office')
+  await documents.getByRole('button', {name: 'Save a copy of Agenda as .txt'}).click()
+  await tab.getByText('Saved “Agenda (1).txt” to My files.').waitFor()
+  await view('My files')
+  await rowAction('Agenda (1).txt', 'Properties')
+  await tab.getByText('Exported from Documents').waitFor()
+  await tab.getByRole('button', {name: 'Close'}).click()
+  const exported = (await filesApi('GET', '/search?q=Agenda%20(1)')).items[0]
+  assert.equal(exported.source.label, 'Exported from Documents')
+  pass('a Documents resource was exported, verified against the provider digest and saved into Files with its source label')
+
+  assert.deepEqual((await linkNames()).sort(), ['Linked document', 'Linked document (1)', 'Linked document (2)'])
+  await tab.getByRole('searchbox').fill('Plan')
+  await tab.getByRole('searchbox').press('Enter')
+  await tab.getByRole('region', {name: 'Results in other applications'}).getByRole('button', {name: 'Plan', exact: true}).waitFor()
+  assert.deepEqual((await filesApi('GET', '/search?q=Plan')).items, [], 'Files never indexes a provider title')
+  await tab.screenshot({path: `${shots}/12-search-office.png`})
+  pass('search shows Files results and each bound provider’s own authorized results separately')
+
+  await tab.evaluate(async () => { await fetch('/fixture/office/delete', {method: 'POST', body: JSON.stringify({id: 'doc-1'})}) })
+  // In-page navigation: titles resolved before the withdrawal must not be reused.
+  await view('My files')
+  await item('Linked document').getByText('Not available').waitFor()
+  await item('Plan').waitFor()
+  assert.equal(await tab.getByText('Budget notes').count(), 0, 'a target the provider no longer authorizes discloses no title')
+  await bind({})
+  assert.equal(await tab.getByRole('navigation', {name: 'File views'}).getByRole('button', {name: 'Office'}).count(), 0)
+  await item('Linked document (1)').getByText('Not available').waitFor()
+  assert.equal(await items().getByText('Plan').count(), 0, 'an unbound provider leaves only the neutral alias')
+  await tab.getByRole('button', {name: 'New', exact: true}).click()
+  assert.equal(await tab.getByRole('menuitem', {name: 'New document'}).count(), 0)
+  await tab.keyboard.press('Escape')
+  pass('a deleted, unauthorized or unbound target shows its neutral alias as not available without the provider title, and unbinding removes the Office view and creation actions')
+
+  const created = (await filesApi('GET', '/nodes?parent=root')).items.filter(i => i.name !== 'Projects').map(i => i.id)
+  await filesApi('POST', '/nodes/trash', {ids: created})
+  await filesApi('POST', '/nodes/delete', {ids: created})
+  await back()
+
+  await tab.evaluate(() => { document.documentElement.dataset.theme = 'dark' })
+  await item('Projects').locator('.files-open').click()
+  await item('big.bin').waitFor()
+  await tab.screenshot({path: `${shots}/06-dark.png`})
+  await tab.evaluate(() => { document.documentElement.dataset.theme = 'light' })
+  pass('dark theme renders from design-system tokens')
+
+  const narrow = await page({width: 390, height: 844})
+  tab = narrow
+  await item('Projects').waitFor()
+  assert.ok(await narrow.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), 'no horizontal scroll at 390 px')
+  await narrow.screenshot({path: `${shots}/07-narrow.png`})
+  pass('narrow 390 px layout without horizontal scrolling')
+
+  assert.deepEqual(failures, [], 'no page errors')
+  assert.deepEqual(external, [], 'no external requests')
+  assert.deepEqual(await narrow.evaluate(() => window.__csp), [], 'no Content-Security-Policy violations')
+  pass('no page errors, external requests or CSP violations')
+} catch (error) {
+  if (tab) await tab.screenshot({path: `${shots}/failure.png`}).catch(() => {})
+  console.error(error)
+  console.error('page failures:', failures)
+  process.exitCode = 1
+} finally {
+  await browser.close()
+}

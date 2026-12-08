@@ -1,0 +1,293 @@
+mod archive;
+mod groups;
+mod sharing_directory;
+mod nodes;
+mod resources;
+mod store;
+mod transfer;
+mod worker;
+
+use std::{fs, net::SocketAddr, path::Path, sync::Arc};
+use anyhow::{Context, Result, ensure};
+use axum::{Json, Router, extract::{DefaultBodyLimit, State}, http::{HeaderMap, StatusCode, header},
+    response::{IntoResponse, Response}, routing::{get, post, put}};
+use axum_server::tls_rustls::RustlsConfig;
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use fuzzypeanut_sdk::{Client, ResourceReference};
+use ring::signature::Ed25519KeyPair;
+use rustls::{RootCertStore, ServerConfig, pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
+    server::WebPkiClientVerifier};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sqlx::{PgPool, postgres::{PgConnectOptions, PgPoolOptions, PgSslMode}};
+use uuid::Uuid;
+
+pub const PLUGIN: &str = "org.example.files";
+pub const ACTION: &str = "org.example.files.workspace";
+pub const PREFIX: &str = "/api/v1/plugins/org.example.files";
+const BUNDLE: &str = "/run/fp/workload";
+/// Operator-approved inputs delivered by the deployment controller for the manifest's
+/// `secretRefs: [files-storage-credential]` and `egressProfiles: [files-object-storage]`.
+const CREDENTIAL: &str = "/run/fp/application/secrets/files-storage-credential";
+const DESTINATION: &str = "/run/fp/application/egress/files-object-storage.json";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Config { database_url: String, authorization_origin: String, workload_identity: String }
+
+pub struct App {
+    pub db: PgPool,
+    authorization: Client,
+    principal: String,
+    readiness: Ed25519KeyPair,
+    pub content: store::Content,
+    pub quota: i64,
+    /// Bounds concurrent chunk transfers so memory stays predictable.
+    pub transfers: tokio::sync::Semaphore,
+}
+
+#[derive(Deserialize)]
+struct Claims { sub: Uuid, organization_id: String }
+
+/// The verified canonical member of a request.
+pub struct Actor {
+    pub organization: String,
+    pub id: Uuid,
+    /// Group IDs holding grants in this organization that Authorization matched for this request. Never stored.
+    pub groups: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Fault(pub StatusCode, pub &'static str, pub &'static str);
+pub const INVALID: Fault = Fault(StatusCode::BAD_REQUEST, "INVALID_REQUEST", "Check the request details.");
+pub const UNAUTHORIZED: Fault = Fault(StatusCode::UNAUTHORIZED, "AUTHENTICATION_REQUIRED", "Sign in to use Files.");
+pub const DENIED: Fault = Fault(StatusCode::FORBIDDEN, "ACCESS_DENIED", "Files access was denied.");
+pub const MISSING: Fault = Fault(StatusCode::NOT_FOUND, "NOT_FOUND", "This item could not be found.");
+pub const UNAVAILABLE: Fault = Fault(StatusCode::SERVICE_UNAVAILABLE, "FILES_UNAVAILABLE", "Files is temporarily unavailable.");
+pub const STORAGE: Fault = Fault(StatusCode::SERVICE_UNAVAILABLE, "STORAGE_UNAVAILABLE", "File storage is temporarily unavailable.");
+pub const STALE: Fault = Fault(StatusCode::PRECONDITION_FAILED, "STALE_REVISION", "This item changed elsewhere. Reload and try again.");
+pub const TAKEN: Fault = Fault(StatusCode::CONFLICT, "NAME_TAKEN", "An item with this name already exists here.");
+pub const QUOTA: Fault = Fault(StatusCode::INSUFFICIENT_STORAGE, "QUOTA_EXCEEDED", "There is not enough storage space left.");
+
+impl IntoResponse for Fault {
+    fn into_response(self) -> Response {
+        (self.0, Json(json!({"code":self.1,"message":self.2,"requestId":Uuid::new_v4()}))).into_response()
+    }
+}
+impl From<sqlx::Error> for Fault {
+    fn from(error: sqlx::Error) -> Self {
+        match &error {
+            sqlx::Error::Database(db) if db.constraint() == Some("node_name") => TAKEN,
+            sqlx::Error::Database(db) if db.code().as_deref() == Some("23514") => INVALID,
+            _ => UNAVAILABLE,
+        }
+    }
+}
+impl From<object_store::Error> for Fault {
+    fn from(error: object_store::Error) -> Self {
+        // Storage errors carry object keys and status, never credentials.
+        eprintln!("files storage: {error}");
+        STORAGE
+    }
+}
+
+/// Query parameters; a malformed query is the versioned `INVALID_REQUEST` error, not axum's plain-text rejection.
+pub struct Query<T>(pub T);
+impl<T: serde::de::DeserializeOwned, S: Send + Sync> axum::extract::FromRequestParts<S> for Query<T> {
+    type Rejection = Fault;
+    async fn from_request_parts(parts: &mut axum::http::request::Parts, state: &S) -> Result<Self, Fault> {
+        let axum::extract::Query(value) = axum::extract::Query::<T>::from_request_parts(parts, state).await.map_err(|_| INVALID)?;
+        Ok(Query(value))
+    }
+}
+
+pub type Reply = Result<Response, Fault>;
+pub fn ok(value: Value) -> Reply { Ok(Json(value).into_response()) }
+pub fn created(value: Value) -> Reply { Ok((StatusCode::CREATED, Json(value)).into_response()) }
+
+pub fn single<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    let mut values = headers.get_all(name).iter();
+    let value = values.next()?.to_str().ok()?;
+    values.next().is_none().then_some(value)
+}
+
+/// The Gateway's route delegation for this request.
+pub fn bearer(headers: &HeaderMap) -> Result<&str, Fault> {
+    let mut auth = headers.get_all(header::AUTHORIZATION).iter();
+    let token = auth.next().and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer ")).filter(|value| value.len() <= 4096).ok_or(UNAUTHORIZED)?;
+    if auth.next().is_some() || headers.contains_key(header::COOKIE) { return Err(UNAUTHORIZED) }
+    Ok(token)
+}
+
+pub fn route_resource(organization: &str) -> ResourceReference {
+    ResourceReference { organization_id: organization.to_owned(), owner: PLUGIN.into(), resource_type: "platform.route".into(),
+        id: "workspace".into(), capability_version: "1.0.0".into() }
+}
+
+/// Every operation verifies the delegated proof with the Authorization authority.
+pub async fn actor(app: &App, headers: &HeaderMap) -> Result<Actor, Fault> {
+    let token = bearer(headers)?;
+    let claims = token.split('.').nth(1).ok_or(UNAUTHORIZED)?;
+    let claims: Claims = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(claims).map_err(|_| UNAUTHORIZED)?).map_err(|_| UNAUTHORIZED)?;
+    match app.authorization.authorization(ACTION, &route_resource(&claims.organization_id), token).await {
+        Ok(true) => {
+            let groups = groups::current(app, &claims.organization_id, claims.sub, &route_resource(&claims.organization_id), token).await?;
+            Ok(Actor { organization: claims.organization_id, id: claims.sub, groups })
+        }
+        Ok(false) | Err(fuzzypeanut_sdk::Error::Api { status: 401 | 403, .. }) => Err(DENIED),
+        Err(_) => Err(UNAVAILABLE),
+    }
+}
+
+pub async fn audit<'e>(db: impl sqlx::PgExecutor<'e>, who: &Actor, action: &str, target: Option<Uuid>, outcome: &str) -> Result<(), Fault> {
+    sqlx::query("INSERT INTO files_audit (organization,actor,action,target,outcome) VALUES ($1,$2,$3,$4,$5)")
+        .bind(&who.organization).bind(who.id).bind(action).bind(target).bind(outcome).execute(db).await?;
+    Ok(())
+}
+
+pub fn if_match(headers: &HeaderMap) -> Result<i64, Fault> {
+    single(headers, "if-match").ok_or(Fault(StatusCode::PRECONDITION_REQUIRED, "REVISION_REQUIRED", "The item revision is required."))?
+        .strip_prefix('"').and_then(|v| v.strip_suffix('"')).and_then(|v| v.parse::<i64>().ok()).filter(|v| *v > 0).ok_or(INVALID)
+}
+
+pub fn body<T: serde::de::DeserializeOwned>(headers: &HeaderMap, bytes: &[u8]) -> Result<T, Fault> {
+    if !single(headers, "content-type").is_some_and(|v| v.split(';').next() == Some("application/json")) { return Err(INVALID) }
+    serde_json::from_slice(bytes).map_err(|_| INVALID)
+}
+
+async fn health(State(app): State<Arc<App>>) -> Result<StatusCode, Fault> {
+    sqlx::query("SELECT id FROM node LIMIT 0").execute(&app.db).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Challenge { challenge: Uuid }
+
+/// Readiness requires the database and the approved object store.
+async fn readiness(State(app): State<Arc<App>>, Json(challenge): Json<Challenge>) -> Result<Json<Value>, Fault> {
+    health(State(app.clone())).await?;
+    app.content.check().await?;
+    let now = chrono::Utc::now().timestamp();
+    let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"EdDSA","typ":"JWT"}"#);
+    let claims = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&json!({
+        "iss":app.principal,"sub":app.principal,"aud":"fp.identity","iat":now,"nbf":now,
+        "exp":now+5,"jti":challenge.challenge,"scope":"identity:workload-readiness"
+    })).map_err(|_| UNAVAILABLE)?);
+    let message = format!("{header}.{claims}");
+    let signature = URL_SAFE_NO_PAD.encode(app.readiness.sign(message.as_bytes()));
+    Ok(Json(json!({"proof":format!("{message}.{signature}")})))
+}
+
+fn route(path: &str) -> String { format!("{PREFIX}{path}") }
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    rustls::crypto::ring::default_provider().install_default().map_err(|_| anyhow::anyhow!("TLS provider unavailable"))?;
+    if std::env::args().nth(1).as_deref() == Some("migrate") {
+        let path = std::env::var("FP_DATABASE_URL_FILE")?;
+        let options = fs::read_to_string(path)?.trim().parse::<PgConnectOptions>()?.ssl_mode(PgSslMode::VerifyFull);
+        let db = PgPoolOptions::new().max_connections(2).connect_with(options).await?;
+        sqlx::migrate!().run(&db).await?;
+        return Ok(());
+    }
+    if std::env::args().nth(1).as_deref() == Some("quota") {
+        return quota_command(std::env::args().skip(2).collect()).await;
+    }
+    let bundle = Path::new(BUNDLE);
+    let config: Config = serde_json::from_slice(&fs::read(bundle.join("application.json"))?)?;
+    let ca_path = bundle.join("gateway-ca.crt");
+    let options = config.database_url.parse::<PgConnectOptions>()?.ssl_mode(PgSslMode::VerifyFull).ssl_root_cert(&ca_path);
+    let db = PgPoolOptions::new().max_connections(16).connect_with(options).await?;
+    let authorization = Client::new(&config.authorization_origin, &fs::read(&ca_path)?)
+        .map_err(|_| anyhow::anyhow!("invalid Authorization configuration"))?;
+    ensure!(config.workload_identity.starts_with("fp.workload."), "invalid workload identity");
+    let readiness_key = Ed25519KeyPair::from_pkcs8_maybe_unchecked(&fs::read(bundle.join("readiness.pk8"))?)
+        .map_err(|_| anyhow::anyhow!("invalid readiness key"))?;
+    // Fail closed: without the approved storage destination and credential Files does not start.
+    let destination: store::Destination = serde_json::from_slice(&fs::read(DESTINATION).context("approved storage destination unavailable")?)
+        .context("invalid storage destination")?;
+    let content = store::Content::load(&destination, &fs::read(CREDENTIAL).context("storage credential unavailable")?)?;
+    let mut roots = RootCertStore::empty();
+    for cert in CertificateDer::pem_file_iter(&ca_path)? { roots.add(cert?)?; }
+    let client = WebPkiClientVerifier::builder(Arc::new(roots)).build()?;
+    let certs = CertificateDer::pem_file_iter(bundle.join("tls.crt"))?.collect::<Result<Vec<_>, _>>()?;
+    let key = PrivateKeyDer::from_pem_file(bundle.join("tls.key"))?;
+    let tls = ServerConfig::builder().with_client_cert_verifier(client).with_single_cert(certs, key)?;
+    let app = Arc::new(App {
+        db, authorization, principal: config.workload_identity, readiness: readiness_key, content,
+        quota: destination.member_quota_bytes, transfers: tokio::sync::Semaphore::new(8),
+    });
+    worker::spawn(app.clone());
+    let router = Router::new()
+        .route(&route("/nodes"), get(nodes::list))
+        .route(&route("/node"), get(nodes::read).put(nodes::update))
+        .route(&route("/folders"), post(nodes::create_folder))
+        .route(&route("/nodes/move"), post(nodes::move_nodes))
+        .route(&route("/nodes/copy"), post(nodes::copy_nodes))
+        .route(&route("/nodes/trash"), post(nodes::trash))
+        .route(&route("/nodes/restore"), post(nodes::restore))
+        .route(&route("/nodes/delete"), post(nodes::delete))
+        .route(&route("/trash"), get(nodes::trash_list))
+        .route(&route("/trash/empty"), post(nodes::empty_trash))
+        .route(&route("/favorites"), get(nodes::favorites))
+        .route(&route("/favorite"), put(nodes::favorite).delete(nodes::unfavorite))
+        .route(&route("/recent"), get(nodes::recent))
+        .route(&route("/search"), get(nodes::search))
+        .route(&route("/resources"), get(resources::list))
+        .route(&route("/resources/search"), get(resources::search))
+        .route(&route("/resources/resolve"), get(resources::resolve))
+        .route(&route("/links"), post(resources::create_link))
+        .route(&route("/usage"), get(transfer::usage))
+        .route(&route("/settings"), get(nodes::settings).put(nodes::save_settings))
+        .route(&route("/shared"), get(nodes::shared))
+        .route(&route("/shares"), get(nodes::shares).post(nodes::share).delete(nodes::unshare))
+        .route(&route("/shares/recipients"),
+            post(nodes::recipient_search).layer(axum::extract::DefaultBodyLimit::max(4096)))
+        .route(&route("/revisions"), get(nodes::revisions))
+        .route(&route("/revision/restore"), post(nodes::restore_revision))
+        .route(&route("/archives"), post(archive::create))
+        .route(&route("/archive/chunk"), get(archive::chunk))
+        .route(&route("/uploads"), get(transfer::uploads).post(transfer::begin))
+        .route(&route("/upload"), get(transfer::status).delete(transfer::cancel)
+            .put(transfer::chunk).layer(DefaultBodyLimit::max(store::CHUNK)))
+        .route(&route("/upload/complete"), post(transfer::complete))
+        .route(&route("/content"), get(transfer::download))
+        .route(&route("/content/chunk"), get(transfer::download_chunk))
+        .route("/health", get(health))
+        .route("/.well-known/fp/readiness", post(readiness))
+        .layer(DefaultBodyLimit::max(256 * 1024))
+        .with_state(app);
+    axum_server::bind_rustls(SocketAddr::from(([0, 0, 0, 0], 8080)), RustlsConfig::from_config(Arc::new(tls)))
+        .serve(router.into_make_service()).await?;
+    Ok(())
+}
+
+/// Operator quota administration with the migration credentials:
+/// `quota show ORG` lists overrides; `quota set ORG MEMBER BYTES|default` sets or clears one.
+async fn quota_command(args: Vec<String>) -> Result<()> {
+    let path = std::env::var("FP_DATABASE_URL_FILE")?;
+    let options = fs::read_to_string(path)?.trim().parse::<PgConnectOptions>()?.ssl_mode(PgSslMode::VerifyFull);
+    let db = PgPoolOptions::new().max_connections(1).connect_with(options).await?;
+    match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+        ["show", organization] => {
+            let rows: Vec<(Uuid, i64)> = sqlx::query_as("SELECT owner, bytes FROM quota WHERE organization=$1 ORDER BY owner")
+                .bind(organization).fetch_all(&db).await?;
+            println!("{}", json!({"organization": organization, "overrides": rows.iter().map(|(o, b)| json!({"member": o, "bytes": b})).collect::<Vec<_>>()}));
+        }
+        ["set", organization, member, "default"] => {
+            sqlx::query("DELETE FROM quota WHERE organization=$1 AND owner=$2").bind(organization).bind(Uuid::parse_str(member)?).execute(&db).await?;
+            println!("{}", json!({"organization": organization, "member": member, "bytes": null}));
+        }
+        ["set", organization, member, bytes] => {
+            let bytes: i64 = bytes.parse()?;
+            ensure!(bytes > 0, "quota must be positive");
+            sqlx::query("INSERT INTO quota (organization,owner,bytes) VALUES ($1,$2,$3) ON CONFLICT (organization,owner) DO UPDATE SET bytes=excluded.bytes")
+                .bind(organization).bind(Uuid::parse_str(member)?).bind(bytes).execute(&db).await?;
+            println!("{}", json!({"organization": organization, "member": member, "bytes": bytes}));
+        }
+        _ => anyhow::bail!("usage: quota show ORG | quota set ORG MEMBER BYTES|default"),
+    }
+    Ok(())
+}
