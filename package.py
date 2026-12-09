@@ -72,7 +72,7 @@ manifest = {
                     "requests": [{"id": action, "optional": False}]},
     "services": [{"id": "api", "image": {"repository": repository, "digest": digest}, "port": 8080,
                   "health": {"liveness": health, "readiness": health}, "resources": {"cpuMillis": 500, "memoryMiB": 256},
-                  "storage": {"database": True}, "migration": {"targetRevision": "0003", "mode": "expand"},
+                  "storage": {"database": True}, "migration": {"targetRevision": "0004", "mode": "expand"},
                   # Operator-provisioned: the object-storage credential and the approved storage destination.
                   "secretRefs": ["files-storage-credential"], "egressProfiles": ["files-object-storage"]}],
     "registrations": {"routes": [{"id": "workspace", "prefix": "/api/v1/plugins/" + plugin, "service": "api",

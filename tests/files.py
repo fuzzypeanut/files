@@ -403,6 +403,9 @@ def resumed():
         api("PUT", "/upload", raw=data[offset:offset + CHUNK], params=dict(id=pending["id"], offset=offset, sha256=sha(data[offset:offset + CHUNK])))
     done = api("POST", "/upload/complete", params=dict(id=pending["id"]), expected=201)
     assert download(done["id"]) == data
+    assert api("GET", "/upload", params=dict(id=pending["id"]))["completed"]["id"] == done["id"]
+    assert api("POST", "/upload/complete", params=dict(id=pending["id"]), expected=201)["id"] == done["id"]
+    print("PASS an upload completion receipt resolves the same file without a second revision")
     wait(lambda: not Path(state["stray"]).exists(), "orphaned object reconciliation", 120)
     print("PASS after a Files restart the interrupted upload resumed from the stored offset with identical content; the unreferenced object was reconciled away")
 

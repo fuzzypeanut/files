@@ -135,6 +135,19 @@ pub async fn begin(State(app): State<Arc<App>>, headers: HeaderMap, bytes: Bytes
     created(row.json())
 }
 
+/// Resolve a previous completion only for its uploader and through current node ACLs.
+async fn completion(tx: &mut sqlx::PgConnection, who: &Actor, upload_id: Uuid)
+    -> Result<(nodes::Node, nodes::Level, i64), Fault>
+{
+    let (node, bytes): (Uuid, i64) = sqlx::query_as(
+        "SELECT node,bytes FROM upload_completion WHERE id=$1 AND organization=$2 AND actor=$3")
+        .bind(upload_id).bind(&who.organization).bind(who.id)
+        .fetch_optional(&mut *tx).await?.ok_or(MISSING)?;
+    let (node, level) = nodes::access(tx, who, node).await?;
+    if node.trashed_at.is_some() { return Err(MISSING) }
+    Ok((node, level, bytes))
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Target { id: Uuid }
@@ -142,9 +155,17 @@ pub struct Target { id: Uuid }
 pub async fn status(State(app): State<Arc<App>>, headers: HeaderMap, Query(target): Query<Target>) -> Reply {
     let who = actor(&app, &headers).await?;
     let mut tx = app.db.begin().await?;
-    let row = upload(&mut tx, &who, target.id).await?;
+    let result = match upload(&mut tx, &who, target.id).await {
+        Ok(row) => row.json(),
+        Err(Fault(StatusCode::NOT_FOUND, _, _)) => {
+            let (node, level, bytes) = completion(&mut tx, &who, target.id).await?;
+            json!({"id":target.id,"parent":node.parent,"name":node.name,"size":bytes,
+                "received":bytes,"chunkSize":CHUNK,"completed":node.json(level)})
+        }
+        Err(error) => return Err(error),
+    };
     tx.commit().await?;
-    ok(row.json())
+    ok(result)
 }
 
 #[derive(Deserialize)]
@@ -194,7 +215,15 @@ pub async fn chunk(State(app): State<Arc<App>>, headers: HeaderMap, Query(part):
 pub async fn complete(State(app): State<Arc<App>>, headers: HeaderMap, Query(target): Query<Target>) -> Reply {
     let who = actor(&app, &headers).await?;
     let mut tx = app.db.begin().await?;
-    let row = upload(&mut tx, &who, target.id).await?;
+    let row = match upload(&mut tx, &who, target.id).await {
+        Ok(row) => row,
+        Err(Fault(StatusCode::NOT_FOUND, _, _)) => {
+            let (node, level, _) = completion(&mut tx, &who, target.id).await?;
+            tx.commit().await?;
+            return created(node.json(level));
+        }
+        Err(error) => return Err(error),
+    };
     if row.received != row.size { return Err(Fault(StatusCode::CONFLICT, "UPLOAD_INCOMPLETE", "The upload has not finished.")) }
     let digests: Vec<Vec<u8>> = sqlx::query_scalar("SELECT sha256 FROM chunk WHERE blob=$1 ORDER BY seq").bind(row.blob).fetch_all(&mut *tx).await?;
     if digests.len() as i64 != chunk_count(row.size) { return Err(crate::UNAVAILABLE) }
@@ -224,6 +253,9 @@ pub async fn complete(State(app): State<Arc<App>>, headers: HeaderMap, Query(tar
     };
     sqlx::query("UPDATE usage SET reserved=greatest(reserved-$3,0) WHERE organization=$1 AND owner=$2")
         .bind(&who.organization).bind(row.owner).bind(row.size).execute(&mut *tx).await?;
+    sqlx::query("INSERT INTO upload_completion(id,organization,actor,node,blob,bytes) VALUES ($1,$2,$3,$4,$5,$6)")
+        .bind(row.id).bind(&who.organization).bind(who.id).bind(id).bind(row.blob).bind(row.size)
+        .execute(&mut *tx).await?;
     sqlx::query("DELETE FROM upload WHERE id=$1").bind(row.id).execute(&mut *tx).await?;
     let (node, level) = nodes::access(&mut tx, &who, id).await?;
     // Audit inside the transaction: once the file is committed the response must report success, or a client such

@@ -11,6 +11,8 @@ export function failure(error: unknown): Failure {
 }
 
 const messages: Record<string, string> = {
+  OPERATION_OUTCOME_UNKNOWN: 'Files could not confirm the result. Refresh to check whether the change was saved before starting it again.',
+  OPERATION_DENIED: 'You no longer have access to perform this operation.',
   NAME_TAKEN: 'An item with this name already exists here.',
   INVALID_NAME: 'Names cannot be empty, contain / or \\, or be . or ..',
   INVALID_MOVE: 'A folder cannot be moved or copied into itself.',
@@ -76,7 +78,9 @@ function bytes(base64: string): Uint8Array<ArrayBuffer> {
 export async function upload(api: Api, task: Task, progress: () => void): Promise<Node> {
   const signal = task.controller!.signal
   if (task.uploadId) {
-    task.sent = (await api.get<{received: number}>('/upload', {id: task.uploadId}, signal)).received
+    const status = await api.get<{received: number; completed?: Node}>('/upload', {id: task.uploadId}, signal)
+    if (status.completed) return status.completed
+    task.sent = status.received
   } else {
     const begun = await api.send<{id: string; received: number}>('POST', '/uploads',
       {parent: task.parent, name: task.name, size: task.size, ...(task.replace ? {replace: task.replace} : {})})
