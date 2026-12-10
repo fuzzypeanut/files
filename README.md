@@ -1,6 +1,6 @@
 # Files
 
-Native FuzzyPeanut file management ([PRD](../../prds/Todo/files-native.md)). A Rust service owns its PostgreSQL metadata: folders, names, content references, checksums and storage accounting. File content is stored as verified chunk objects in operator-approved S3-compatible storage, under an organization-scoped namespace. A Svelte 5 module mounts in the Shell.
+Native FuzzyPeanut file management ([PRD](../../prds/Todo/0013-files-native.md)). A Rust service owns its PostgreSQL metadata: folders, names, content references, checksums and storage accounting. File content is stored as verified chunk objects in operator-approved S3-compatible storage, under an organization-scoped namespace. A Svelte 5 module mounts in the Shell.
 
 ## Increment 1
 
