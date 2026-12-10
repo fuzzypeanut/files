@@ -1,6 +1,6 @@
 # Files verification
 
-Acceptance rows are F1-01 to F1-17 (Increment 1) and F2-01 to F2-11 (Increment 2) in the [Files PRD](../../prds/files-native.md).
+Acceptance rows are F1-01 to F1-17 (Increment 1) and F2-01 to F2-11 (Increment 2) in the [Files PRD](../../prds/Todo/0013-files-native.md).
 
 - **Service:** `bash components/files/tests/run.sh` runs the Files image against:
   - disposable PostgreSQL over TLS;
@@ -51,7 +51,7 @@ The service suite runs against the real Authorization service with scoped group 
 
 ## Cross-application capabilities traceability
 
-Contract commit `8f668ba` ([specification](../../prds/files-capabilities.md)). Evidence: [service](../../docs/evidence/files/capabilities/service-suite.txt) (40 checks), [browser](../../docs/evidence/files/capabilities/browser-suite.txt) (32 checks), [manifest](../../docs/evidence/files/capabilities/manifest.txt) and [screenshots](../../docs/evidence/files/capabilities/). Migration `0003` adds links and source labels.
+Contract commit `8f668ba` ([specification](../../prds/Done/files-capabilities.md)). Evidence: [service](../../docs/evidence/files/capabilities/service-suite.txt) (40 checks), [browser](../../docs/evidence/files/capabilities/browser-suite.txt) (32 checks), [manifest](../../docs/evidence/files/capabilities/manifest.txt) and [screenshots](../../docs/evidence/files/capabilities/). Migration `0003` adds links and source labels.
 
 | ID | Verification |
 | --- | --- |

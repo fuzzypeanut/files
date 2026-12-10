@@ -1,6 +1,6 @@
 # Files
 
-Native FuzzyPeanut file management ([PRD](../../prds/files-native.md)). A Rust service owns its PostgreSQL metadata: folders, names, content references, checksums and storage accounting. File content is stored as verified chunk objects in operator-approved S3-compatible storage, under an organization-scoped namespace. A Svelte 5 module mounts in the Shell.
+Native FuzzyPeanut file management ([PRD](../../prds/Todo/0013-files-native.md)). A Rust service owns its PostgreSQL metadata: folders, names, content references, checksums and storage accounting. File content is stored as verified chunk objects in operator-approved S3-compatible storage, under an organization-scoped namespace. A Svelte 5 module mounts in the Shell.
 
 ## Increment 1
 
@@ -42,7 +42,7 @@ Without both inputs Files does not start. Readiness requires both the database a
 ## Not yet implemented
 
 - Quota administration in the browser. It needs a separately permissioned route or an administrative capability, which is a platform contract change.
-- Cross-application capabilities (Increment 3; [proposed contracts](../../prds/files-capabilities.md)).
+- Cross-application capabilities (Increment 3; [proposed contracts](../../prds/Done/files-capabilities.md)).
 - WebDAV, sync and external providers (Increment 4).
 - Audio, video and PDF preview: the Shell CSP blocks them.
 - Local filesystem storage: this needs a provisioned writable storage location, a deployment contract not yet defined.
