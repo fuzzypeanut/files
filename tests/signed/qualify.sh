@@ -177,10 +177,13 @@ prepare_files() {
     generation=$(operator registry registry catalog approve "$org" "$candidate" amd64 0 /bootstrap/files-approval.json | jq -er .generation)
     operator registry registry catalog intent "$org" "$candidate" amd64 "$generation" "$request" >"$state/intent-$org.json"
     fence=$(operator registry registry catalog prepare-execution "$org" "$request" /packages | jq -er .fence)
-    principal=$(handoff "$target" "$org" "$request" "$fence" | jq -er .workloadIdentities.api)
+    local handoff_json
+    handoff_json=$(handoff "$target" "$org" "$request" "$fence")
+    principal=$(jq -er .workloadIdentities.api <<<"$handoff_json")
     owner=$(printf '%s' "$org/$request/$fence" | sha256sum | cut -c1-32)
     host="fp-$(printf '%s' "$owner/api" | sha256sum | cut -c1-32)"
-    configure workload "$principal" "$host" "$candidate" "$files_reference" "$authorization"
+    # The Gateway names the approved platform manifest (handoff 1.11), not the signed index reference.
+    configure workload "$principal" "$host" "$candidate" "$(jq -er .workloads.api <<<"$handoff_json")" "$authorization"
     operator identity identity workload-key admit qualification "$principal" "/bootstrap/$principal.pub" >/dev/null
     echo "$fence $host $principal"
 }
