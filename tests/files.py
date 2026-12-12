@@ -52,7 +52,7 @@ def policy(org, members):
                 entitlements=[dict(actorId=who, action=action, effect="allow", resource=resource(org)) for who in members])
 
 # The application's roles are named as the deployment controller names a plugin's: <database>_m and <database>_r.
-def name(service, role):
+def role_name(service, role):
     return {"migration": "m", "runtime": "r"}[role] if service == "files" else role
 
 
@@ -60,7 +60,7 @@ def prepare():
     for service, position in (("authorization", "first"), ("files", "second")):
         for role in ("migration", "runtime"):
             password = (root / f"{position}-{role}").read_text().strip()
-            write(f"{service}-{role}", f"postgresql://fp_{service}_{name(service, role)}:{password}@postgres/fp_{service}?sslrootcert=/fixture/ca.crt")
+            write(f"{service}-{role}", f"postgresql://fp_{service}_{role_name(service, role)}:{password}@postgres/fp_{service}?sslrootcert=/fixture/ca.crt")
     run("openssl", "genpkey", "-algorithm", "ED25519", "-out", "issuer.pem")
     run("openssl", "pkey", "-in", "issuer.pem", "-pubout", "-out", "issuer.pub")
     run("openssl", "genpkey", "-algorithm", "ED25519", "-outform", "DER", "-out", "readiness.pk8")
