@@ -109,8 +109,11 @@ CREATE TABLE files_audit (
 CREATE INDEX files_audit_owner ON files_audit (organization, actor, at DESC);
 
 DO $$
+DECLARE
+    -- The runtime role: <database>_r when the deployment controller provisioned the database (PRD 0031),
+    -- otherwise <database>_runtime for a database the operator provisioned with provision-db.sh.
+    runtime name := coalesce((SELECT rolname FROM pg_roles WHERE rolname = current_database() || '_r'),
+                             current_database() || '_runtime');
 BEGIN
-    IF EXISTS (SELECT FROM pg_roles WHERE rolname = current_database() || '_runtime') THEN
-        EXECUTE format('REVOKE UPDATE, DELETE ON files_audit FROM %I', current_database() || '_runtime');
-    END IF;
+    EXECUTE format('REVOKE UPDATE, DELETE ON files_audit FROM %1$I', runtime);
 END $$;
