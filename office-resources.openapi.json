@@ -3,18 +3,18 @@
   "info": {
     "title": "Office resources (common interface)",
     "version": "1.0.0",
-    "description": "Common interface implemented by each Office application under its own capability identifier: org.example.documents.resources, org.example.spreadsheets.resources and org.example.presentations.resources, each version 1.0.0 on the application's existing route and authorized by that route's permission. The Registry binds one provider per capability identifier, so the identifiers are application-specific while this document is byte-identical in every provider and consumer package. Each provider keeps its own data and authorization: every response re-resolves the member's current access to the specific resource under the provider's own sharing rules, and withdrawn access fails the next request with 404 NOT_FOUND. Resource state is never copied into a consumer. Import and export bytes move through the member's browser in SHA-256-verified chunks of at most 4,128,768 bytes; there are no workload-to-workload calls. Providers audit their own operations with identifiers only."
+    "description": "Common interface implemented by each Office application under its own capability identifier: org.fuzzypeanut.documents.resources, org.fuzzypeanut.spreadsheets.resources and org.fuzzypeanut.presentations.resources, each version 1.0.0 on the application's existing route and authorized by that route's permission. The Registry binds one provider per capability identifier, so the identifiers are application-specific while this document is byte-identical in every provider and consumer package. Each provider keeps its own data and authorization: every response re-resolves the member's current access to the specific resource under the provider's own sharing rules, and withdrawn access fails the next request with 404 NOT_FOUND. Resource state is never copied into a consumer. Import and export bytes move through the member's browser in SHA-256-verified chunks of at most 4,128,768 bytes; there are no workload-to-workload calls. Providers audit their own operations with identifiers only."
   },
   "servers": [
     {
       "url": "/api/v1/plugins/{plugin}",
       "variables": {
         "plugin": {
-          "default": "org.example.documents",
+          "default": "org.fuzzypeanut.documents",
           "enum": [
-            "org.example.documents",
-            "org.example.spreadsheets",
-            "org.example.presentations"
+            "org.fuzzypeanut.documents",
+            "org.fuzzypeanut.spreadsheets",
+            "org.fuzzypeanut.presentations"
           ]
         }
       }

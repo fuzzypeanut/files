@@ -17,7 +17,7 @@ from urllib.request import Request, urlopen
 sys.path.insert(0, "/tests")
 import files  # noqa: E402
 
-ROUTE = "/api/v1/plugins/org.example.files"
+ROUTE = "/api/v1/plugins/org.fuzzypeanut.files"
 SHELL_CSP = "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
 DIST = Path("/dist")
 DESIGN = Path("/design-system/src")
@@ -29,8 +29,8 @@ ACTING = {"actor": None}
 # ---- TEST FIXTURE ONLY: an in-memory provider of the common Office resources interface ------------------------
 # (contracts/capabilities/office-resources.openapi.json) standing in for Documents until the real provider exists.
 # Spreadsheets is bound but always unavailable, to exercise the consumer's failure handling. Never shipped.
-OFFICE = "/api/v1/plugins/org.example.documents"
-UNAVAILABLE = "/api/v1/plugins/org.example.spreadsheets"
+OFFICE = "/api/v1/plugins/org.fuzzypeanut.documents"
+UNAVAILABLE = "/api/v1/plugins/org.fuzzypeanut.spreadsheets"
 CHUNK = 4 * 1024 * 1024 - 64 * 1024
 FIXTURE = {"resources": {"doc-1": {"title": "Budget notes", "content": b"Budget notes body", "updatedAt": "2026-12-01T10:00:00Z"}},
            "imports": {}, "exports": {}}
@@ -39,7 +39,7 @@ TRANSFERS = itertools.count(1)
 
 def office_item(rid):
     doc = FIXTURE["resources"][rid]
-    return {"reference": {"provider": "org.example.documents", "organization": "org-first", "id": rid, "revision": None},
+    return {"reference": {"provider": "org.fuzzypeanut.documents", "organization": "org-first", "id": rid, "revision": None},
             "title": doc["title"], "kind": "document", "updatedAt": doc["updatedAt"], "access": "owner", "open": f"/document/{rid}"}
 
 def office(method, path, query, body):

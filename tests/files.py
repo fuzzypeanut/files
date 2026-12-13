@@ -20,13 +20,13 @@ import ssl
 root = Path("/fixture")
 storage = Path("/storage/fuzzypeanut-files/files")
 state_file = root / "files-state.json"
-action = "org.example.files.workspace"
+action = "org.fuzzypeanut.files.workspace"
 alice = "bffffa2f-48e8-4113-9d7c-d0c24c34b64e"
 other = "46de3c9a-04d8-41ce-a54e-dde67e4dcbac"
 carol = "7c1e2f4a-9b3d-4e6f-8a1b-2c3d4e5f6a7b"
 WORKLOAD = "fp.workload." + "0" * 64
 NAMES = {alice: "Alice Example", other: "Owen Other", carol: "Carol Example"}
-base = "https://client:8080/api/v1/plugins/org.example.files"
+base = "https://client:8080/api/v1/plugins/org.fuzzypeanut.files"
 CHUNK = 4 * 1024 * 1024 - 64 * 1024
 QUOTA = 2 * 1024 ** 3
 
@@ -45,7 +45,7 @@ def run(*args):
     return subprocess.check_output(args, cwd=root)
 
 def resource(org):
-    return dict(organizationId=org, owner="org.example.files", type="platform.route", id="workspace", capabilityVersion="1.0.0")
+    return dict(organizationId=org, owner="org.fuzzypeanut.files", type="platform.route", id="workspace", capabilityVersion="1.0.0")
 
 def policy(org, members):
     return dict(organization={"allow": [action]}, groups={}, members={who: {"scopes": {"allow": [action]}} for who in members},
@@ -99,7 +99,7 @@ def token(org, who):
     header = encoded(b'{"alg":"EdDSA","typ":"JWT"}')
     claims = encoded(json.dumps(dict(iss="fixture-issuer", aud="fp.authorization", sub=who, scope="authorization:check",
         iat=now, nbf=now, exp=now + 5, jti=str(uuid4()), organization_id=org, action=action,
-        resource_owner="org.example.files", resource_type="platform.route", resource_id="workspace", capability_version="1.0.0")).encode())
+        resource_owner="org.fuzzypeanut.files", resource_type="platform.route", resource_id="workspace", capability_version="1.0.0")).encode())
     payload = f"{header}.{claims}"
     from tempfile import NamedTemporaryFile
     with NamedTemporaryFile(dir=root) as message:
@@ -688,7 +688,7 @@ def ui_seed():
     print("PASS Files ready for the browser verification")
 
 def capabilities():
-    """org.example.files.resources 1.0.0 (prds/files-capabilities.md, C-1 to C-4)."""
+    """org.fuzzypeanut.files.resources 1.0.0 (prds/files-capabilities.md, C-1 to C-4)."""
     org = "org-first"
     share = api("POST", "/folders", dict(parent="root", name="Capability share"), expected=201)
     deep = api("POST", "/folders", dict(parent=share["id"], name="Deep"), expected=201)
@@ -702,7 +702,7 @@ def capabilities():
     mine = api("GET", "/resources/search", params=dict(q="NEEDLE"))
     assert names(mine) == ["needle-private.txt", "needle-report.txt"], mine
     item = next(i for i in mine["items"] if i["name"] == "needle-report.txt")
-    assert item["reference"] == dict(provider="org.example.files", organization=org, id=report["id"], revision=None)
+    assert item["reference"] == dict(provider="org.fuzzypeanut.files", organization=org, id=report["id"], revision=None)
     assert item["kind"] == "file" and item["access"] == "owner" and item["revision"] == 1 and item["location"] == "Deep"
     assert item["target"] is None and item["source"] is None and item["size"] == len(b"shared needle")
     for who, access in ((other, "viewer"), (carol, "editor")):
@@ -744,13 +744,13 @@ def capabilities():
     print("PASS resolve returns an entry or named revision only while the member can read it")
 
     before = api("GET", "/usage")["used"]
-    target = dict(provider="org.example.documents", organization=org, id="doc-1", revision=None)
+    target = dict(provider="org.fuzzypeanut.documents", organization=org, id="doc-1", revision=None)
     link = api("POST", "/links", dict(parent=share["id"], name="Plan", target=target), expected=201)
     assert link["kind"] == "link" and link["target"] == target and link["size"] == 0 and link["contentType"] == ""
     again = api("POST", "/links", dict(parent=share["id"], name="Plan", target=target), expected=201)
     assert again["name"] == "Plan (1)"
     assert api("GET", "/usage")["used"] == before
-    for bad in (dict(target, provider="org.example.files"), dict(target, organization="org-second"), dict(target, id="bad id"),
+    for bad in (dict(target, provider="org.fuzzypeanut.files"), dict(target, organization="org-second"), dict(target, id="bad id"),
                 dict(target, provider="Documents"), dict(target, revision=0)):
         api("POST", "/links", dict(parent=share["id"], name="Bad", target=bad), expected=400)
     assert api("POST", "/links", dict(parent=share["id"], name="Viewer link", target=target), expected=403, who=other)["code"] == "PERMISSION_DENIED"
@@ -783,7 +783,7 @@ def capabilities():
     print("PASS links store only a same-organization reference: no content or quota, numbered names, editors only; they copy, move, trash and restore, and are omitted from archives and content reads")
     print("PASS link content reads are NOT_FOUND exactly like missing or unreadable entries, and malformed queries are the versioned INVALID_REQUEST error")
 
-    source = dict(provider="org.example.mail", label="Mail attachment")
+    source = dict(provider="org.fuzzypeanut.mail", label="Mail attachment")
     begun = api("POST", "/uploads", dict(parent=share["id"], name="needle-report.txt", size=5, source=source), expected=201, who=carol)
     api("PUT", "/upload", raw=b"mail!", params=dict(id=begun["id"], offset=0, sha256=sha(b"mail!")), who=carol)
     saved = api("POST", "/upload/complete", params=dict(id=begun["id"]), expected=201, who=carol)

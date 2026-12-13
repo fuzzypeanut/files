@@ -89,7 +89,7 @@ k3s_policy() {
 import json, os, sys
 from pathlib import Path
 path = Path("/owner/controller/k3s-application-inputs.json")
-path.write_text(json.dumps({"egressProfiles": {"files-object-storage": {}}, "approvals": [dict(organization=o, plugin="org.example.files",
+path.write_text(json.dumps({"egressProfiles": {"files-object-storage": {}}, "approvals": [dict(organization=o, plugin="org.fuzzypeanut.files",
     secretRefs=["files-storage-credential"], egressProfiles=["files-object-storage"]) for o in sys.argv[1:]]}))
 os.chmod(path, 0o640)' "$@"
     secret_from fp-control controller controller.key=controller/controller.key ca.crt=development-ca.crt \
@@ -186,7 +186,7 @@ MANIFEST
     k3s_policy
     # Inspect through the agent itself so the expected workload identity is the Kubernetes one.
     local generation fence
-    configure policy "$k3s_org" "$actor" org.example.files.workspace
+    configure policy "$k3s_org" "$actor" org.fuzzypeanut.files.workspace
     operator authorization authorization install-policy qualification "$k3s_org" 0 "/bootstrap/policy-$k3s_org.json" >/dev/null
     admit_registry_keys "$k3s_org"
     generation=$(operator registry registry catalog approve "$k3s_org" "$candidate" amd64 0 /bootstrap/files-approval.json | jq -er .generation)
@@ -239,7 +239,7 @@ MANIFEST
     pass "K3s controller refused an unapproved organization and kubelet held the Pod while the application Secret was missing"
 
     local scope
-    scope=$(docker exec "$project-controller-1" /usr/local/bin/fp-deployment-controller application-scope "$k3s_org" org.example.files)
+    scope=$(docker exec "$project-controller-1" /usr/local/bin/fp-deployment-controller application-scope "$k3s_org" org.fuzzypeanut.files)
     configure inputs "$scope" "$(id -u)" host=storage.fp-fixture
     secret_from fp-workloads "$scope" "secret.files-storage-credential=application-inputs/$scope/secret.files-storage-credential" \
         "egress.files-object-storage.json=application-inputs/$scope/egress.files-object-storage.json"

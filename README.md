@@ -17,7 +17,7 @@ Native FuzzyPeanut file management ([PRD](../../prds/Done/0013-files-native.md))
 
 - Sharing files and folders with people (account ID) or operator-admitted groups, as viewer or editor. Access inherits into folders, and withdrawal applies on the next request.
 - Office items, when Documents, Spreadsheets or Presentations are installed before Files: create one from a folder or link an existing one, then open it in its editor. Files stores only a reference and a neutral name such as "Linked document". It shows the title only after the owning application confirms the viewer's access, and sharing a folder never shares the Office items linked in it.
-- The optional `org.example.files.resources` capability ([contract](files-resources.openapi.json)) for Mail: attaching stored files and saving received attachments, under the member's current access.
+- The optional `org.fuzzypeanut.files.resources` capability ([contract](files-resources.openapi.json)) for Mail: attaching stored files and saving received attachments, under the member's current access.
 - A Shared with me view.
 - Version history with new-version uploads, downloads of earlier versions, and restore.
 - Each member's retention for the trash and for versions.

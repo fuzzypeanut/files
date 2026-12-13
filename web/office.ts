@@ -5,9 +5,9 @@ import type {Context, Node} from './types'
 
 export type Provider = {plugin: string; capability: string; label: string; noun: string}
 export const PROVIDERS: Provider[] = [
-  {plugin: 'org.example.documents', capability: 'org.example.documents.resources', label: 'Documents', noun: 'Document'},
-  {plugin: 'org.example.spreadsheets', capability: 'org.example.spreadsheets.resources', label: 'Spreadsheets', noun: 'Spreadsheet'},
-  {plugin: 'org.example.presentations', capability: 'org.example.presentations.resources', label: 'Presentations', noun: 'Presentation'},
+  {plugin: 'org.fuzzypeanut.documents', capability: 'org.fuzzypeanut.documents.resources', label: 'Documents', noun: 'Document'},
+  {plugin: 'org.fuzzypeanut.spreadsheets', capability: 'org.fuzzypeanut.spreadsheets.resources', label: 'Spreadsheets', noun: 'Spreadsheet'},
+  {plugin: 'org.fuzzypeanut.presentations', capability: 'org.fuzzypeanut.presentations.resources', label: 'Presentations', noun: 'Presentation'},
 ]
 
 export type Reference = {provider: string; organization: string; id: string; revision: number | null}

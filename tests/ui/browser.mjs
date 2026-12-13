@@ -309,14 +309,14 @@ try {
   }
   const back = async () => { await tab.goto(origin + '/'); await tab.locator('html[data-mounted=true]').waitFor(); await settled() }
   const filesApi = (method, path, body) => tab.evaluate(async ([method, path, body]) => {
-    const response = await fetch('/api/v1/plugins/org.example.files' + path, {method, headers: {'X-FP-Organization': 'org-first', 'Content-Type': 'application/json'},
+    const response = await fetch('/api/v1/plugins/org.fuzzypeanut.files' + path, {method, headers: {'X-FP-Organization': 'org-first', 'Content-Type': 'application/json'},
       body: body ? JSON.stringify(body) : undefined})
     return response.json()
   }, [method, path, body])
   const fixture = () => tab.evaluate(async () => (await fetch('/fixture/office')).json())
-  const opened = path => tab.waitForURL(url => url.pathname === '/apps/org-first/org.example.documents' + path)
+  const opened = path => tab.waitForURL(url => url.pathname === '/apps/org-first/org.fuzzypeanut.documents' + path)
   assert.equal(await tab.getByRole('navigation', {name: 'File views'}).getByRole('button', {name: 'Office'}).count(), 0, 'no Office view while unbound')
-  await bind({'org.example.documents.resources': '1.0.0', 'org.example.spreadsheets.resources': '1.0.0'})
+  await bind({'org.fuzzypeanut.documents.resources': '1.0.0', 'org.fuzzypeanut.spreadsheets.resources': '1.0.0'})
   await view('Office')
   const documents = tab.getByRole('region', {name: 'Documents'})
   await documents.getByRole('button', {name: 'Budget notes', exact: true}).waitFor()

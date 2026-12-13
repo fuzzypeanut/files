@@ -1,4 +1,4 @@
-//! `org.example.files.resources` 1.0.0 (prds/files-capabilities.md): stable views over Files for other applications'
+//! `org.fuzzypeanut.files.resources` 1.0.0 (prds/files-capabilities.md): stable views over Files for other applications'
 //! browser modules, plus links to their resources. Every response re-resolves the member's current access.
 
 use std::sync::Arc;

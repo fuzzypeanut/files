@@ -9,8 +9,8 @@ const origin = process.env.FILES_APP_ORIGIN
 const admin = process.env.FILES_ADMIN_ORIGIN
 const organization = process.env.FILES_ORGANIZATION
 assert.ok(origin && organization, 'Supply the isolated Shell origin and organization')
-const app = origin + '/apps/' + encodeURIComponent(organization) + '/org.example.files'
-const route = '/api/v1/plugins/org.example.files'
+const app = origin + '/apps/' + encodeURIComponent(organization) + '/org.fuzzypeanut.files'
+const route = '/api/v1/plugins/org.fuzzypeanut.files'
 const shots = '/evidence'
 const phase = process.argv[2]
 const pass = text => console.log('PASS ' + text)

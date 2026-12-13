@@ -16,7 +16,7 @@ root = Path(root)
 operator = root / "operator"
 private = Path(os.environ.get("FP_PUBLISHER_KEY", root / "ca" / "publisher.key"))
 packages = root / "packages"
-publisher = "org.example"
+publisher = "org.fuzzypeanut"
 plugin = publisher + ".files"
 action = plugin + ".workspace"
 key_id = publisher + ".fixture-key"
@@ -65,7 +65,7 @@ manifest = {
     # implementing the common Office interface (the Registry binds one provider per identifier). All are optional.
     "capabilities": {"provided": [{"id": plugin + ".resources", "version": "1.0.0", "route": "workspace",
                                    "contract": {"path": "/files-resources.openapi.json", "digest": stage(resources)}}],
-                     "consumed": [{"id": f"org.example.{app}.resources", "range": ">=1.0.0 <2.0.0", "optional": True,
+                     "consumed": [{"id": f"org.fuzzypeanut.{app}.resources", "range": ">=1.0.0 <2.0.0", "optional": True,
                                    "contract": {"path": "/office-resources.openapi.json", "digest": stage(office)}}
                                   for app in ("documents", "spreadsheets", "presentations")]},
     "permissions": {"definitions": [{"id": action, "description": "Store and organize your own files in this organization"}],
