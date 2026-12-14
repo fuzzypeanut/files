@@ -19,7 +19,7 @@ packages = root / "packages"
 publisher = "org.fuzzypeanut"
 plugin = publisher + ".files"
 action = plugin + ".workspace"
-key_id = publisher + ".fixture-key"
+key_id = os.environ.get("FP_PUBLISHER_KEY_ID", publisher + ".fixture-key")
 here = Path(__file__).parent
 os.umask(0o077)
 
