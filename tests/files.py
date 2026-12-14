@@ -499,16 +499,16 @@ def performance():
     print("PASS the 256 MiB file was consolidated into one object and reads back with an identical SHA-256")
     print("MEASURE " + json.dumps({"upload_256mib_seconds": round(up, 2), "upload_mib_per_s": round(256 / up, 1),
                                     "download_256mib_seconds": round(down, 2), "download_mib_per_s": round(256 / down, 1)}))
-    del got, data
-    blobs = [os.urandom(32 * 1024 * 1024) for _ in range(4)]
+    del data
+    payloads = [os.urandom(32 * 1024 * 1024) for _ in range(4)]
     def one(i):
-        n = upload(f"parallel-{i}.bin", blobs[i])
-        return sha(download(n["id"])) == sha(blobs[i])
+        n = upload(f"parallel-{i}.bin", payloads[i])
+        return sha(download(n["id"])) == sha(payloads[i])
     (results, parallel) = timed(lambda: list(concurrent.futures.ThreadPoolExecutor(4).map(one, range(4))))
     assert all(results)
     print("PASS four concurrent 32 MiB transfers completed with identical content")
     print("MEASURE " + json.dumps({"concurrent_4x32mib_round_trip_seconds": round(parallel, 2)}))
-    del blobs
+    del payloads
     big = api("POST", "/folders", dict(parent="root", name="Large folder"), expected=201)
     def make(i):
         api("POST", "/folders", dict(parent=big["id"], name=f"item-{i:05d}"), expected=201)
