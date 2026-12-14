@@ -302,7 +302,7 @@ def consolidation():
     with zipfile.ZipFile(io.BytesIO(zip_of(archive))) as bundle:
         assert bundle.read("Consolidated/consolidate.bin") == revised and bundle.read("Consolidated/single.txt") == b"one chunk of text"
     print("PASS full downloads, ranges across chunk boundaries, the chunk API, copies, revisions and folder archives are identical after consolidation")
-    target = namespace() / copy_dir / "object"
+    target = namespace("org-first") / copy_dir / "object"
     content = bytearray(target.read_bytes())
     content[CHUNK + 5] ^= 0xFF
     target.write_bytes(bytes(content))
