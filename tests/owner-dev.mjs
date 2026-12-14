@@ -11,16 +11,16 @@ import {chromium} from 'playwright-core'
 
 const origin = 'https://fp-app.localhost:18443'
 const org = 'owner-contacts'
-const files = `${origin}/apps/${org}/org.example.files`
-const route = '/api/v1/plugins/org.example.files'
+const files = `${origin}/apps/${org}/org.fuzzypeanut.files`
+const route = '/api/v1/plugins/org.fuzzypeanut.files'
 const CHUNK = 4 * 1024 * 1024 - 64 * 1024
 const [phase, user] = process.argv.slice(2)
 const pass = text => console.log(`PASS ${user}: ${text}`)
 const sha = data => createHash('sha256').update(data).digest('hex')
 const apps = [
-  ['org.example.contacts', '/books'], ['org.example.calendar', '/calendars'], ['org.example.documents', '/library'],
-  ['org.example.mail', '/accounts'], ['org.example.spreadsheets', '/workbooks'], ['org.example.presentations', '/decks'],
-  ['org.example.files', '/usage'],
+  ['org.fuzzypeanut.contacts', '/books'], ['org.fuzzypeanut.calendar', '/calendars'], ['org.fuzzypeanut.documents', '/library'],
+  ['org.fuzzypeanut.mail', '/accounts'], ['org.fuzzypeanut.spreadsheets', '/workbooks'], ['org.fuzzypeanut.presentations', '/decks'],
+  ['org.fuzzypeanut.files', '/usage'],
 ]
 
 function totp(input) {

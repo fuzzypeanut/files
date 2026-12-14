@@ -3,7 +3,7 @@
 import {mount} from '/main.js'
 
 const organization = 'org-first'
-const route = '/api/v1/plugins/org.example.files'
+const route = '/api/v1/plugins/org.fuzzypeanut.files'
 let controller
 let handle
 

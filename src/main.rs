@@ -22,9 +22,9 @@ use serde_json::{Value, json};
 use sqlx::{PgPool, postgres::{PgConnectOptions, PgPoolOptions, PgSslMode}};
 use uuid::Uuid;
 
-pub const PLUGIN: &str = "org.example.files";
-pub const ACTION: &str = "org.example.files.workspace";
-pub const PREFIX: &str = "/api/v1/plugins/org.example.files";
+pub const PLUGIN: &str = "org.fuzzypeanut.files";
+pub const ACTION: &str = "org.fuzzypeanut.files.workspace";
+pub const PREFIX: &str = "/api/v1/plugins/org.fuzzypeanut.files";
 const BUNDLE: &str = "/run/fp/workload";
 /// Operator-approved inputs delivered by the deployment controller for the manifest's
 /// `secretRefs: [files-storage-credential]` and `egressProfiles: [files-object-storage]`.

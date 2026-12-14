@@ -116,7 +116,7 @@ docker run --rm --network none -v "$FP_SECRETS_DIR/operator:/bootstrap" "$python
 import json, os, sys
 from pathlib import Path
 p = Path("/bootstrap"); actor = sys.argv[1]; org = "owner-development"
-actions = [a for a in json.loads((p/"actions.json").read_text()) if a != "org.example.calendar.read"]
+actions = [a for a in json.loads((p/"actions.json").read_text()) if a != "org.fuzzypeanut.calendar.read"]
 entitlements = [dict(actorId=actor, action=a, effect="allow", resource=dict(organizationId=org,
     owner="fp.audit" if a == "platform.audit.read" else "fp.authorization",
     type="platform.audit" if a == "platform.audit.read" else "platform.organization",
@@ -171,7 +171,7 @@ docker run --rm --network "$network" --read-only --cap-drop ALL --security-opt n
 # Install Files for one organization on one adapter and print "FENCE HOST PRINCIPAL".
 prepare_files() {
     local org=$1 request=$2 target=$3 authorization=${4:-https://authorization:8443} generation fence principal owner host
-    configure policy "$org" "$actor" org.example.files.workspace
+    configure policy "$org" "$actor" org.fuzzypeanut.files.workspace
     operator authorization authorization install-policy qualification "$org" 0 "/bootstrap/policy-$org.json" >/dev/null
     admit_registry_keys "$org"
     generation=$(operator registry registry catalog approve "$org" "$candidate" amd64 0 /bootstrap/files-approval.json | jq -er .generation)
@@ -198,7 +198,7 @@ prepare_files "$org" "$request" compose >"$state/install-$org"
 read -r fence host principal <"$state/install-$org"
 jq -e '.workloadSecrets == {"api":["files-storage-credential"]} and .workloadEgress == {"api":["files-object-storage"]}' "$state/intent-$org.json" >/dev/null
 pass "signed intent carries workloadSecrets and workloadEgress names from the manifest, with no values"
-scope=$(dc exec -T controller /usr/local/bin/fp-deployment-controller application-scope "$org" org.example.files | tr -d '\r')
+scope=$(dc exec -T controller /usr/local/bin/fp-deployment-controller application-scope "$org" org.fuzzypeanut.files | tr -d '\r')
 dc restart identity authorization app >/dev/null
 
 expect_refusal() {

@@ -3,10 +3,10 @@
   "info": {
     "title": "FuzzyPeanut Files",
     "version": "1.0.0",
-    "description": "Native Files application API (prds/files-native.md). Every operation verifies the Gateway's delegated proof with the Authorization service and is scoped to the files the member owns or can access through individual or current group grants in the current organization. File content is stored in the operator-approved object store, never in this API's database. The org.example.files.resources capability (files-resources.openapi.json) is the stable subset other applications use."
+    "description": "Native Files application API (prds/files-native.md). Every operation verifies the Gateway's delegated proof with the Authorization service and is scoped to the files the member owns or can access through individual or current group grants in the current organization. File content is stored in the operator-approved object store, never in this API's database. The org.fuzzypeanut.files.resources capability (files-resources.openapi.json) is the stable subset other applications use."
   },
   "paths": {
-    "/api/v1/plugins/org.example.files/nodes": {
+    "/api/v1/plugins/org.fuzzypeanut.files/nodes": {
       "get": {
         "operationId": "listFolder",
         "summary": "Folder contents: folders first, then by the chosen order, with keyset pagination",
@@ -108,7 +108,7 @@
         ]
       }
     },
-    "/api/v1/plugins/org.example.files/node": {
+    "/api/v1/plugins/org.fuzzypeanut.files/node": {
       "get": {
         "operationId": "readNode",
         "summary": "Properties, location and content checksum",
@@ -211,7 +211,7 @@
         }
       }
     },
-    "/api/v1/plugins/org.example.files/folders": {
+    "/api/v1/plugins/org.fuzzypeanut.files/folders": {
       "post": {
         "operationId": "createFolder",
         "summary": "Create a folder",
@@ -263,7 +263,7 @@
         }
       }
     },
-    "/api/v1/plugins/org.example.files/nodes/move": {
+    "/api/v1/plugins/org.fuzzypeanut.files/nodes/move": {
       "post": {
         "operationId": "moveNodes",
         "summary": "Move items; all or nothing (NAME_TAKEN, INVALID_MOVE)",
@@ -313,7 +313,7 @@
         }
       }
     },
-    "/api/v1/plugins/org.example.files/nodes/copy": {
+    "/api/v1/plugins/org.fuzzypeanut.files/nodes/copy": {
       "post": {
         "operationId": "copyNodes",
         "summary": "Copy files and folders, duplicating content inside the organization namespace; at most 2,000 items",
@@ -363,7 +363,7 @@
         }
       }
     },
-    "/api/v1/plugins/org.example.files/nodes/trash": {
+    "/api/v1/plugins/org.fuzzypeanut.files/nodes/trash": {
       "post": {
         "operationId": "trashNodes",
         "summary": "Move items and their contents to the trash",
@@ -408,7 +408,7 @@
         }
       }
     },
-    "/api/v1/plugins/org.example.files/nodes/restore": {
+    "/api/v1/plugins/org.fuzzypeanut.files/nodes/restore": {
       "post": {
         "operationId": "restoreNodes",
         "summary": "Restore trashed items to their folder, or My files",
@@ -453,7 +453,7 @@
         }
       }
     },
-    "/api/v1/plugins/org.example.files/nodes/delete": {
+    "/api/v1/plugins/org.fuzzypeanut.files/nodes/delete": {
       "post": {
         "operationId": "deleteNodes",
         "summary": "Permanently delete trashed items (NOT_IN_TRASH otherwise)",
@@ -498,7 +498,7 @@
         }
       }
     },
-    "/api/v1/plugins/org.example.files/trash": {
+    "/api/v1/plugins/org.fuzzypeanut.files/trash": {
       "get": {
         "operationId": "listTrash",
         "summary": "Items the member trashed, newest first",
@@ -565,7 +565,7 @@
         ]
       }
     },
-    "/api/v1/plugins/org.example.files/trash/empty": {
+    "/api/v1/plugins/org.fuzzypeanut.files/trash/empty": {
       "post": {
         "operationId": "emptyTrash",
         "summary": "Permanently delete everything in the trash",
@@ -584,7 +584,7 @@
         }
       }
     },
-    "/api/v1/plugins/org.example.files/favorites": {
+    "/api/v1/plugins/org.fuzzypeanut.files/favorites": {
       "get": {
         "operationId": "listFavorites",
         "summary": "Favorite files and folders",
@@ -618,7 +618,7 @@
         }
       }
     },
-    "/api/v1/plugins/org.example.files/favorite": {
+    "/api/v1/plugins/org.fuzzypeanut.files/favorite": {
       "put": {
         "operationId": "addFavorite",
         "summary": "Add to favorites",
@@ -676,7 +676,7 @@
         ]
       }
     },
-    "/api/v1/plugins/org.example.files/recent": {
+    "/api/v1/plugins/org.fuzzypeanut.files/recent": {
       "get": {
         "operationId": "listRecent",
         "summary": "Files opened, uploaded or changed in the last 30 days",
@@ -710,7 +710,7 @@
         }
       }
     },
-    "/api/v1/plugins/org.example.files/search": {
+    "/api/v1/plugins/org.fuzzypeanut.files/search": {
       "get": {
         "operationId": "searchNodes",
         "summary": "Case-insensitive name search across the member's own entries and entries shared with them (individually or through a current group, including inside shared folders), with each result's folder as the member sees it",
@@ -784,7 +784,7 @@
         ]
       }
     },
-    "/api/v1/plugins/org.example.files/usage": {
+    "/api/v1/plugins/org.fuzzypeanut.files/usage": {
       "get": {
         "operationId": "readUsage",
         "summary": "Stored bytes, active upload reservations and the member quota",
@@ -826,7 +826,7 @@
         }
       }
     },
-    "/api/v1/plugins/org.example.files/uploads": {
+    "/api/v1/plugins/org.fuzzypeanut.files/uploads": {
       "get": {
         "operationId": "listUploads",
         "summary": "Active uploads for resumption",
@@ -992,7 +992,7 @@
         }
       }
     },
-    "/api/v1/plugins/org.example.files/upload": {
+    "/api/v1/plugins/org.fuzzypeanut.files/upload": {
       "get": {
         "operationId": "readUpload",
         "summary": "Upload progress",
@@ -1161,7 +1161,7 @@
         ]
       }
     },
-    "/api/v1/plugins/org.example.files/upload/complete": {
+    "/api/v1/plugins/org.fuzzypeanut.files/upload/complete": {
       "post": {
         "operationId": "completeUpload",
         "summary": "Commit the upload as a file, numbering the name if taken (UPLOAD_INCOMPLETE)",
@@ -1198,7 +1198,7 @@
         ]
       }
     },
-    "/api/v1/plugins/org.example.files/content": {
+    "/api/v1/plugins/org.fuzzypeanut.files/content": {
       "get": {
         "operationId": "downloadContent",
         "summary": "Stream file content as application/octet-stream with single-range support; every chunk is verified (CONTENT_CORRUPT)",
@@ -1263,7 +1263,7 @@
         ]
       }
     },
-    "/api/v1/plugins/org.example.files/content/chunk": {
+    "/api/v1/plugins/org.fuzzypeanut.files/content/chunk": {
       "get": {
         "operationId": "downloadChunk",
         "summary": "One verified chunk as base64 JSON for the Shell module",
@@ -1339,7 +1339,7 @@
         ]
       }
     },
-    "/api/v1/plugins/org.example.files/shared": {
+    "/api/v1/plugins/org.fuzzypeanut.files/shared": {
       "get": {
         "operationId": "listShared",
         "summary": "Items shared with the member directly or through a current group; only the topmost shared folder is listed",
@@ -1373,7 +1373,7 @@
         }
       }
     },
-    "/api/v1/plugins/org.example.files/shares": {
+    "/api/v1/plugins/org.fuzzypeanut.files/shares": {
       "get": {
         "operationId": "listShares",
         "summary": "People and groups with access (owner only)",
@@ -1618,7 +1618,7 @@
         ]
       }
     },
-    "/api/v1/plugins/org.example.files/revisions": {
+    "/api/v1/plugins/org.fuzzypeanut.files/revisions": {
       "get": {
         "operationId": "listRevisions",
         "summary": "Revision history of a file, newest first",
@@ -1687,7 +1687,7 @@
         ]
       }
     },
-    "/api/v1/plugins/org.example.files/revision/restore": {
+    "/api/v1/plugins/org.fuzzypeanut.files/revision/restore": {
       "post": {
         "operationId": "restoreRevision",
         "summary": "Make an earlier revision current as a new revision (editor or owner); reuses stored content",
@@ -1742,7 +1742,7 @@
         ]
       }
     },
-    "/api/v1/plugins/org.example.files/settings": {
+    "/api/v1/plugins/org.fuzzypeanut.files/settings": {
       "get": {
         "operationId": "readSettings",
         "summary": "The member's retention settings",
@@ -1877,7 +1877,7 @@
         }
       }
     },
-    "/api/v1/plugins/org.example.files/archives": {
+    "/api/v1/plugins/org.fuzzypeanut.files/archives": {
       "post": {
         "operationId": "createArchive",
         "summary": "Build a bounded ZIP (stored entries, at most 10,000 items and 2 GiB) of a readable folder into a temporary archive that expires after one hour. ARCHIVE_TOO_LARGE, TOO_MANY_ARCHIVES.",
@@ -1941,7 +1941,7 @@
         }
       }
     },
-    "/api/v1/plugins/org.example.files/archive/chunk": {
+    "/api/v1/plugins/org.fuzzypeanut.files/archive/chunk": {
       "get": {
         "operationId": "downloadArchiveChunk",
         "summary": "One verified archive chunk as base64 JSON; access to the source folder is checked on every chunk",
@@ -2008,7 +2008,7 @@
         ]
       }
     },
-    "/api/v1/plugins/org.example.files/resources": {
+    "/api/v1/plugins/org.fuzzypeanut.files/resources": {
       "get": {
         "operationId": "listResources",
         "summary": "Browse for a picker: \"root\" is the member's own space, \"shared\" lists the top-level entries shared with the member, a folder identifier lists that folder. Folders first, then names, with keyset pages.",
@@ -2146,7 +2146,7 @@
         ]
       }
     },
-    "/api/v1/plugins/org.example.files/resources/search": {
+    "/api/v1/plugins/org.fuzzypeanut.files/resources/search": {
       "get": {
         "operationId": "searchResources",
         "summary": "Case-insensitive name search across everything the member can read: their own entries and entries shared with them individually or through a current group, including entries inside shared folders. Access is resolved for every result.",
@@ -2232,7 +2232,7 @@
         ]
       }
     },
-    "/api/v1/plugins/org.example.files/resources/resolve": {
+    "/api/v1/plugins/org.fuzzypeanut.files/resources/resolve": {
       "get": {
         "operationId": "resolveResource",
         "summary": "The entry when the member can currently read it (and the revision exists), otherwise 404 NOT_FOUND.",
@@ -2278,7 +2278,7 @@
         ]
       }
     },
-    "/api/v1/plugins/org.example.files/links": {
+    "/api/v1/plugins/org.fuzzypeanut.files/links": {
       "post": {
         "operationId": "createLink",
         "summary": "Add a link to another application's resource in a folder the member can edit. Files stores only the reference and a display name; it never copies the resource. Links have no content and use no quota. Sharing the folder does not grant access to the target. NAME_TAKEN is avoided by numbering.",
@@ -2334,7 +2334,7 @@
         }
       }
     },
-    "/api/v1/plugins/org.example.files/shares/recipients": {
+    "/api/v1/plugins/org.fuzzypeanut.files/shares/recipients": {
       "post": {
         "operationId": "searchShareRecipients",
         "description": "Find eligible recipients for the specified resource. Requires current resource ownership.",

@@ -41,7 +41,7 @@ pub const COLUMNS: &str = "n.id, n.owner, n.parent, n.kind, n.name, n.revision, 
     (SELECT max(r.number) FROM revision r WHERE r.node=n.id) AS current_revision";
 
 /// This application's plugin identifier, the provider of its references.
-pub const PLUGIN: &str = "org.example.files";
+pub const PLUGIN: &str = "org.fuzzypeanut.files";
 
 /// What the browser may render safely, decided from the sniffed content type (CSP: canvas images, text).
 pub fn preview(kind: &str, content_type: &str, size: i64) -> Option<&'static str> {
@@ -77,7 +77,7 @@ impl Node {
         }
     }
 
-    /// The `org.example.files.resources` item: a reference instead of internal identifiers.
+    /// The `org.fuzzypeanut.files.resources` item: a reference instead of internal identifiers.
     pub fn item(&self, level: Level, revision: Option<i32>) -> Value {
         json!({"reference": {"provider": PLUGIN, "organization": self.organization, "id": self.id, "revision": revision},
             "name": self.name, "kind": self.kind, "contentType": self.content_type, "size": self.size,

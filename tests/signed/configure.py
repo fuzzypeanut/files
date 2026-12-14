@@ -25,7 +25,7 @@ import sys
 root = Path("/owner")
 operator = root / "operator"
 os.umask(0o077)
-FILES = "org.example.files"
+FILES = "org.fuzzypeanut.files"
 FILES_ACTION = FILES + ".workspace"
 ROUTES = {FILES_ACTION: (FILES, "workspace")}
 
@@ -59,8 +59,8 @@ if command == "publisher":
     if not key.exists():
         openssl("genpkey", "-algorithm", "ED25519", "-out", key)
     public = openssl("pkey", "-in", key, "-pubout", "-outform", "DER")[-32:]
-    secure(operator / "publisher-trust.json", {"org.example.fixture-key": dict(
-        publisher="org.example", namespace="org.example", status="active", public_key=encoded(public))})
+    secure(operator / "publisher-trust.json", {"org.fuzzypeanut.fixture-key": dict(
+        publisher="org.fuzzypeanut", namespace="org.fuzzypeanut", status="active", public_key=encoded(public))})
 elif command == "database":
     for role in ("migration", "runtime"):
         path = operator / f"files-{role}-password"
