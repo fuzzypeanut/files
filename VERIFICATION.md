@@ -90,7 +90,7 @@ Criteria are in [PRD 0047](../../prds/Todo/0047-files-storage-and-administration
 | ID | Evidence |
 | --- | --- |
 | R2-1 | Service `consolidation`: a four-chunk and a single-chunk file each end as one `object` in their blob directory on the versitygw volume. |
-| R2-2 | Service `consolidation`: full downloads, four ranges (including ones across chunk boundaries), every chunk, a copy (server-side, an `object` at once), revision 1 after a new version, and a folder ZIP. Service `performance`: the 256 MiB file after consolidation has an identical SHA-256. |
+| R2-2 | Service `consolidation`: full downloads, four ranges (including ones across chunk boundaries), every chunk, a copy (server-side, an `object` at once), and revision 1 after a new version. Service `archives` zips content consolidated by then. Service `performance`: the 256 MiB file after consolidation has an identical SHA-256. |
 | R2-3 | Service `consolidation`: one flipped byte gives `502 CONTENT_CORRUPT` for that chunk only. |
 | R2-4 | Service `consolidation`: permanent deletion removes the objects. The orphan sweep (`resumed`) still reconciles unreferenced objects. Interrupted multipart uploads are recorded and aborted (`multipart`, `multipart_at`). |
 | R2-5 | Unit `consolidate::tests::parts_meet_the_multipart_minimum_and_uploads_stay_below_the_gateway_limit`. |
