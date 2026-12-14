@@ -3,6 +3,7 @@
 use std::sync::Arc;
 use axum::{body::{Body, Bytes}, extract::State, http::{HeaderMap, StatusCode, header}, response::{IntoResponse, Response}};
 use base64::{Engine, engine::general_purpose::STANDARD};
+use futures::StreamExt;
 use serde::Deserialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -293,16 +294,52 @@ async fn readable(app: &App, who: &Actor, id: Uuid, revision: Option<i32>) -> Re
     Ok((node, blob, size, chunks, checksum.unwrap_or_default()))
 }
 
-/// Fetch one chunk and verify it against its recorded digest.
+/// Fetch one chunk and verify it against its recorded digest. A consolidated blob is read by range from its
+/// complete object (PRD 0047 R2); a chunk removed by a consolidation that committed meanwhile is read again.
 pub async fn verified(app: &App, organization: &str, blob: Uuid, seq: i32) -> Result<Bytes, Fault> {
-    let digest: Vec<u8> = sqlx::query_scalar("SELECT sha256 FROM chunk WHERE blob=$1 AND seq=$2").bind(blob).bind(seq)
-        .fetch_optional(&app.db).await?.ok_or(CORRUPT)?;
-    let data = app.content.get(organization, blob, seq).await?;
-    if Sha256::digest(&data).as_slice() != digest.as_slice() {
-        eprintln!("files: integrity check failed for blob {blob} chunk {seq}");
-        return Err(CORRUPT);
+    let mut retried = false;
+    loop {
+        let (digest, size, chunk_size, layout): (Vec<u8>, i32, i32, String) = sqlx::query_as(
+            "SELECT c.sha256, c.size, b.chunk_size, b.layout FROM chunk c JOIN blob b ON b.id=c.blob WHERE c.blob=$1 AND c.seq=$2")
+            .bind(blob).bind(seq).fetch_optional(&app.db).await?.ok_or(CORRUPT)?;
+        let read = if layout == "object" {
+            let start = seq as u64 * chunk_size as u64;
+            app.content.get_range(organization, blob, start, start + size as u64).await
+        } else {
+            app.content.get(organization, blob, seq).await
+        };
+        let data = match read {
+            Err(object_store::Error::NotFound { .. }) if layout == "chunks" && !retried => { retried = true; continue }
+            other => other?,
+        };
+        if data.len() != size as usize || Sha256::digest(&data).as_slice() != digest.as_slice() {
+            eprintln!("files: integrity check failed for blob {blob} chunk {seq}");
+            return Err(CORRUPT);
+        }
+        return Ok(data);
     }
-    Ok(data)
+}
+
+/// Copy a ready blob's content to a new blob in the same namespace, server-side: its complete object, or each
+/// chunk. Returns the layout written, which the caller records for the copy.
+pub async fn copy_content(app: &App, organization: &str, source: Uuid, target: Uuid) -> Result<&'static str, Fault> {
+    let mut retried = false;
+    loop {
+        let (chunks, layout): (i32, String) = sqlx::query_as("SELECT chunks, layout FROM blob WHERE id=$1 AND state='ready'")
+            .bind(source).fetch_optional(&app.db).await?.ok_or(MISSING)?;
+        if layout == "object" {
+            app.content.copy_object(organization, source, target).await?;
+            return Ok("object");
+        }
+        let copied = futures::stream::iter(0..chunks).map(|seq| app.content.copy(organization, source, target, seq))
+            .buffer_unordered(8).collect::<Vec<_>>().await.into_iter().collect::<Result<Vec<_>, _>>();
+        match copied {
+            Ok(_) => return Ok("chunks"),
+            // The source was consolidated meanwhile: copy its object instead.
+            Err(object_store::Error::NotFound { .. }) if !retried => retried = true,
+            Err(error) => return Err(error.into()),
+        }
+    }
 }
 
 #[derive(Deserialize)]

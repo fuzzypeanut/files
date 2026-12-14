@@ -31,12 +31,15 @@ async fn run(app: &App, sweep: bool) -> anyhow::Result<()> {
     sqlx::query("UPDATE blob b SET state='deleting' WHERE state='uploading' AND created_at < clock_timestamp() - interval '1 day'
         AND NOT EXISTS (SELECT FROM upload u WHERE u.blob=b.id)").execute(&app.db).await?;
     crate::nodes::apply_retention(app).await.map_err(|fault| anyhow::anyhow!(fault.1))?;
-    let doomed: Vec<(Uuid, String, i32)> = sqlx::query_as("SELECT id, organization, chunks FROM blob WHERE state='deleting' ORDER BY created_at LIMIT 50")
+    let doomed: Vec<(Uuid, String, i32, bool, Option<String>)> = sqlx::query_as("SELECT id, organization, chunks,
+            layout='chunks' OR stale_chunks, multipart FROM blob WHERE state='deleting' ORDER BY created_at LIMIT 50")
         .fetch_all(&app.db).await?;
-    for (blob, organization, chunks) in doomed {
-        let removed = futures::stream::iter(0..chunks).map(|seq| app.content.delete(&organization, blob, seq))
-            .buffer_unordered(8).collect::<Vec<_>>().await;
-        if removed.iter().all(Result::is_ok) {
+    for (blob, organization, chunks, has_chunks, multipart) in doomed {
+        // The complete object (PRD 0047 R2), any chunks not yet removed, and an unfinished multipart upload.
+        let mut removed = app.content.delete_object(&organization, blob).await.is_ok();
+        if let Some(id) = multipart { removed &= app.content.abort_object(&organization, blob, &id).await.is_ok() }
+        if has_chunks { removed &= crate::consolidate::remove_chunks(app, &organization, blob, chunks).await.is_ok() }
+        if removed {
             sqlx::query("DELETE FROM blob WHERE id=$1 AND state='deleting'").bind(blob).execute(&app.db).await?;
         }
     }

@@ -6,7 +6,7 @@ Native FuzzyPeanut file management ([PRD](../../prds/Done/0013-files-native.md))
 
 - Folder navigation with breadcrumbs, list and grid views, and sorting with folders first.
 - Uploads by picker or drag and drop: multiple files, per-file progress, cancellation and retry.
-- Chunked, resumable uploads with a SHA-256 for each chunk.
+- Chunked, resumable uploads with a SHA-256 for each chunk. After an upload completes, Files consolidates its chunks into one complete object with the store's native multipart upload, verifying every chunk first (PRD 0047). Reads still verify each chunk's digest.
 - Verified downloads; large files save straight to disk where the browser supports it.
 - New folder, rename, move, copy, trash, restore, delete forever and empty trash, individually and in bulk.
 - Favorites, Recent, name search and properties (including the content checksum).
