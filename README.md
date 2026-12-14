@@ -30,6 +30,10 @@ docker run --rm --network <database network> -v <operator dir>:/bootstrap:ro -e 
 docker run … quota show <organization>
 ```
 
+## Storage administration (PRD 0047)
+
+Members who hold `org.fuzzypeanut.files.administer` on the separately permissioned `administration` route see **Storage administration**. There they list members' usage and limits, find a member by account ID, and set a limit or return it to the default. The service checks that permission with Authorization on every request and refuses workspace access. At installation, the administrator chooses which group, if any, receives the route. The suite installer grants it to the installing administrator. The `quota` command below remains available to operators.
+
 ## Operator inputs
 
 The deployment controller delivers them read-only:
@@ -41,7 +45,6 @@ Without both inputs Files does not start. Readiness requires both the database a
 
 ## Not yet implemented
 
-- Quota administration in the browser. It needs a separately permissioned route or an administrative capability, which is a platform contract change.
 - Cross-application capabilities (Increment 3; [proposed contracts](../../prds/Done/files-capabilities.md)).
 - WebDAV, sync and external providers (Increment 4).
 - Audio, video and PDF preview: the Shell CSP blocks them.

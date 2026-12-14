@@ -8,6 +8,7 @@
   import FolderPicker from './FolderPicker.svelte'
   import Preview from './Preview.svelte'
   import SettingsDialog from './Settings.svelte'
+  import AdminDialog from './Admin.svelte'
   import Share from './Share.svelte'
   import Thumb from './Thumb.svelte'
   import Versions from './Versions.svelte'
@@ -21,7 +22,7 @@
   const api = new Api(context)
   const id = $props.id()
 
-  type Dialog = {kind: 'folder' | 'rename' | 'delete' | 'empty' | 'properties' | 'move' | 'copy' | 'preview' | 'share' | 'versions' | 'settings' | 'office'
+  type Dialog = {kind: 'folder' | 'rename' | 'delete' | 'empty' | 'properties' | 'move' | 'copy' | 'preview' | 'share' | 'versions' | 'settings' | 'admin' | 'office'
     nodes: Node[]; provider?: Provider}
   const views: {id: View; label: string; icon: typeof FolderIcon; empty: string}[] = [
     {id: 'files', label: 'My files', icon: HardDrive, empty: 'Upload files or create a folder to get started. You can also drop files here.'},
@@ -49,6 +50,8 @@
   let error = $state('')
   let notice = $state('')
   let usage: Usage | undefined = $state()
+  /** Whether the service accepts this member on the administration route. Shown only then; enforced by the service. */
+  let administrator = $state(false)
   let tasks: Task[] = $state([])
   let menu: string | undefined = $state()
   let newMenu = $state(false)
@@ -213,6 +216,10 @@
     } catch (e) { notice = ''; error = explain(e, `${resource.title} could not be saved to Files.`) }
   }
 
+  async function probeAdministration() {
+    try { await api.get('/admin/quotas', {member: context.user?.actorId}); administrator = true } catch { administrator = false }
+  }
+
   async function refreshUsage() {
     try { usage = await api.get<Usage>('/usage') } catch { /* the meter is informative */ }
   }
@@ -230,6 +237,7 @@
     if (start.q) { searched = start.q; query = start.q }
     void load()
     void refreshUsage()
+    void probeAdministration()
     void resumable()
     const unsubscribe = context.subscribeOptionalCapabilities?.(bindings => {
       bound = PROVIDERS.filter(p => p.capability in bindings)
@@ -545,6 +553,9 @@
       {/each}
     </nav>
     <button type="button" class="files-settings-button" onclick={() => show('settings', [])}><Gear size={17}/> Settings</button>
+    {#if administrator}
+      <button type="button" class="files-settings-button files-admin-button" onclick={() => show('admin', [])}><HardDrive size={17}/> Storage administration</button>
+    {/if}
     {#if usage}
       <div class="files-usage" role="group" aria-label="Storage">
         <div class="files-meter" role="meter" aria-label="Storage used" aria-valuemin={0} aria-valuemax={100} aria-valuenow={usedPercent}>
@@ -793,6 +804,8 @@
       onclose={changed => { dialog = undefined; if (changed) void load() }}/>
   {:else if dialog?.kind === 'settings'}
     <SettingsDialog {api} {usage} onclose={() => { dialog = undefined; void load() }}/>
+  {:else if dialog?.kind === 'admin'}
+    <AdminDialog {api} onclose={() => { dialog = undefined; void refreshUsage() }}/>
   {:else if dialog?.kind === 'preview'}
     <Preview {api} node={dialog.nodes[0]} signal={context.signal} onclose={() => dialog = undefined} ondownload={() => download(dialog!.nodes)}/>
   {:else if dialog}

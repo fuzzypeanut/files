@@ -28,5 +28,11 @@ assert open("/files/office-resources.openapi.json", "rb").read() == office, "Fil
 assert [(c["id"], c["version"], c["route"]) for c in caps["provided"]] == [("org.fuzzypeanut.files.resources", "1.0.0", "workspace")]
 assert sorted(c["id"] for c in caps["consumed"]) == ["org.fuzzypeanut.documents.resources", "org.fuzzypeanut.presentations.resources", "org.fuzzypeanut.spreadsheets.resources"]
 assert all(c["optional"] is True and c["contract"]["digest"] == "sha256:" + __import__("hashlib").sha256(office).hexdigest() for c in caps["consumed"])
+routes = {r["id"]: r for r in manifest["registrations"]["routes"]}
+assert routes["administration"]["prefix"] == routes["workspace"]["prefix"] + "/admin"
+assert routes["administration"]["permission"] == "org.fuzzypeanut.files.administer" != routes["workspace"]["permission"]
+requests = {r["id"]: r["optional"] for r in manifest["permissions"]["requests"]}
+assert requests == {"org.fuzzypeanut.files.workspace": False, "org.fuzzypeanut.files.administer": True}, requests
+print("PASS storage administration is a separate, optional permission on its own nested route (PRD 0047)")
 print("PASS Files provides org.fuzzypeanut.files.resources and optionally consumes the three Office identifiers with the byte-identical common contract")
 PY'

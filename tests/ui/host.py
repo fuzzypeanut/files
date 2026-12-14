@@ -137,7 +137,9 @@ class Host(http.server.BaseHTTPRequestHandler):
             return
         length = int(self.headers.get("Content-Length") or 0)
         body = self.rfile.read(length) if length else None
-        headers = {"Authorization": "Bearer " + files.token("org-first", ACTING["actor"] or files.alice)}
+        # As the Gateway resolves the longest registered prefix: the administration route is nested under the workspace.
+        admin = self.path.startswith(ROUTE + "/admin/") or self.path.split("?")[0] == ROUTE + "/admin"
+        headers = {"Authorization": "Bearer " + files.token("org-first", ACTING["actor"] or files.alice, admin)}
         for name in ("Content-Type", "If-Match"):
             if self.headers.get(name):
                 headers[name] = self.headers[name]
