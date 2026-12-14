@@ -52,6 +52,26 @@ async function png() {
   return Buffer.from(encoded, 'base64')
 }
 
+// A minimal two-page PDF drawn with vector paths only (no fonts, no images), with a correct cross-reference table.
+function pdf() {
+  const pages = ['0.07 0.36 0.31 rg 40 40 200 300 re f', '0.58 0.87 0.82 rg 60 80 180 120 re f 0.07 0.36 0.31 RG 4 w 40 40 m 260 360 l S']
+  const objects = [
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    '<< /Type /Pages /Kids [3 0 R 5 0 R] /Count 2 >>',
+    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 400] /Contents 4 0 R /Resources << >> >>',
+    `<< /Length ${pages[0].length} >>\nstream\n${pages[0]}\nendstream`,
+    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 400] /Contents 6 0 R /Resources << >> >>',
+    `<< /Length ${pages[1].length} >>\nstream\n${pages[1]}\nendstream`,
+  ]
+  let body = '%PDF-1.4\n'
+  const offsets = []
+  objects.forEach((object, index) => { offsets.push(body.length); body += `${index + 1} 0 obj\n${object}\nendobj\n` })
+  const xref = body.length
+  body += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n` + offsets.map(o => `${String(o).padStart(10, '0')} 00000 n \n`).join('')
+  body += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`
+  return Buffer.from(body, 'latin1')
+}
+
 try {
   tab = await page({width: 1440, height: 900})
   await tab.getByRole('heading', {name: 'Nothing here yet'}).waitFor()
@@ -94,6 +114,30 @@ try {
   await item('Projects').locator('.files-open').click()
   await tab.getByRole('navigation', {name: 'Folder path'}).getByText('Projects').waitFor()
   await item('dropped.txt').waitFor()
+  await tab.locator('input[type=file][multiple]').setInputFiles([{name: 'Diagram.pdf', mimeType: 'application/pdf', buffer: pdf()}])
+  await uploaded('Diagram.pdf', 'Projects')
+  await item('Diagram.pdf').locator('.files-open').click()
+  const sheet = tab.getByRole('dialog', {name: 'Preview of Diagram.pdf'})
+  const pagesNav = sheet.getByRole('navigation', {name: 'Pages'})
+  await pagesNav.getByText('Page 1 of 2').waitFor()
+  await sheet.getByRole('img', {name: 'Page 1 of Diagram.pdf'}).waitFor()
+  const painted = () => sheet.locator('canvas').evaluate(c => {
+    const pixels = c.getContext('2d').getImageData(0, 0, c.width, c.height).data
+    let dark = 0
+    for (let i = 0; i < pixels.length; i += 4) if (pixels[i + 3] > 0 && pixels[i] < 60 && pixels[i + 1] < 120) dark++
+    return dark
+  })
+  for (let i = 0; i < 50 && await painted() <= 1000; i++) await tab.waitForTimeout(100)
+  assert.ok(await painted() > 1000, 'page 1 was painted to the canvas')
+  assert.ok(await pagesNav.getByRole('button', {name: 'Previous page'}).isDisabled())
+  await tab.screenshot({path: `${shots}/04b-pdf-preview.png`})
+  await pagesNav.getByRole('button', {name: 'Next page'}).click()
+  await pagesNav.getByText('Page 2 of 2').waitFor()
+  await sheet.getByRole('img', {name: 'Page 2 of Diagram.pdf'}).waitFor()
+  assert.ok(await pagesNav.getByRole('button', {name: 'Next page'}).isDisabled())
+  await sheet.getByRole('button', {name: 'Close preview'}).click()
+  assert.deepEqual(await tab.evaluate(() => window.__csp), [], 'the PDF preview caused no CSP violations')
+  pass('PDF previews render page by page to canvas under the unchanged Shell CSP')
   assert.ok(await tab.evaluate(() => window.__navigations) >= 1, 'folder navigation used the Shell address')
   assert.equal(await tab.evaluate(() => window.__location), (await tab.evaluate(() => window.__location)))
   await tab.getByRole('navigation', {name: 'Folder path'}).getByRole('button', {name: 'My files'}).click()

@@ -89,6 +89,15 @@ Signed verification with the real Documents, Spreadsheets and Presentations prov
 - Installed into `owner-contacts` with `owner-dev.sh files` at Registry generation 111. Existing application data was fingerprinted before and after the rollout and preserved.
 - [`tests/owner-dev.mjs`](tests/owner-dev.mjs) ran against the loopback Shell with three temporary synthetic accounts. It covered navigation across all seven applications and these Files workflows: folders, upload and download, resumable transfer, sharing with an individual and a group, inherited access, withdrawal of both grants, version restore, trash restore, quota enforcement, the ZIP archive, and persistence across Files workload and storage provider restarts: [evidence](../../docs/evidence/files/owner-dev/verification.txt).
 
+## PRD 0047 R4 traceability
+
+Criteria are in [PRD 0047](../../prds/Todo/0047-files-storage-and-administration.md). CI runs the browser suite as `files-browser` (screenshots uploaded as an artifact).
+
+| Criterion | Verification |
+| --- | --- |
+| R4-1 | Unit: `preview()` offers `pdf` for `application/pdf` up to 25 MiB and nothing for audio or video; PDF bytes are sniffed as `application/pdf`. Browser: a generated two-page vector PDF uploads, previews as "Page 1 of 2" with a painted canvas, Next shows "Page 2 of 2", and the page records no CSP violation, page error or request outside the origin. pdf.js runs on the main thread (no worker, no WebAssembly, no font faces), so the Shell CSP is unchanged. |
+| R4-2 | Not implemented: audio and video need an owner decision on the Shell CSP (`media-src blob:`) or the Gateway (organization context for media requests). |
+
 ## Measurements (service suite, AMD64 development host)
 
 Recorded in the [service evidence](../../docs/evidence/files/service-suite.txt). These are from a single run with the signed image. They include the test client's TLS, Authorization checks per request, SHA-256 verification and the S3 round trip. These are development-host figures, not capacity claims. ARM64 and Raspberry Pi-class measurements are not done.

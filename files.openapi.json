@@ -2502,6 +2502,7 @@
             "enum": [
               "image",
               "text",
+              "pdf",
               null
             ]
           },

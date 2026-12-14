@@ -512,7 +512,7 @@
     if (event.key === 'Escape' && selected.length) selected = []
   }
 
-  const icon = (node: Node) => node.kind === 'folder' ? FolderIcon : node.kind === 'link' ? Link2 : node.preview === 'image' ? FileImage : node.preview === 'text' ? FileText : FileIcon
+  const icon = (node: Node) => node.kind === 'folder' ? FolderIcon : node.kind === 'link' ? Link2 : node.preview === 'image' ? FileImage : node.preview === 'text' || node.preview === 'pdf' ? FileText : FileIcon
   const percent = (task: Task) => task.size ? Math.round(task.sent / task.size * 100) : (task.status === 'done' ? 100 : 0)
   const usedPercent = $derived(usage ? Math.min(100, Math.round((usage.used + usage.reserved) / usage.quota * 100)) : 0)
 </script>

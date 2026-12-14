@@ -49,6 +49,8 @@ pub fn preview(kind: &str, content_type: &str, size: i64) -> Option<&'static str
     match content_type {
         "image/png" | "image/jpeg" | "image/gif" | "image/webp" | "image/bmp" if size <= 25 * 1024 * 1024 => Some("image"),
         t if t.starts_with("text/") || t == "application/json" => Some("text"),
+        // PRD 0047 R4: rendered to a canvas by pdf.js in the module, under the unchanged Shell CSP.
+        "application/pdf" if size <= 25 * 1024 * 1024 => Some("pdf"),
         _ => None,
     }
 }
@@ -896,7 +898,9 @@ mod tests {
         assert_eq!(preview("file", "image/png", 26 * 1024 * 1024), None);
         assert_eq!(preview("file", "image/svg+xml", 10), None);
         assert_eq!(preview("file", "text/plain", 10), Some("text"));
-        assert_eq!(preview("file", "application/pdf", 10), None);
+        assert_eq!(preview("file", "application/pdf", 10), Some("pdf"));
+        assert_eq!(preview("file", "application/pdf", 26 * 1024 * 1024), None);
+        assert_eq!(preview("file", "video/mp4", 10), None);
         assert_eq!(preview("folder", "", 0), None);
         assert!(Level::Owner > Level::Editor && Level::Editor > Level::Viewer);
         let cursor = Cursor { r: 1, v: "x".into(), id: Uuid::nil() };
