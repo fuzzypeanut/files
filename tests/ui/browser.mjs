@@ -72,6 +72,45 @@ function pdf() {
   return Buffer.from(body, 'latin1')
 }
 
+// One second of a 440 Hz tone as 8 kHz mono 16-bit PCM WAV, with `padding` extra silent bytes.
+function wav(padding = 0) {
+  const samples = 8000
+  const data = Buffer.alloc(samples * 2 + padding)
+  for (let i = 0; i < samples; i++) data.writeInt16LE(Math.round(Math.sin(2 * Math.PI * 440 * i / 8000) * 12000), i * 2)
+  const header = Buffer.alloc(44)
+  header.write('RIFF', 0); header.writeUInt32LE(36 + data.length, 4); header.write('WAVEfmt ', 8)
+  header.writeUInt32LE(16, 16); header.writeUInt16LE(1, 20); header.writeUInt16LE(1, 22); header.writeUInt32LE(8000, 24)
+  header.writeUInt32LE(16000, 28); header.writeUInt16LE(2, 32); header.writeUInt16LE(16, 34)
+  header.write('data', 36); header.writeUInt32LE(data.length, 40)
+  return Buffer.concat([header, data])
+}
+
+// A short WebM clip recorded by the browser itself from an animated canvas.
+async function webm() {
+  const encoded = await tab.evaluate(async () => {
+    const canvas = document.createElement('canvas')
+    canvas.width = 160; canvas.height = 90
+    const context = canvas.getContext('2d')
+    const recorder = new MediaRecorder(canvas.captureStream(15), {mimeType: 'video/webm;codecs=vp8'})
+    const parts = []
+    recorder.ondataavailable = event => parts.push(event.data)
+    const stopped = new Promise(resolve => { recorder.onstop = resolve })
+    let frame = 0
+    const timer = setInterval(() => {
+      context.fillStyle = frame % 2 ? '#125b50' : '#94ddd0'; context.fillRect(0, 0, 160, 90)
+      context.fillStyle = '#fff'; context.fillRect((frame * 8) % 160, 30, 20, 20); frame++
+    }, 66)
+    recorder.start()
+    await new Promise(resolve => setTimeout(resolve, 1200))
+    recorder.stop(); await stopped; clearInterval(timer)
+    const bytes = new Uint8Array(await new Blob(parts).arrayBuffer())
+    let binary = ''
+    for (const b of bytes) binary += String.fromCharCode(b)
+    return btoa(binary)
+  })
+  return Buffer.from(encoded, 'base64')
+}
+
 try {
   tab = await page({width: 1440, height: 900})
   await tab.getByRole('heading', {name: 'Nothing here yet'}).waitFor()
@@ -137,7 +176,46 @@ try {
   assert.ok(await pagesNav.getByRole('button', {name: 'Next page'}).isDisabled())
   await sheet.getByRole('button', {name: 'Close preview'}).click()
   assert.deepEqual(await tab.evaluate(() => window.__csp), [], 'the PDF preview caused no CSP violations')
-  pass('PDF previews render page by page to canvas under the unchanged Shell CSP')
+  pass('PDF previews render page by page to canvas under the Shell CSP')
+
+  // Audio and video play from blob URLs of the verified chunks (Shell CSP `media-src 'self' blob:`).
+  await tab.evaluate(() => {
+    window.__revoked = []
+    const revoke = URL.revokeObjectURL.bind(URL)
+    URL.revokeObjectURL = url => { window.__revoked.push(url); revoke(url) }
+  })
+  const clip = await webm()
+  await tab.locator('input[type=file][multiple]').setInputFiles([
+    {name: 'Tone.wav', mimeType: 'audio/wav', buffer: wav()},
+    {name: 'Clip.webm', mimeType: 'video/webm', buffer: clip},
+    {name: 'Long.wav', mimeType: 'audio/wav', buffer: wav(26 * 1024 * 1024)},
+  ])
+  for (const name of ['Tone.wav', 'Clip.webm', 'Long.wav']) await uploaded(name, 'Projects')
+  const plays = element => element.evaluate(async media => {
+    media.muted = true
+    await media.play()
+    const start = performance.now()
+    while (media.currentTime === 0 && performance.now() - start < 5000) await new Promise(resolve => setTimeout(resolve, 50))
+    media.pause()
+    return {source: media.src.slice(0, 5), advanced: media.currentTime > 0}
+  })
+  for (const [name, kind] of [['Tone.wav', 'audio'], ['Clip.webm', 'video']]) {
+    await item(name).locator('.files-open').click()
+    const player = tab.getByRole('dialog', {name: `Preview of ${name}`}).locator(kind)
+    await player.waitFor()
+    const source = await player.getAttribute('src')
+    assert.deepEqual(await plays(player), {source: 'blob:', advanced: true}, `${name} plays`)
+    if (kind === 'video') await tab.screenshot({path: `${shots}/04c-video-preview.png`})
+    await tab.getByRole('dialog', {name: `Preview of ${name}`}).getByRole('button', {name: 'Close preview'}).click()
+    await tab.waitForFunction(url => window.__revoked.includes(url), source)
+  }
+  assert.equal(await item('Long.wav').locator('.files-open').getAttribute('title'), 'Download Long.wav')
+  await tab.getByRole('button', {name: 'Actions for Long.wav'}).click()
+  await tab.getByRole('menuitem', {name: 'Download'}).waitFor()
+  assert.equal(await tab.getByRole('menuitem', {name: 'Preview'}).count(), 0, 'media over 25 MiB offers Download only')
+  await tab.keyboard.press('Escape')
+  assert.deepEqual(await tab.evaluate(() => window.__csp), [], 'media previews caused no CSP violations')
+  pass('audio and video previews play from revoked-on-close blob URLs under the Shell CSP; media over 25 MiB offers Download only')
   assert.ok(await tab.evaluate(() => window.__navigations) >= 1, 'folder navigation used the Shell address')
   assert.equal(await tab.evaluate(() => window.__location), (await tab.evaluate(() => window.__location)))
   await tab.getByRole('navigation', {name: 'Folder path'}).getByRole('button', {name: 'My files'}).click()

@@ -11,6 +11,8 @@
   let canvas: HTMLCanvasElement | undefined = $state()
   let text: string | undefined = $state()
   let pdf: Uint8Array<ArrayBuffer> | undefined = $state()
+  // Audio and video play from a blob URL of the verified chunks (Shell CSP `media-src 'self' blob:`); revoked on close.
+  let media: string | undefined = $state()
   let truncated = $state(false)
   let loading = $state(true)
   let error = $state('')
@@ -41,6 +43,11 @@
           canvas.height = bitmap.height
           canvas.getContext('2d')?.drawImage(bitmap, 0, 0)
           bitmap.close()
+        } else if (node.preview === 'audio' || node.preview === 'video') {
+          const parts = await content(api, node, controller.signal)
+          if (controller.signal.aborted) return
+          media = URL.createObjectURL(new Blob(parts, {type: node.contentType}))
+          loading = false
         } else if (node.preview === 'pdf') {
           pdf = join(await content(api, node, controller.signal))
           loading = false
@@ -57,7 +64,12 @@
         error = explain(e, 'This file could not be previewed. Download it instead.')
       }
     })()
-    return () => { controller.abort(); signal.removeEventListener('abort', stop) }
+    return () => {
+      controller.abort()
+      signal.removeEventListener('abort', stop)
+      if (media) URL.revokeObjectURL(media)
+      media = undefined
+    }
   })
 </script>
 
@@ -73,6 +85,12 @@
       <p role="status">Loading preview…</p>
     {:else if error}
       <p role="alert">{error}</p>
+    {:else if node.preview === 'audio' && media}
+      <!-- svelte-ignore a11y_media_has_caption -->
+      <audio class="files-preview-audio" controls src={media} aria-label={node.name} onerror={() => failed(undefined)}></audio>
+    {:else if node.preview === 'video' && media}
+      <!-- svelte-ignore a11y_media_has_caption -->
+      <video class="files-preview-video" controls playsinline src={media} aria-label={node.name} onerror={() => failed(undefined)}></video>
     {:else if node.preview === 'pdf' && pdf}
       <PdfView data={pdf} name={node.name} onerror={failed}/>
     {:else if node.preview === 'image'}

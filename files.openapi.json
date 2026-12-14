@@ -2503,6 +2503,8 @@
               "image",
               "text",
               "pdf",
+              "audio",
+              "video",
               null
             ]
           },

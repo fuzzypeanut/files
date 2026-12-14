@@ -95,8 +95,8 @@ Criteria are in [PRD 0047](../../prds/Todo/0047-files-storage-and-administration
 
 | Criterion | Verification |
 | --- | --- |
-| R4-1 | Unit: `preview()` offers `pdf` for `application/pdf` up to 25 MiB and nothing for audio or video; PDF bytes are sniffed as `application/pdf`. Browser: a generated two-page vector PDF uploads, previews as "Page 1 of 2" with a painted canvas, Next shows "Page 2 of 2", and the page records no CSP violation, page error or request outside the origin. pdf.js runs on the main thread (no worker, no WebAssembly, no font faces), so the Shell CSP is unchanged. |
-| R4-2 | Not implemented: audio and video need an owner decision on the Shell CSP (`media-src blob:`) or the Gateway (organization context for media requests). |
+| R4-1 | Unit: `preview()` offers `pdf` for `application/pdf` up to 25 MiB; PDF bytes are sniffed as `application/pdf`. Browser: a generated two-page vector PDF uploads, previews as "Page 1 of 2" with a painted canvas, Next shows "Page 2 of 2", and the page records no CSP violation, page error or request outside the origin. pdf.js runs on the main thread (no worker, no WebAssembly, no font faces), so it needs no CSP change. |
+| R4-2 | Gateway unit `shell_csp_tests::the_shell_and_its_assets_carry_the_exact_policy`: the Shell page and its assets carry exactly `default-src 'self'; media-src 'self' blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'`. Files unit: `audio/*` and `video/*` up to 25 MiB preview as `audio`/`video`, larger ones do not; WAV and WebM bytes are sniffed. Browser (test host mirrors that CSP): a generated WAV tone and a browser-recorded WebM clip play from `blob:` URLs, each revoked when its preview closes; a 26 MiB WAV offers Download only; no CSP violation, page error or external request. |
 
 ## Measurements (service suite, AMD64 development host)
 

@@ -389,6 +389,8 @@ mod tests {
         assert_eq!(sniff(b"<html><script>alert(1)</script>", "page.png"), "text/html");
         assert_eq!(nodes::preview("file", "text/html", 40), Some("text"), "markup is previewed only as text");
         assert_eq!(sniff(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n1 0 obj", "doc.bin"), "application/pdf");
+        assert_eq!(sniff(b"RIFF\x24\0\0\0WAVEfmt \x10\0\0\0", "tone.bin"), "audio/x-wav");
+        assert_eq!(sniff(b"\x1a\x45\xdf\xa3\x9f\x42\x86\x81\x01\x42\xf7\x81\x01\x42\xf2\x81\x04\x42\xf3\x81\x08\x42\x82\x84webm", "clip.bin"), "video/webm");
         assert_eq!(nodes::preview("file", "application/pdf", 25 * 1024 * 1024), Some("pdf"));
         assert_eq!(nodes::preview("file", "application/pdf", 25 * 1024 * 1024 + 1), None, "larger PDFs download");
         assert_eq!(sniff(b"a,b\n1,2\n", "data.CSV"), "text/csv");

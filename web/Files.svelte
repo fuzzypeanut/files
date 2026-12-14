@@ -1,7 +1,7 @@
 <script lang="ts">
   import {onMount, tick} from 'svelte'
   import './files.css'
-  import {ArrowDown, ArrowUp, ChevronRight, Clock, Copy, Download, Ellipsis, Eye, File as FileIcon, FileArchive, FileImage, FileText, FileUp,
+  import {ArrowDown, ArrowUp, ChevronRight, Clock, Copy, Download, Ellipsis, Eye, File as FileIcon, FileArchive, FileAudio, FileImage, FileText, FileVideo, FileUp,
     Folder as FolderIcon, FolderInput, FolderPlus, HardDrive, History, Info, LayoutGrid, List, Pencil, Plus, RotateCcw, Search, Settings as Gear,
     Link2, Briefcase, Share2, Star, Trash2, Upload, Users, X} from '@lucide/svelte'
   import {Api, explain, fileSource, save, size, typeLabel, upload, when} from './api'
@@ -512,7 +512,7 @@
     if (event.key === 'Escape' && selected.length) selected = []
   }
 
-  const icon = (node: Node) => node.kind === 'folder' ? FolderIcon : node.kind === 'link' ? Link2 : node.preview === 'image' ? FileImage : node.preview === 'text' || node.preview === 'pdf' ? FileText : FileIcon
+  const icon = (node: Node) => node.kind === 'folder' ? FolderIcon : node.kind === 'link' ? Link2 : node.preview === 'image' ? FileImage : node.preview === 'text' || node.preview === 'pdf' ? FileText : node.preview === 'audio' ? FileAudio : node.preview === 'video' ? FileVideo : FileIcon
   const percent = (task: Task) => task.size ? Math.round(task.sent / task.size * 100) : (task.status === 'done' ? 100 : 0)
   const usedPercent = $derived(usage ? Math.min(100, Math.round((usage.used + usage.reserved) / usage.quota * 100)) : 0)
 </script>

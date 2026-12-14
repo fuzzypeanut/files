@@ -12,7 +12,7 @@ export type Context = {
 export type Kind = 'folder' | 'file' | 'link'
 export type Node = {
   id: string; parent: string | null; kind: Kind; name: string; revision: number; size: number; contentType: string
-  createdAt: string; updatedAt: string; trashedAt: string | null; favorite: boolean; preview: 'image' | 'text' | 'pdf' | null
+  createdAt: string; updatedAt: string; trashedAt: string | null; favorite: boolean; preview: 'image' | 'text' | 'pdf' | 'audio' | 'video' | null
   access: Access; shared: boolean
   target?: {provider: string; organization: string; id: string; revision: number | null} | null
   source?: {provider: string; label: string} | null
