@@ -19,6 +19,7 @@ packages = root / "packages"
 publisher = "org.fuzzypeanut"
 plugin = publisher + ".files"
 action = plugin + ".workspace"
+administer = plugin + ".administer"
 key_id = os.environ.get("FP_PUBLISHER_KEY_ID", publisher + ".fixture-key")
 here = Path(__file__).parent
 os.umask(0o077)
@@ -47,6 +48,7 @@ if not (packages / digest.removeprefix("sha256:")).is_file():
     raise SystemExit("The exact OCI manifest is missing.")
 health = dict(path="/health", timeoutSeconds=2, periodSeconds=10)
 api = (here / "files.openapi.json").read_bytes()
+admin = (here / "files-admin.openapi.json").read_bytes()
 resources = (here / "files-resources.openapi.json").read_bytes()
 office = (here / "office-resources.openapi.json").read_bytes()
 manifest = {
@@ -68,8 +70,11 @@ manifest = {
                      "consumed": [{"id": f"org.fuzzypeanut.{app}.resources", "range": ">=1.0.0 <2.0.0", "optional": True,
                                    "contract": {"path": "/office-resources.openapi.json", "digest": stage(office)}}
                                   for app in ("documents", "spreadsheets", "presentations")]},
-    "permissions": {"definitions": [{"id": action, "description": "Store and organize your own files in this organization"}],
-                    "requests": [{"id": action, "optional": False}]},
+    # PRD 0047: storage administration is a separate, optional permission on its own route. Installation admits it
+    # only to the group the administrator names for it, never with the members' workspace access.
+    "permissions": {"definitions": [{"id": action, "description": "Store and organize your own files in this organization"},
+                                    {"id": administer, "description": "Administer the storage limits of this organization's Files members"}],
+                    "requests": [{"id": action, "optional": False}, {"id": administer, "optional": True}]},
     "services": [{"id": "api", "image": {"repository": repository, "digest": digest}, "port": 8080,
                   "health": {"liveness": health, "readiness": health}, "resources": {"cpuMillis": 500, "memoryMiB": 256},
                   "storage": {"database": True}, "migration": {"targetRevision": "0005", "mode": "expand"},
@@ -77,7 +82,11 @@ manifest = {
                   "secretRefs": ["files-storage-credential"], "egressProfiles": ["files-object-storage"]}],
     "registrations": {"routes": [{"id": "workspace", "prefix": "/api/v1/plugins/" + plugin, "service": "api",
                                    "methods": ["GET", "POST", "PUT", "DELETE"], "permission": action,
-                                   "contract": {"path": "/files.openapi.json", "digest": stage(api)}}],
+                                   "contract": {"path": "/files.openapi.json", "digest": stage(api)}},
+                                  # Nested under the workspace prefix; the Registry resolves the longest prefix.
+                                  {"id": "administration", "prefix": "/api/v1/plugins/" + plugin + "/admin", "service": "api",
+                                   "methods": ["GET", "PUT"], "permission": administer,
+                                   "contract": {"path": "/files-admin.openapi.json", "digest": stage(admin)}}],
                       "resourceTypes": []},
     "events": {"published": [], "subscribed": []},
     "upgrade": {"from": ">=1.0.0-dev.1 <2.0.0", "strategy": "compatible"},
@@ -89,5 +98,6 @@ signed = root / "ca" / "files-manifest.payload"
 signed.write_bytes(json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode())
 manifest["integrity"]["signature"] = encoded(openssl("pkeyutl", "-sign", "-rawin", "-inkey", private, "-in", signed))
 (operator / "files-manifest.json").write_text(json.dumps(manifest))
-(operator / "files-approval.json").write_text(json.dumps({"grants": [action], "frontend": True}))
+grants = [action, administer]
+(operator / "files-approval.json").write_text(json.dumps({"grants": grants, "frontend": True}))
 print(f"Prepared {plugin} {version}")

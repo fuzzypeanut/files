@@ -236,6 +236,22 @@
 .files-office-row { grid-template-columns: minmax(0, 1fr) auto auto; }
 .files-office-actions { display: flex; gap: .25rem; }
 
+/* Storage administration (PRD 0047). */
+.files-app dialog.files-admin { width: min(48rem, calc(100% - 2rem)); }
+.files-admin-lookup { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: .5rem; align-items: end; margin-bottom: .75rem; }
+.files-admin-lookup .files-field { margin: 0; }
+.files-admin-table { width: 100%; border-collapse: collapse; font-size: .9rem; }
+.files-admin-table th, .files-admin-table td { padding: .4rem .5rem; border-bottom: 1px solid var(--divider); text-align: start; vertical-align: middle; }
+.files-admin-table code { overflow-wrap: anywhere; font-size: .8rem; }
+.files-admin-table input { width: 7rem; }
+.files-admin-table small { color: var(--muted); }
+.files-admin-actions { display: flex; flex-wrap: wrap; gap: .25rem; }
+@media (max-width: 47rem) {
+  .files-admin-table thead { display: none; }
+  .files-admin-table tr { display: grid; grid-template-columns: minmax(0, 1fr); border-bottom: 1px solid var(--divider); }
+  .files-admin-table th, .files-admin-table td { border: 0; }
+}
+
 /* PDF preview (PRD 0047 R4): pages painted to a canvas. */
 .files-preview-pdf { display: grid; justify-items: center; align-content: start; align-self: start; gap: .6rem; width: 100%; }
 .files-preview-pages { display: flex; align-items: center; gap: .5rem; color: var(--muted); font-size: .9rem; }

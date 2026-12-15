@@ -69,6 +69,18 @@ Contract commit `8f668ba` ([specification](../../prds/Done/files-capabilities.md
 
 Signed verification with the real Documents, Spreadsheets and Presentations providers, Mail and a second member is recorded in `components/mail/VERIFICATION.md` (Files and Office interoperability). A folder shared with the member showed only aliases as Not available, with no title in listings, search or page text. That held before any grant, after an individual Documents grant was revoked, after office-team membership was withdrawn and after in-page navigation. Requests naming another organization were denied without metadata.
 
+## PRD 0047 traceability
+
+Criteria are in [PRD 0047](../../prds/Todo/0047-files-storage-and-administration.md). CI runs the service suite (`service (files)`), the browser suite (`files-browser`, screenshots uploaded as an artifact), the manifest check (`frontend (files)`) and the Registry unit tests (`unit (registry)`).
+
+| ID | Evidence |
+| --- | --- |
+| R1-1 to R1-5 | Service phases `administration` and `administration_withdrawn`; the audit shape check at the end of `run.sh`. |
+| R1-6 | Registry `manifest::tests::nested_routes_are_allowed_and_equal_prefixes_conflict` and `routing::tests::the_longest_matching_prefix_resolves_and_equal_lengths_are_ambiguous`. |
+| R1-7 | `tests/manifest.sh`. |
+| R1-8 | Browser suite: "an administrator set and cleared a member’s limit in the browser". |
+| R1-9 | Service phases `quota_override` and `quota_default`. |
+
 ## Signed releases
 
 **`1.0.0-dev.2` (Increment 2):**

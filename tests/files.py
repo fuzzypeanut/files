@@ -21,6 +21,7 @@ root = Path("/fixture")
 storage = Path("/storage/fuzzypeanut-files/files")
 state_file = root / "files-state.json"
 action = "org.fuzzypeanut.files.workspace"
+administer = "org.fuzzypeanut.files.administer"
 alice = "bffffa2f-48e8-4113-9d7c-d0c24c34b64e"
 other = "46de3c9a-04d8-41ce-a54e-dde67e4dcbac"
 carol = "7c1e2f4a-9b3d-4e6f-8a1b-2c3d4e5f6a7b"
@@ -44,12 +45,15 @@ def save_state(**values):
 def run(*args):
     return subprocess.check_output(args, cwd=root)
 
-def resource(org):
-    return dict(organizationId=org, owner="org.fuzzypeanut.files", type="platform.route", id="workspace", capabilityVersion="1.0.0")
+def resource(org, route="workspace"):
+    return dict(organizationId=org, owner="org.fuzzypeanut.files", type="platform.route", id=route, capabilityVersion="1.0.0")
 
-def policy(org, members):
-    return dict(organization={"allow": [action]}, groups={}, members={who: {"scopes": {"allow": [action]}} for who in members},
-                entitlements=[dict(actorId=who, action=action, effect="allow", resource=resource(org)) for who in members])
+def policy(org, members, administrators=()):
+    """Every member opens the workspace route; only ADMINISTRATORS hold the administration route (PRD 0047)."""
+    return dict(organization={"allow": [action, administer]}, groups={},
+                members={who: {"scopes": {"allow": [action] + ([administer] if who in administrators else [])}} for who in members},
+                entitlements=[dict(actorId=who, action=action, effect="allow", resource=resource(org)) for who in members]
+                + [dict(actorId=who, action=administer, effect="allow", resource=resource(org, "administration")) for who in administrators])
 
 # The application's roles are named as the deployment controller names a plugin's: <database>_m and <database>_r.
 def role_name(service, role):
@@ -73,12 +77,12 @@ def prepare():
     write("identity-names.json", NAMES)
     write("sharing-admission.json", [dict(issuer=WORKLOAD, route=resource(org), action=action, resourceType="node", groupIds=["files-team"])
                                      for org in ("org-first", "org-second")])
-    write("ceiling", {"allow": [action]})
+    write("ceiling", {"allow": [action, administer]})
     # Scoped group membership: files-team is admitted for Files in org-first; carol is a member until withdrawn.
     for name, members, groups in (("policy-org-first", [alice, other, carol], ["files-team"]),
                                   ("policy-org-first-carol-out", [alice, other, carol], []),
                                   ("policy-org-first-revoked", [other, carol], [])):
-        grouped = policy("org-first", members)
+        grouped = policy("org-first", members, [alice] if alice in members else [])
         grouped["groups"] = {"files-team": {}, "other-team": {}}
         grouped["members"][carol]["groupIds"] = groups
         grouped["sharing_directory"] = {"visibleAccounts": [alice, other, carol], "visibleGroups": {"files-team": "Files team", "other-team": "Other team"}}
@@ -94,12 +98,14 @@ def prepare():
 def encoded(value):
     return base64.urlsafe_b64encode(value).decode().rstrip("=")
 
-def token(org, who):
+def token(org, who, admin=False):
+    """A synthetic Gateway delegation for the workspace route, or with ADMIN for the administration route."""
     now = int(time.time())
     header = encoded(b'{"alg":"EdDSA","typ":"JWT"}')
     claims = encoded(json.dumps(dict(iss="fixture-issuer", aud="fp.authorization", sub=who, scope="authorization:check",
-        iat=now, nbf=now, exp=now + 5, jti=str(uuid4()), organization_id=org, action=action,
-        resource_owner="org.fuzzypeanut.files", resource_type="platform.route", resource_id="workspace", capability_version="1.0.0")).encode())
+        iat=now, nbf=now, exp=now + 5, jti=str(uuid4()), organization_id=org, action=administer if admin else action,
+        resource_owner="org.fuzzypeanut.files", resource_type="platform.route",
+        resource_id="administration" if admin else "workspace", capability_version="1.0.0")).encode())
     payload = f"{header}.{claims}"
     from tempfile import NamedTemporaryFile
     with NamedTemporaryFile(dir=root) as message:
@@ -113,8 +119,8 @@ def tls():
     context.load_cert_chain(root / "tls.crt", root / "tls.key")
     return context
 
-def request(method, path, body=None, who=alice, org="org-first", expected=200, headers=None, params=None, raw=None, binary=False, auth=True):
-    all_headers = {"Authorization": "Bearer " + token(org, who)} if auth else {}
+def request(method, path, body=None, who=alice, org="org-first", expected=200, headers=None, params=None, raw=None, binary=False, auth=True, admin=False):
+    all_headers = {"Authorization": "Bearer " + token(org, who, admin)} if auth else {}
     data = None
     if body is not None:
         all_headers["Content-Type"] = "application/json"
@@ -704,6 +710,53 @@ def quota_default():
     assert api("GET", "/usage")["quota"] == QUOTA
     print("PASS clearing the override restores the storage profile default")
 
+def administration():
+    """PRD 0047 R1: quota administration on the separately permissioned administration route."""
+    admin = dict(admin=True)
+    # Authorization is enforced by the service: a workspace delegation, a member without the administrative
+    # entitlement and another organization are all refused, whatever a browser shows.
+    for kwargs in (dict(), dict(who=other, admin=True), dict(org="org-second", admin=True)):
+        assert api("GET", "/admin/quotas", expected=403, **kwargs)["code"] == "ACCESS_DENIED", kwargs
+        assert api("PUT", "/admin/quota", dict(member=other, bytes=1), expected=403, **kwargs)["code"] == "ACCESS_DENIED", kwargs
+    assert api("GET", "/usage", who=other)["quota"] == QUOTA
+    print("PASS the administration route refuses workspace delegations, members without the entitlement and other organizations")
+    listed = api("GET", "/admin/quotas", **admin)
+    assert listed["defaultQuota"] == QUOTA and listed["nextCursor"] is None, listed
+    rows = {row["member"]: row for row in listed["items"]}
+    mine = api("GET", "/usage")
+    assert rows[alice] == dict(member=alice, used=mine["used"], reserved=mine["reserved"], quota=QUOTA, override=None), rows[alice]
+    assert set(rows) <= {alice, other, carol} and all(set(row) == {"member", "used", "reserved", "quota", "override"} for row in rows.values())
+    assert [row["member"] for row in listed["items"]] == sorted(rows)
+    fresh = str(uuid4())
+    assert api("GET", "/admin/quotas", params=dict(member=fresh), **admin)["items"] == [
+        dict(member=fresh, used=0, reserved=0, quota=QUOTA, override=None)]
+    print("PASS administrators list members' usage and limits by account ID, in order, and look up one account")
+    for bad in (dict(member=other, bytes=0), dict(member=other, bytes=2 ** 50 + 1), dict(member="not-an-id", bytes=1),
+                dict(member=other, bytes=1, extra=True), dict(member="00000000-0000-0000-0000-000000000000", bytes=1)):
+        assert api("PUT", "/admin/quota", bad, expected=400, **admin)["code"] == "INVALID_REQUEST", bad
+    print("PASS invalid quota changes are refused")
+    changed = api("PUT", "/admin/quota", dict(member=other, bytes=5 * 1024 ** 3), **admin)
+    assert changed["quota"] == changed["override"] == 5 * 1024 ** 3 and changed["member"] == other
+    assert api("GET", "/usage", who=other)["quota"] == 5 * 1024 ** 3
+    assert api("GET", "/usage")["quota"] == QUOTA
+    # A limit below current usage refuses new uploads and deletes nothing.
+    used, before = api("GET", "/usage")["used"], children()[0]
+    assert used > 1
+    api("PUT", "/admin/quota", dict(member=alice, bytes=used // 2), **admin)
+    assert api("POST", "/uploads", dict(parent="root", name="over.bin", size=1), expected=507)["code"] == "QUOTA_EXCEEDED"
+    assert api("GET", "/usage")["used"] == used and children()[0] == before
+    print("PASS a browser-set limit applies to that member only; a limit below usage stops uploads and deletes nothing")
+    for member in (alice, other):
+        reset = api("PUT", "/admin/quota", dict(member=member, bytes=None), **admin)
+        assert reset["override"] is None and reset["quota"] == QUOTA
+    assert api("GET", "/usage", who=other)["quota"] == QUOTA and api("GET", "/usage")["quota"] == QUOTA
+    assert all(row["override"] is None for row in api("GET", "/admin/quotas", **admin)["items"])
+    print("PASS returning a member to the default removes the override")
+
+def administration_withdrawn():
+    assert api("GET", "/admin/quotas", admin=True, expected=403)["code"] == "ACCESS_DENIED"
+    print("PASS a withdrawn administrator is refused on the next request")
+
 def zip_of(archive):
     data = b""
     for seq in range(archive["chunks"]):
@@ -892,7 +945,7 @@ def ui_verify():
     assert usage["reserved"] == 0 and usage["used"] == sum(i["size"] for i in projects) + len(b"second version of the dropped file"), usage
     print("PASS the service state matches the browser actions: moves, copies, permanent deletion and the cancelled upload")
 
-phases = dict(consolidation=consolidation, capabilities=capabilities, capabilities_withdrawn=capabilities_withdrawn, used_bytes=used_bytes, sharing=sharing, groups=groups, groups_withdrawn=groups_withdrawn, revisions=revisions, retention=retention,
+phases = dict(administration=administration, administration_withdrawn=administration_withdrawn, consolidation=consolidation, capabilities=capabilities, capabilities_withdrawn=capabilities_withdrawn, used_bytes=used_bytes, sharing=sharing, groups=groups, groups_withdrawn=groups_withdrawn, revisions=revisions, retention=retention,
               retention_applied=retention_applied, quota_override=quota_override, quota_default=quota_default, archives=archives, ui_seed=ui_seed, ui_verify=ui_verify, prepare=prepare, setup=setup, transfer=transfer, structure=structure, isolation=isolation, quota=quota,
               interrupted=interrupted, resumed=resumed, expiring=expiring, expired=expired, performance=performance,
               outage=outage, recovered=recovered, withdrawn=withdrawn)

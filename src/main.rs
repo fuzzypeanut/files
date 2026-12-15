@@ -1,3 +1,4 @@
+mod admin;
 mod archive;
 mod consolidate;
 mod groups;
@@ -25,6 +26,8 @@ use uuid::Uuid;
 
 pub const PLUGIN: &str = "org.fuzzypeanut.files";
 pub const ACTION: &str = "org.fuzzypeanut.files.workspace";
+/// The separately permissioned administrative route (PRD 0047): storage quotas for the organization's members.
+pub const ADMIN_ACTION: &str = "org.fuzzypeanut.files.administer";
 pub const PREFIX: &str = "/api/v1/plugins/org.fuzzypeanut.files";
 const BUNDLE: &str = "/run/fp/workload";
 /// Operator-approved inputs delivered by the deployment controller for the manifest's
@@ -126,19 +129,43 @@ pub fn route_resource(organization: &str) -> ResourceReference {
         id: "workspace".into(), capability_version: "1.0.0".into() }
 }
 
-/// Every operation verifies the delegated proof with the Authorization authority.
-pub async fn actor(app: &App, headers: &HeaderMap) -> Result<Actor, Fault> {
+pub fn admin_resource(organization: &str) -> ResourceReference {
+    ResourceReference { organization_id: organization.to_owned(), owner: PLUGIN.into(), resource_type: "platform.route".into(),
+        id: "administration".into(), capability_version: "1.0.0".into() }
+}
+
+/// The delegated proof and its unverified claims; Authorization verifies the proof for each decision.
+fn delegation(headers: &HeaderMap) -> Result<(&str, Claims), Fault> {
     let token = bearer(headers)?;
     let claims = token.split('.').nth(1).ok_or(UNAUTHORIZED)?;
     let claims: Claims = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(claims).map_err(|_| UNAUTHORIZED)?).map_err(|_| UNAUTHORIZED)?;
-    match app.authorization.authorization(ACTION, &route_resource(&claims.organization_id), token).await {
-        Ok(true) => {
-            let groups = groups::current(app, &claims.organization_id, claims.sub, &route_resource(&claims.organization_id), token).await?;
-            Ok(Actor { organization: claims.organization_id, id: claims.sub, groups })
-        }
+    Ok((token, claims))
+}
+
+/// Asks the Authorization authority whether the delegated proof allows `action` on `resource`.
+async fn decide(app: &App, action: &str, resource: &ResourceReference, token: &str) -> Result<(), Fault> {
+    match app.authorization.authorization(action, resource, token).await {
+        Ok(true) => Ok(()),
         Ok(false) | Err(fuzzypeanut_sdk::Error::Api { status: 401 | 403, .. }) => Err(DENIED),
         Err(_) => Err(UNAVAILABLE),
     }
+}
+
+/// Every operation verifies the delegated proof with the Authorization authority.
+pub async fn actor(app: &App, headers: &HeaderMap) -> Result<Actor, Fault> {
+    let (token, claims) = delegation(headers)?;
+    decide(app, ACTION, &route_resource(&claims.organization_id), token).await?;
+    let groups = groups::current(app, &claims.organization_id, claims.sub, &route_resource(&claims.organization_id), token).await?;
+    Ok(Actor { organization: claims.organization_id, id: claims.sub, groups })
+}
+
+/// An administrator of this organization's Files: the proof must be delegated for the administrative route's own
+/// action. A workspace proof is refused, so the administrative endpoints stay closed even where the Gateway routes
+/// them through the workspace route (an installation that did not approve the administrative permission).
+pub async fn administrator(app: &App, headers: &HeaderMap) -> Result<Actor, Fault> {
+    let (token, claims) = delegation(headers)?;
+    decide(app, ADMIN_ACTION, &admin_resource(&claims.organization_id), token).await?;
+    Ok(Actor { organization: claims.organization_id, id: claims.sub, groups: Vec::new() })
 }
 
 pub async fn audit<'e>(db: impl sqlx::PgExecutor<'e>, who: &Actor, action: &str, target: Option<Uuid>, outcome: &str) -> Result<(), Fault> {
@@ -242,6 +269,8 @@ async fn main() -> Result<()> {
         .route(&route("/resources/resolve"), get(resources::resolve))
         .route(&route("/links"), post(resources::create_link))
         .route(&route("/usage"), get(transfer::usage))
+        .route(&route("/admin/quotas"), get(admin::quotas))
+        .route(&route("/admin/quota"), put(admin::set_quota))
         .route(&route("/settings"), get(nodes::settings).put(nodes::save_settings))
         .route(&route("/shared"), get(nodes::shared))
         .route(&route("/shares"), get(nodes::shares).post(nodes::share).delete(nodes::unshare))
