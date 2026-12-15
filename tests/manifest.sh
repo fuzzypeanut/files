@@ -25,7 +25,9 @@ print("PASS signed Files manifest validates against the platform manifest schema
 caps = manifest["capabilities"]
 office = open("/contracts/capabilities/office-resources.openapi.json", "rb").read()
 assert open("/files/office-resources.openapi.json", "rb").read() == office, "Files copy of the Office interface differs from the authoritative contract"
-assert [(c["id"], c["version"], c["route"]) for c in caps["provided"]] == [("org.fuzzypeanut.files.resources", "1.0.0", "workspace")]
+assert [(c["id"], c["version"], c["route"]) for c in caps["provided"]] == [("org.fuzzypeanut.files.resources", "1.0.0", "workspace"), ("org.fuzzypeanut.files.webdav", "1.0.0", "workspace")]
+assert caps["provided"][1]["contract"] == {r["id"]: r for r in manifest["registrations"]["routes"]}["workspace"]["contract"]
+print("PASS Files provides org.fuzzypeanut.files.webdav 1.0.0 on its workspace route (PRD 0048)")
 assert sorted(c["id"] for c in caps["consumed"]) == ["org.fuzzypeanut.documents.resources", "org.fuzzypeanut.presentations.resources", "org.fuzzypeanut.spreadsheets.resources"]
 assert all(c["optional"] is True and c["contract"]["digest"] == "sha256:" + __import__("hashlib").sha256(office).hexdigest() for c in caps["consumed"])
 routes = {r["id"]: r for r in manifest["registrations"]["routes"]}

@@ -122,6 +122,19 @@ Criteria are in [PRD 0047](../../prds/Done/0047-files-storage-and-administration
 | R4-1 | Unit: `preview()` offers `pdf` for `application/pdf` up to 25 MiB; PDF bytes are sniffed as `application/pdf`. Browser: a generated two-page vector PDF uploads, previews as "Page 1 of 2" with a painted canvas, Next shows "Page 2 of 2", and the page records no CSP violation, page error or request outside the origin. pdf.js runs on the main thread (no worker, no WebAssembly, no font faces), so it needs no CSP change. |
 | R4-2 | Gateway unit `shell_csp_tests::the_shell_and_its_assets_carry_the_exact_policy`: the Shell page and its assets carry exactly `default-src 'self'; media-src 'self' blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'`. Files unit: `audio/*` and `video/*` up to 25 MiB preview as `audio`/`video`, larger ones do not; WAV and WebM bytes are sniffed. Browser (test host mirrors that CSP): a generated WAV tone and a browser-recorded WebM clip play from `blob:` URLs, each revoked when its preview closes; a 26 MiB WAV offers Download only; no CSP violation, page error or external request. |
 
+## PRD 0048 traceability (WebDAV and desktop sync)
+
+Criteria are in [PRD 0048](../../prds/Todo/0048-files-interoperability.md).
+
+| Criterion | Verification |
+| --- | --- |
+| W-1 to W-12 | Service suite phases `webdav`, `webdav_quota` and `webdav_withdrawn` against Files with synthetic device proofs: PROPFIND, GET and HEAD with ranges, PUT with revisions and conditional headers, MKCOL, COPY, MOVE, DELETE to the trash, LOCK and UNLOCK, PROPPATCH refusal, encoded names, shared items not exposed, quota `507` for declared and streamed bodies with the reservation released, and withdrawal of access. Files unit tests cover paths, hrefs, destinations, PROPFIND bodies and multistatus responses. |
+| W-13 | Gateway unit tests: WebDAV requests resolve the `webdav` provider, the method and header lists, encoded path validation and Destination confinement. |
+| W-14 | Identity unit `webdav_is_a_separate_device_protocol`; the complete-suite `webdav` phase issues a real credential. |
+| W-15 | `tests/manifest.sh`: the manifest provides `org.fuzzypeanut.files.webdav` 1.0.0 with the workspace route contract. |
+| D-1, D-2 | Installer `clean-install` and `helm`: the browser issues a credential in Files' Connected devices, `tools/installer/tests/webdav-sync.sh` synchronizes a tree with rclone through the Gateway and back, the `webdav_revoke` phase checks revisions and trash in the Files API, then revokes and gets `401`. |
+| D-3 | Manual: [owner checklist](../../docs/owner-checklist.md#client-interoperability). |
+
 ## Measurements (service suite, AMD64 development host)
 
 Recorded in the [service evidence](../../docs/evidence/files/service-suite.txt). These are from a single run with the signed image. They include the test client's TLS, Authorization checks per request, SHA-256 verification and the S3 round trip. These are development-host figures, not capacity claims. ARM64 and Raspberry Pi-class measurements are not done.

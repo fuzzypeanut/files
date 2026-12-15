@@ -98,14 +98,16 @@ def prepare():
 def encoded(value):
     return base64.urlsafe_b64encode(value).decode().rstrip("=")
 
-def token(org, who, admin=False):
-    """A synthetic Gateway delegation for the workspace route, or with ADMIN for the administration route."""
+def token(org, who, admin=False, device=None, books=("personal",)):
+    """A synthetic Gateway delegation for the workspace route, or with ADMIN for the administration route. With DEVICE,
+    a connected-device proof as Identity binds it (protocol DEVICE, scopes BOOKS)."""
     now = int(time.time())
     header = encoded(b'{"alg":"EdDSA","typ":"JWT"}')
     claims = encoded(json.dumps(dict(iss="fixture-issuer", aud="fp.authorization", sub=who, scope="authorization:check",
         iat=now, nbf=now, exp=now + 5, jti=str(uuid4()), organization_id=org, action=administer if admin else action,
         resource_owner="org.fuzzypeanut.files", resource_type="platform.route",
-        resource_id="administration" if admin else "workspace", capability_version="1.0.0")).encode())
+        resource_id="administration" if admin else "workspace", capability_version="1.0.0",
+        **(dict(device_protocol=device, device_books=list(books)) if device else {}))).encode())
     payload = f"{header}.{claims}"
     from tempfile import NamedTemporaryFile
     with NamedTemporaryFile(dir=root) as message:
@@ -945,9 +947,249 @@ def ui_verify():
     assert usage["reserved"] == 0 and usage["used"] == sum(i["size"] for i in projects) + len(b"second version of the dropped file"), usage
     print("PASS the service state matches the browser actions: moves, copies, permanent deletion and the cancelled upload")
 
+# ---- PRD 0048: WebDAV for connected devices ----
+# Requests go straight to Files with synthetic device proofs, as the Gateway forwards them after Identity has bound
+# the proof to the route (contracts/capabilities/dav-v1.md). The complete suite covers the real Gateway and Identity.
+
+import xml.etree.ElementTree as ET
+from urllib.parse import quote
+
+dav_base = base + "/dav/"
+DAV = "{DAV:}"
+
+def dav(method, path="", body=None, headers=None, who=alice, org="org-first", device="webdav", books=("personal",),
+        expected=None, auth=True):
+    all_headers = {"Authorization": "Bearer " + token(org, who, device=device, books=books)} if auth else {}
+    all_headers.update(headers or {})
+    try:
+        answer = urlopen(Request(dav_base + path, method=method, headers=all_headers, data=body), context=tls(), timeout=300)
+    except HTTPError as error:
+        answer = error
+    with answer:
+        payload = answer.read()
+        if expected is not None:
+            allowed = expected if isinstance(expected, (tuple, list, set)) else (expected,)
+            assert answer.status in allowed, (method, path, answer.status, expected, payload[:400])
+        return answer.status, answer.headers, payload
+
+def href(*names, folder=False):
+    return "/dav/webdav/" + "/".join(quote(n, safe="") for n in names) + ("/" if folder and names else "")
+
+def path_of(*names, folder=False):
+    return href(*names, folder=folder)[len("/dav/webdav/"):]
+
+def statuses(payload):
+    """href -> {property tag: (status, element)} from a multistatus body."""
+    out = {}
+    for response in ET.fromstring(payload).findall(DAV + "response"):
+        props = {}
+        for propstat in response.findall(DAV + "propstat"):
+            code = int(propstat.find(DAV + "status").text.split()[1])
+            for prop in propstat.find(DAV + "prop"):
+                props[prop.tag] = (code, prop)
+        out[response.find(DAV + "href").text] = props
+    return out
+
+def propfind(path, props=None, depth="1", **kwargs):
+    body = None if props is None else ('<?xml version="1.0"?><D:propfind xmlns:D="DAV:"><D:prop>'
+        + "".join(f"<D:{p}/>" for p in props) + "</D:prop></D:propfind>").encode()
+    _, _, payload = dav("PROPFIND", path, body, {"Depth": depth, "Content-Type": "application/xml"}, expected=207, **kwargs)
+    return statuses(payload)
+
+def value(props, name):
+    code, element = props[DAV + name]
+    assert code == 200, (name, code)
+    return element.text
+
+def node_named(name, parent="root", **who):
+    return next((item for item in children(parent, **who)[0] if item["name"] == name), None)
+
+def webdav():
+    status, headers, _ = dav("OPTIONS", expected=200)
+    assert headers["DAV"] == "1, 2" and {m.strip() for m in headers["Allow"].split(",")} == {
+        "OPTIONS", "PROPFIND", "PROPPATCH", "GET", "HEAD", "PUT", "DELETE", "MKCOL", "COPY", "MOVE", "LOCK", "UNLOCK"}, dict(headers)
+    print("PASS W-1 OPTIONS advertises WebDAV classes 1 and 2 and exactly the supported methods")
+
+    dav("PROPFIND", headers={"Depth": "0"}, auth=False, expected=401)
+    dav("PROPFIND", headers={"Depth": "0"}, device=None, expected=401)
+    dav("PROPFIND", headers={"Depth": "0"}, device="carddav", expected=401)
+    dav("PROPFIND", headers={"Depth": "0"}, books=("other",), expected=401)
+    dav("PROPFIND", headers={"Depth": "0"}, books=("personal", "x"), expected=401)
+    try:
+        urlopen(Request(base + "/usage", headers={"Authorization": "Bearer " + token("org-first", alice, device="webdav")}), context=tls(), timeout=30)
+        raise AssertionError("a WebDAV device proof reached the JSON API")
+    except HTTPError as error:
+        assert error.code == 401, error.code
+    print("PASS W-11 the DAV endpoint refuses no credential, browser proofs, CardDAV proofs and other scopes; the JSON API refuses device proofs")
+
+    status, _, payload = dav("PROPFIND", headers={"Depth": "infinity"}, expected=403)
+    assert b"propfind-finite-depth" in payload
+    dav("PROPFIND", expected=403)
+    dav("PROPFIND", path_of("No such folder", folder=True), headers={"Depth": "0"}, expected=404)
+    usage = api("GET", "/usage")
+    root = propfind("", ["resourcetype", "displayname", "quota-used-bytes", "quota-available-bytes", "getetag"], depth="0")
+    assert list(root) == ["/dav/webdav/"], root
+    props = root["/dav/webdav/"]
+    assert props[DAV + "resourcetype"][1].find(DAV + "collection") is not None and value(props, "displayname") == "My files"
+    assert int(value(props, "quota-used-bytes")) == usage["used"]
+    assert int(value(props, "quota-available-bytes")) == usage["quota"] - usage["used"] - usage["reserved"]
+    assert props[DAV + "getetag"][0] == 404
+    print("PASS W-2 PROPFIND refuses infinite depth and missing paths; the root reports My files and RFC 4331 quota matching /usage")
+
+    folder = "WebDAV test"
+    dav("MKCOL", path_of(folder), expected=201)
+    dav("MKCOL", path_of(folder), expected=405)
+    dav("MKCOL", path_of("Missing", "child"), expected=409)
+    dav("MKCOL", path_of("With body"), b"<x/>", {"Content-Type": "application/xml"}, expected=415)
+    for bad in ("%2E%2E", "a%5Cb", "%20padded", "a%2Fb"):
+        dav("MKCOL", bad, expected=400)
+    unusual = "Café 100% (draft)"
+    dav("MKCOL", path_of(folder, unusual), expected=201)
+    made = node_named(folder)
+    assert made and made["kind"] == "folder" and [i["name"] for i in children(made["id"])[0]] == [unusual]
+    print("PASS W-3 MKCOL creates folders with spaces, non-ASCII and percent signs; existing, orphaned, bodied and invalid names are refused")
+
+    small = b"hello over WebDAV\n"
+    status, headers, _ = dav("PUT", path_of(folder, "hello.txt"), small, {"Content-Type": "text/plain"}, expected=201)
+    etag = headers["ETag"]
+    big = os.urandom(3 * CHUNK + 12345)
+    def pieces(data, size=1 << 20):
+        for offset in range(0, len(data), size):
+            yield data[offset:offset + size]
+    status, headers, _ = dav("PUT", path_of(folder, "big.bin"), pieces(big), expected=201)
+    hello_node, big_node = node_named("hello.txt", made["id"]), node_named("big.bin", made["id"])
+    assert sha(download(hello_node["id"])) == sha(small) and sha(download(big_node["id"])) == sha(big) and big_node["size"] == len(big)
+    assert dav("GET", path_of(folder, "big.bin"), expected=200)[2] == big
+    print("PASS W-4 PUT stores a small file and a multi-chunk file sent with chunked transfer encoding; GET and the JSON API return identical bytes")
+
+    listing = propfind(path_of(folder, folder=True), ["getetag", "getcontentlength", "getcontenttype", "getlastmodified",
+                                                     "creationdate", "resourcetype", "displayname", "supportedlock", "lockdiscovery"])
+    hello_props = listing[href(folder, "hello.txt")]
+    assert value(hello_props, "getetag") == etag and int(value(hello_props, "getcontentlength")) == len(small)
+    assert value(hello_props, "getcontenttype") == "text/plain" and value(hello_props, "displayname") == "hello.txt"
+    assert hello_props[DAV + "supportedlock"][0] == 200 and hello_props[DAV + "lockdiscovery"][0] == 200
+    assert set(listing) == {href(folder, folder=True), href(folder, "hello.txt"), href(folder, "big.bin"), href(folder, unusual, folder=True)}, set(listing)
+    status, headers, body = dav("HEAD", path_of(folder, "hello.txt"), expected=200)
+    assert body == b"" and int(headers["Content-Length"]) == len(small) and headers["ETag"] == etag
+    assert headers["Last-Modified"] == value(hello_props, "getlastmodified")
+    status, headers, body = dav("GET", path_of(folder, "big.bin"), headers={"Range": f"bytes={CHUNK - 10}-{CHUNK + 9}"}, expected=206)
+    assert body == big[CHUNK - 10:CHUNK + 10] and headers["Content-Range"] == f"bytes {CHUNK - 10}-{CHUNK + 9}/{len(big)}"
+    dav("GET", path_of(folder, folder=True), expected=405)
+    names = statuses(dav("PROPFIND", path_of(folder, "hello.txt"), b'<propfind xmlns="DAV:"><propname/></propfind>', {"Depth": "0"}, expected=207)[2])
+    assert {DAV + "getetag", DAV + "getcontentlength", DAV + "resourcetype"} <= set(names[href(folder, "hello.txt")])
+    unknown = statuses(dav("PROPFIND", path_of(folder, "hello.txt"), b'<propfind xmlns="DAV:" xmlns:z="urn:z"><prop><z:color/><getetag/></prop></propfind>',
+                           {"Depth": "0"}, expected=207)[2])[href(folder, "hello.txt")]
+    assert unknown["{urn:z}color"][0] == 404 and unknown[DAV + "getetag"][0] == 200
+    print("PASS W-2 and W-5 PROPFIND lists encoded hrefs and live properties, 404s unknown ones and answers propname; HEAD, ranges across a chunk boundary and ETags agree")
+
+    dav("PUT", path_of(folder, "hello.txt"), b"x", {"If-None-Match": "*"}, expected=412)
+    dav("PUT", path_of(folder, "hello.txt"), b"x", {"If-Match": '"stale"'}, expected=412)
+    revised = b"hello again, revised over WebDAV\n"
+    status, headers, _ = dav("PUT", path_of(folder, "hello.txt"), revised, {"If-Match": etag}, expected=204)
+    assert headers["ETag"] != etag
+    revisions = api("GET", "/revisions", params=dict(id=hello_node["id"]))["items"]
+    assert len(revisions) == 2, revisions
+    first = min(r["number"] for r in revisions)
+    assert api("GET", "/content", params=dict(id=hello_node["id"], revision=first), binary=True)[0] == small
+    assert dav("GET", path_of(folder, "hello.txt"), expected=200)[2] == revised
+    dav("PUT", path_of(folder, folder=True), b"x", expected=405)
+    dav("PUT", path_of("Missing", "x.txt"), b"x", expected=409)
+    print("PASS W-4 PUT over a file adds a revision (the previous one stays readable); conditional and misplaced PUTs are refused")
+
+    destination = {"Destination": "https://fp.example" + href(folder, "renamed.txt")}
+    dav("MOVE", path_of(folder, "hello.txt"), headers=destination, expected=201)
+    dav("GET", path_of(folder, "hello.txt"), expected=404)
+    assert node_named("renamed.txt", made["id"])["id"] == hello_node["id"]
+    dav("PUT", path_of(folder, "other.txt"), b"other", expected=201)
+    other_node = node_named("other.txt", made["id"])
+    dav("MOVE", path_of(folder, "other.txt"), headers={"Destination": href(folder, "renamed.txt"), "Overwrite": "F"}, expected=412)
+    dav("MOVE", path_of(folder, "other.txt"), headers={"Destination": href(folder, "renamed.txt"), "Overwrite": "T"}, expected=204)
+    assert node_named("renamed.txt", made["id"])["id"] == other_node["id"]
+    assert hello_node["id"] in [i["id"] for i in api("GET", "/trash")["items"]], "the overwritten file is not in the trash"
+    dav("MOVE", path_of(folder, folder=True), headers={"Destination": href(folder, unusual, "inside", folder=True)}, expected=409)
+    dav("MOVE", path_of(folder, "renamed.txt"), headers={"Destination": "/dav/carddav/books/personal/x.vcf"}, expected=502)
+    dav("MOVE", path_of(folder, "renamed.txt"), headers={"Destination": href(folder, unusual, "moved.txt")}, expected=201)
+    assert node_named("moved.txt", node_named(unusual, made["id"])["id"])["id"] == other_node["id"]
+    print("PASS W-7 MOVE renames and moves, refuses Overwrite F, trashes an overwritten item, and refuses cycles and foreign destinations")
+
+    used = api("GET", "/usage")["used"]
+    dav("COPY", path_of(folder, "big.bin"), headers={"Destination": href(folder, "big copy.bin")}, expected=201)
+    assert sha(dav("GET", path_of(folder, "big copy.bin"), expected=200)[2]) == sha(big)
+    assert api("GET", "/usage")["used"] == used + len(big)
+    dav("COPY", path_of(folder, folder=True), headers={"Destination": href("WebDAV copy", folder=True)}, expected=201)
+    copied = propfind(path_of("WebDAV copy", folder=True), ["getetag"])
+    assert value(copied[href("WebDAV copy", "big.bin")], "getetag") == value(propfind(path_of(folder, "big.bin"), ["getetag"], depth="0")[href(folder, "big.bin")], "getetag")
+    assert href("WebDAV copy", unusual, folder=True) in copied
+    dav("COPY", path_of(folder, folder=True), headers={"Destination": href("Shallow", folder=True), "Depth": "0"}, expected=403)
+    print("PASS W-8 COPY of a file and of a folder tree copies content server-side with identical digests and charges the quota")
+
+    lockinfo = b'<?xml version="1.0"?><D:lockinfo xmlns:D="DAV:"><D:lockscope><D:exclusive/></D:lockscope><D:locktype><D:write/></D:locktype><D:owner>suite</D:owner></D:lockinfo>'
+    status, headers, payload = dav("LOCK", path_of(folder, "big.bin"), lockinfo, {"Content-Type": "application/xml", "Timeout": "Second-600"}, expected=200)
+    lock_token = headers["Lock-Token"]
+    assert lock_token.startswith("<opaquelocktoken:") and lock_token[1:-1].encode() in payload and b"lockdiscovery" in payload
+    status, _, payload = dav("LOCK", path_of(folder, "big.bin"), headers={"If": f"({lock_token})"}, expected=200)
+    assert lock_token[1:-1].encode() in payload
+    dav("LOCK", path_of(folder, "new from lock.txt"), lockinfo, {"Content-Type": "application/xml"}, expected=201)
+    assert node_named("new from lock.txt", made["id"])["size"] == 0
+    dav("UNLOCK", path_of(folder, "big.bin"), headers={"Lock-Token": lock_token}, expected=204)
+    _, _, payload = dav("PROPPATCH", path_of(folder, "big.bin"),
+        b'<D:propertyupdate xmlns:D="DAV:" xmlns:Z="urn:schemas-microsoft-com:"><D:set><D:prop><Z:Win32LastModifiedTime>x</Z:Win32LastModifiedTime></D:prop></D:set></D:propertyupdate>',
+        {"Content-Type": "application/xml"}, expected=207)
+    patched = statuses(payload)[href(folder, "big.bin")]
+    assert patched["{urn:schemas-microsoft-com:}Win32LastModifiedTime"][0] == 403
+    print("PASS W-9 LOCK answers with a token and refreshes it, LOCK on a new name creates an empty file, UNLOCK succeeds, PROPPATCH is refused per property")
+
+    trash_before = len(api("GET", "/trash")["items"])
+    dav("DELETE", path_of("WebDAV copy", folder=True), expected=204)
+    dav("PROPFIND", path_of("WebDAV copy", folder=True), headers={"Depth": "0"}, expected=404)
+    trash = api("GET", "/trash")["items"]
+    assert len(trash) == trash_before + 1 and trash[0]["name"] == "WebDAV copy", trash[:3]
+    api("POST", "/nodes/restore", dict(ids=[trash[0]["id"]]))
+    assert href("WebDAV copy", "big.bin") in propfind(path_of("WebDAV copy", folder=True), ["getetag"])
+    dav("DELETE", path_of("WebDAV copy", folder=True), expected=204)
+    dav("DELETE", "", expected=403)
+    print("PASS W-6 DELETE moves a folder tree to the trash as one entry that the web application restores; the root cannot be deleted")
+
+    # Isolation: another member and another organization see none of this; items shared with the member are not exposed.
+    assert href(folder, folder=True) not in propfind("", ["displayname"], who=other)
+    assert list(propfind("", ["displayname"], org="org-second")) == ["/dav/webdav/"]
+    dav("GET", path_of(folder, "big.bin"), who=other, expected=404)
+    owen = api("POST", "/folders", dict(parent="root", name="Owen shared with Alice"), expected=201, who=other)
+    api("POST", "/shares", dict(granteeId=alice, role="editor"), params=dict(id=owen["id"]), who=other)
+    assert owen["id"] in [i["id"] for i in api("GET", "/shared")["items"]]
+    assert href("Owen shared with Alice", folder=True) not in propfind("", ["displayname"])
+    print("PASS W-11 members and organizations are isolated, and items shared with the member are not exposed over WebDAV")
+    save_state(webdav_folder=made["id"])
+
+def webdav_quota():
+    """W-10: content over the quota is refused, with or without a declared length, and nothing is left behind."""
+    admin = dict(admin=True)
+    mine = api("GET", "/usage")
+    before = blobs()
+    api("PUT", "/admin/quota", dict(member=alice, bytes=mine["used"] + 1000), **admin)
+    dav("PUT", path_of("over declared.bin"), os.urandom(2000), expected=507)
+    api("PUT", "/admin/quota", dict(member=alice, bytes=mine["used"] + CHUNK + 1000), **admin)
+    data = os.urandom(CHUNK + 5000)
+    try:
+        dav("PUT", path_of("over streamed.bin"), (data[i:i + (1 << 20)] for i in range(0, len(data), 1 << 20)), expected=507)
+    except (ConnectionError, URLError) as error:  # the server may close while the client is still sending
+        print(f"NOTE the streamed over-quota PUT ended with {type(error).__name__}")
+    assert node_named("over declared.bin") is None and node_named("over streamed.bin") is None
+    wait(lambda: api("GET", "/usage")["reserved"] == 0, "the refused upload's reservation to be released", seconds=30)
+    assert api("GET", "/usage")["used"] == mine["used"]
+    wait(lambda: blobs() <= before, "the refused upload's stored chunk to be removed")
+    api("PUT", "/admin/quota", dict(member=alice, bytes=None), **admin)
+    print("PASS W-10 over-quota PUTs return 507 with or without Content-Length and leave no file, reservation or stored object")
+
+def webdav_withdrawn():
+    dav("PROPFIND", headers={"Depth": "0"}, expected=403)
+    dav("PROPFIND", headers={"Depth": "0"}, who=other, expected=207)
+    print("PASS W-11 withdrawn Files access refuses the next WebDAV request while other members keep access")
+
 phases = dict(administration=administration, administration_withdrawn=administration_withdrawn, consolidation=consolidation, capabilities=capabilities, capabilities_withdrawn=capabilities_withdrawn, used_bytes=used_bytes, sharing=sharing, groups=groups, groups_withdrawn=groups_withdrawn, revisions=revisions, retention=retention,
               retention_applied=retention_applied, quota_override=quota_override, quota_default=quota_default, archives=archives, ui_seed=ui_seed, ui_verify=ui_verify, prepare=prepare, setup=setup, transfer=transfer, structure=structure, isolation=isolation, quota=quota,
               interrupted=interrupted, resumed=resumed, expiring=expiring, expired=expired, performance=performance,
-              outage=outage, recovered=recovered, withdrawn=withdrawn)
+              outage=outage, recovered=recovered, withdrawn=withdrawn, webdav=webdav, webdav_quota=webdav_quota,
+              webdav_withdrawn=webdav_withdrawn)
 if __name__ == "__main__":
     phases[sys.argv[1]]()

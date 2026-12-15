@@ -65,8 +65,12 @@ manifest = {
     "dependencies": [],
     # prds/files-capabilities.md: Files provides its resources; each Office application provides its own identifier
     # implementing the common Office interface (the Registry binds one provider per identifier). All are optional.
+    # PRD 0048: Files serves WebDAV for connected devices; the Gateway resolves it as the `webdav` DAV capability
+    # (contracts/capabilities/dav-v1.md) on the workspace route.
     "capabilities": {"provided": [{"id": plugin + ".resources", "version": "1.0.0", "route": "workspace",
-                                   "contract": {"path": "/files-resources.openapi.json", "digest": stage(resources)}}],
+                                   "contract": {"path": "/files-resources.openapi.json", "digest": stage(resources)}},
+                                  {"id": plugin + ".webdav", "version": "1.0.0", "route": "workspace",
+                                   "contract": {"path": "/files.openapi.json", "digest": stage(api)}}],
                      "consumed": [{"id": f"org.fuzzypeanut.{app}.resources", "range": ">=1.0.0 <2.0.0", "optional": True,
                                    "contract": {"path": "/office-resources.openapi.json", "digest": stage(office)}}
                                   for app in ("documents", "spreadsheets", "presentations")]},
@@ -77,7 +81,7 @@ manifest = {
                     "requests": [{"id": action, "optional": False}, {"id": administer, "optional": True}]},
     "services": [{"id": "api", "image": {"repository": repository, "digest": digest}, "port": 8080,
                   "health": {"liveness": health, "readiness": health}, "resources": {"cpuMillis": 500, "memoryMiB": 256},
-                  "storage": {"database": True}, "migration": {"targetRevision": "0005", "mode": "expand"},
+                  "storage": {"database": True}, "migration": {"targetRevision": "0006", "mode": "expand"},
                   # Operator-provisioned: the object-storage credential and the approved storage destination.
                   "secretRefs": ["files-storage-credential"], "egressProfiles": ["files-object-storage"]}],
     "registrations": {"routes": [{"id": "workspace", "prefix": "/api/v1/plugins/" + plugin, "service": "api",

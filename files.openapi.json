@@ -2375,6 +2375,79 @@
           }
         }
       }
+    },
+    "/api/v1/plugins/org.fuzzypeanut.files/device-scope": {
+      "post": {
+        "operationId": "checkDeviceScope",
+        "summary": "Whether a WebDAV connected-device credential may be issued for these scopes (PRD 0048)",
+        "description": "The Gateway asks this before Identity issues a WebDAV credential (contracts/capabilities/dav-v1.md). The only scope is `personal`, the member's own files.",
+        "security": [
+          {
+            "platformDelegation": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "books"
+                ],
+                "properties": {
+                  "books": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 32,
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "allowed"
+                  ],
+                  "properties": {
+                    "allowed": {
+                      "type": "boolean"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/api/v1/plugins/org.fuzzypeanut.files/dav/{path}": {
+      "description": "WebDAV (RFC 4918 class 1, with LOCK and UNLOCK answered but not enforced) over the member's own files, for connected devices only. The Gateway serves it at /dav/webdav/ (contracts/capabilities/dav-v1.md) with a WebDAV device proof; browser delegations are refused here and device proofs are refused everywhere else. Methods: OPTIONS, PROPFIND (Depth 0 or 1), PROPPATCH (every property refused), GET, HEAD, PUT (a new file, or a new revision of an existing one), DELETE (to the trash), MKCOL, COPY, MOVE, LOCK and UNLOCK. Hrefs are written under /dav/webdav/.",
+      "parameters": [
+        {
+          "name": "path",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          },
+          "description": "Percent-encoded names below My files, separated by /"
+        }
+      ]
     }
   },
   "components": {
