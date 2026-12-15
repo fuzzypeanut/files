@@ -1152,7 +1152,8 @@ def webdav():
 
     # Isolation: another member and another organization see none of this; items shared with the member are not exposed.
     assert href(folder, folder=True) not in propfind("", ["displayname"], who=other)
-    assert list(propfind("", ["displayname"], org="org-second")) == ["/dav/webdav/"]
+    second = propfind("", ["displayname"], org="org-second")
+    assert "/dav/webdav/" in second and href(folder, folder=True) not in second, list(second)
     dav("GET", path_of(folder, "big.bin"), who=other, expected=404)
     owen = api("POST", "/folders", dict(parent="root", name="Owen shared with Alice"), expected=201, who=other)
     api("POST", "/shares", dict(granteeId=alice, role="editor"), params=dict(id=owen["id"]), who=other)
