@@ -1,6 +1,7 @@
 //! The narrow, replaceable content-store interface (prds/files-native.md, storage decision).
 //!
-//! Content is a sequence of immutable chunk objects per blob under an organization-scoped prefix.
+//! Content arrives as a sequence of immutable chunk objects per blob under an organization-scoped prefix, and is
+//! then consolidated into one complete object per blob with the store's native multipart upload (PRD 0047 R2).
 //! The first backend is S3-compatible object storage reached only through the operator-approved
 //! `files-object-storage` profile with the `files-storage-credential` secret. Browsers never see it.
 
@@ -8,7 +9,8 @@ use std::sync::Arc;
 use anyhow::{Context, Result, ensure};
 use bytes::Bytes;
 use futures::StreamExt;
-use object_store::{BackoffConfig, ClientOptions, ObjectStore, PutPayload, RetryConfig, aws::AmazonS3Builder, path::Path as Key};
+use object_store::{BackoffConfig, ClientOptions, MultipartId, ObjectStore, PutPayload, RetryConfig, aws::AmazonS3Builder,
+    multipart::{MultipartStore, PartId}, path::Path as Key};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -40,7 +42,10 @@ fn quota() -> i64 { 10 * 1024 * 1024 * 1024 }
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct Credential { access_key_id: String, secret_access_key: String }
 
-pub struct Content { store: Arc<dyn ObjectStore>, prefix: String }
+pub struct Content { store: Arc<dyn ObjectStore>, multipart: Arc<dyn MultipartStore>, prefix: String }
+
+/// The object name of a consolidated blob, beside its numbered chunks.
+const OBJECT: &str = "object";
 
 fn valid_host(host: &str) -> bool {
     !host.is_empty() && host.len() <= 253 && host.split('.').all(|label| !label.is_empty() && label.len() <= 63
@@ -71,7 +76,8 @@ impl Content {
             .with_virtual_hosted_style_request(false).with_client_options(client).with_retry(retry).build()
             .context("invalid storage configuration")?;
         let prefix = destination.prefix.split('/').filter(|s| !s.is_empty()).collect::<Vec<_>>().join("/");
-        Ok(Content { store: Arc::new(store), prefix })
+        let store = Arc::new(store);
+        Ok(Content { store: store.clone(), multipart: store, prefix })
     }
 
     /// The organization's private namespace.
@@ -82,6 +88,54 @@ impl Content {
 
     fn key(&self, organization: &str, blob: Uuid, seq: i32) -> Key {
         Key::from(format!("{}/{}/{seq:08}", self.namespace(organization), blob.simple()))
+    }
+
+    fn object(&self, organization: &str, blob: Uuid) -> Key {
+        Key::from(format!("{}/{}/{OBJECT}", self.namespace(organization), blob.simple()))
+    }
+
+    /// Bytes `start..end` of a consolidated blob.
+    pub async fn get_range(&self, organization: &str, blob: Uuid, start: u64, end: u64) -> object_store::Result<Bytes> {
+        self.store.get_range(&self.object(organization, blob), start..end).await
+    }
+
+    /// A server-side copy of a consolidated blob.
+    pub async fn copy_object(&self, organization: &str, from: Uuid, to: Uuid) -> object_store::Result<()> {
+        self.store.copy(&self.object(organization, from), &self.object(organization, to)).await
+    }
+
+    /// A single-chunk blob becomes its object by a server-side copy.
+    pub async fn promote(&self, organization: &str, blob: Uuid) -> object_store::Result<()> {
+        self.store.copy(&self.key(organization, blob, 0), &self.object(organization, blob)).await
+    }
+
+    pub async fn delete_object(&self, organization: &str, blob: Uuid) -> object_store::Result<()> {
+        match self.store.delete(&self.object(organization, blob)).await {
+            Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Starts the storage-native multipart upload of a blob's complete object.
+    pub async fn begin_object(&self, organization: &str, blob: Uuid) -> object_store::Result<MultipartId> {
+        self.multipart.create_multipart(&self.object(organization, blob)).await
+    }
+
+    pub async fn put_part(&self, organization: &str, blob: Uuid, id: &MultipartId, index: usize, data: Bytes)
+        -> object_store::Result<PartId>
+    {
+        self.multipart.put_part(&self.object(organization, blob), id, index, PutPayload::from_bytes(data)).await
+    }
+
+    pub async fn complete_object(&self, organization: &str, blob: Uuid, id: &MultipartId, parts: Vec<PartId>) -> object_store::Result<()> {
+        self.multipart.complete_multipart(&self.object(organization, blob), id, parts).await.map(|_| ())
+    }
+
+    pub async fn abort_object(&self, organization: &str, blob: Uuid, id: &MultipartId) -> object_store::Result<()> {
+        match self.multipart.abort_multipart(&self.object(organization, blob), id).await {
+            Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
+            Err(error) => Err(error),
+        }
     }
 
     pub async fn put(&self, organization: &str, blob: Uuid, seq: i32, data: Bytes) -> object_store::Result<()> {

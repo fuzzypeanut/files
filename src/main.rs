@@ -1,4 +1,5 @@
 mod archive;
+mod consolidate;
 mod groups;
 mod sharing_directory;
 mod nodes;
@@ -220,6 +221,7 @@ async fn main() -> Result<()> {
         quota: destination.member_quota_bytes, transfers: tokio::sync::Semaphore::new(8),
     });
     worker::spawn(app.clone());
+    consolidate::spawn(app.clone());
     let router = Router::new()
         .route(&route("/nodes"), get(nodes::list))
         .route(&route("/node"), get(nodes::read).put(nodes::update))
