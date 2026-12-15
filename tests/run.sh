@@ -111,6 +111,8 @@ fi
 
 run_phase setup
 run_phase transfer
+# PRD 0047 R2: consolidation into complete objects.
+run_phase consolidation
 run_phase structure
 run_phase isolation
 run_phase quota

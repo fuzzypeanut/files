@@ -175,6 +175,14 @@ def objects(org="org-first"):
     directory = namespace(org)
     return sorted(str(p.relative_to(directory)) for p in directory.rglob("*") if p.is_file()) if directory.exists() else []
 
+def blobs(org="org-first"):
+    """Blob directories in storage. Unlike object counts, they do not change when a blob is consolidated."""
+    return {path.split("/")[0] for path in objects(org)}
+
+def stored(directory, org="org-first"):
+    path = namespace(org) / directory
+    return sorted(p.name for p in path.iterdir() if p.is_file()) if path.exists() else []
+
 def wait(predicate, what, seconds=120, interval=1.0):
     deadline = time.time() + seconds
     last = None
@@ -217,7 +225,7 @@ def setup():
 
 def transfer():
     state = load_state()
-    before = objects()
+    before = blobs()
     notes = upload("notes.txt", b"Synthetic notes about pineapples.\n", parent=state["docs"])
     assert notes["contentType"] == "text/plain" and notes["preview"] == "text" and notes["size"] == 34
     again = upload("Notes.TXT", b"second", parent=state["docs"])
@@ -244,7 +252,7 @@ def transfer():
     props = api("GET", "/node", params=dict(id=big["id"]))
     composite = hashlib.sha256(b"".join(hashlib.sha256(data[o:o + CHUNK]).digest() for o in range(0, len(data), CHUNK))).hexdigest()
     assert props["checksum"] == f"sha256-chunked-{CHUNK}:{composite}" and [p["name"] for p in props["path"]] == ["Documents"]
-    assert len(objects()) - len(before) == 3 + 1 + 1 + 1 + 1 + 1 + 0
+    assert len(blobs() - before) == 6, "one stored blob per non-empty file"
     save_state(big=big["id"], big_sha=sha(data), notes=notes["id"], image=image["id"])
     print("PASS 10 MiB file uploaded in verified chunks, streamed back identically with ranges and chunked reads, checksum recorded")
 
@@ -260,12 +268,55 @@ def transfer():
     assert api("GET", "/upload", params=dict(id=begun["id"]))["received"] == CHUNK
     reserved = api("GET", "/usage")["reserved"]
     assert reserved == 2 * CHUNK
-    with_partial = len(objects())
+    with_partial = len(blobs())
     api("DELETE", "/upload", params=dict(id=begun["id"]))
     assert api("GET", "/usage")["reserved"] == 0
     api("GET", "/upload", params=dict(id=begun["id"]), expected=404)
-    wait(lambda: len(objects()) == with_partial - 1, "cancelled upload content removal", 90)
+    wait(lambda: len(blobs()) == with_partial - 1, "cancelled upload content removal", 90)
     print("PASS corrupted and out-of-order chunks refused, repeated chunks acknowledged once, cancellation releases quota and removes stored chunks")
+
+def consolidation():
+    """PRD 0047 R2: content is consolidated into one complete object per blob; reads stay verified and identical."""
+    before = blobs()
+    folder = api("POST", "/folders", dict(parent="root", name="Consolidated"), expected=201)
+    data = os.urandom(3 * CHUNK + 777)
+    node = upload("consolidate.bin", data, parent=folder["id"])
+    single = upload("single.txt", b"one chunk of text", parent=folder["id"])
+    dirs = blobs() - before
+    assert len(dirs) == 2
+    wait(lambda: all(stored(d) == ["object"] for d in dirs), "consolidation into complete objects", 60)
+    print("PASS a four-chunk and a single-chunk file are each stored as one complete object; their chunk objects are gone")
+    assert download(node["id"]) == data and download(single["id"]) == b"one chunk of text"
+    for start, end in ((CHUNK - 10, CHUNK + 9), (2 * CHUNK - 1, 3 * CHUNK + 100), (0, 0), (len(data) - 5, len(data) - 1)):
+        body, _ = api("GET", "/content", params=dict(id=node["id"]), headers={"Range": f"bytes={start}-{end}"}, binary=True, expected=206)
+        assert body == data[start:end + 1], (start, end)
+    for seq in range(4):
+        part = api("GET", "/content/chunk", params=dict(id=node["id"], seq=seq))
+        assert base64.b64decode(part["data"]) == data[seq * CHUNK:(seq + 1) * CHUNK] and part["chunks"] == 4
+    with_copies = blobs()
+    [copied] = api("POST", "/nodes/copy", dict(ids=[node["id"]], parent="root"))["copied"]
+    [copy_dir] = blobs() - with_copies
+    assert stored(copy_dir) == ["object"] and sha(download(copied)) == sha(data), "a consolidated copy is a server-side object copy"
+    revised = os.urandom(CHUNK + 1)
+    begun = api("POST", "/uploads", dict(parent="root", name="ignored", size=len(revised), replace=node["id"]), expected=201)
+    for offset in range(0, len(revised), CHUNK):
+        api("PUT", "/upload", raw=revised[offset:offset + CHUNK], params=dict(id=begun["id"], offset=offset, sha256=sha(revised[offset:offset + CHUNK])))
+    api("POST", "/upload/complete", params=dict(id=begun["id"]), expected=201)
+    assert download(node["id"]) == revised and api("GET", "/content", params=dict(id=node["id"], revision=1), binary=True)[0] == data
+    # Folder archives read the same verified path; the later archives phase zips content consolidated by then
+    # (a ZIP here would count against the member's three active archives).
+    print("PASS full downloads, ranges across chunk boundaries, the chunk API, copies and revisions are identical after consolidation")
+    target = namespace("org-first") / copy_dir / "object"
+    content = bytearray(target.read_bytes())
+    content[CHUNK + 5] ^= 0xFF
+    target.write_bytes(bytes(content))
+    assert api("GET", "/content/chunk", params=dict(id=copied, seq=1), expected=502)["code"] == "CONTENT_CORRUPT"
+    assert base64.b64decode(api("GET", "/content/chunk", params=dict(id=copied, seq=0))["data"]) == data[:CHUNK]
+    print("PASS one altered byte in a consolidated object fails the integrity check of its chunk only")
+    api("POST", "/nodes/trash", dict(ids=[copied, folder["id"]]))
+    api("POST", "/nodes/delete", dict(ids=[copied, folder["id"]]))
+    wait(lambda: not stored(copy_dir) and not any(stored(d) for d in dirs), "removal of deleted files' complete objects", 120)
+    print("PASS deleting consolidated files permanently removes their objects")
 
 def structure():
     state = load_state()
@@ -285,14 +336,14 @@ def structure():
     assert children(docs)[0] and any(i["id"] == state["notes"] for i in children(docs)[0])
     print("PASS rename and move with optimistic revisions; cycles refused; a conflicting bulk move changes nothing")
 
-    before = len(objects())
+    before = len(blobs())
     copied = api("POST", "/nodes/copy", dict(ids=[docs], parent="root"))["copied"]
     [copy] = [i for i in children()[0] if i["id"] in copied]
     assert copy["name"] == "Documents (1)"
     copy_reports = next(i for i in children(copy["id"])[0] if i["name"] == "Reports")
     copy_big = next(i for i in children(copy_reports["id"])[0] if i["name"] == "Archive.bin")
     assert sha(download(copy_big["id"])) == state["big_sha"] and copy_big["id"] != big
-    assert len(objects()) - before == 3 + 1 + 1 + 1
+    assert len(blobs()) - before == 4
     assert api("POST", "/nodes/copy", dict(ids=[docs], parent=year), expected=400)["code"] == "INVALID_MOVE"
     print("PASS recursive copy duplicates content inside the organization namespace and numbers the new name")
 
@@ -312,10 +363,10 @@ def structure():
     inner = api("POST", "/nodes/restore", dict(ids=[copy_reports["id"]]))["restored"][0]
     assert inner["parent"] is None and inner["name"] == "Reports"
     api("POST", "/nodes/trash", dict(ids=[copy_reports["id"]]))
-    with_copy = len(objects())
+    with_copy = len(blobs())
     assert api("POST", "/trash/empty")["deleted"] == 2
     assert api("GET", "/trash")["items"] == []
-    wait(lambda: len(objects()) == with_copy - 6, "permanent deletion of stored content", 120)
+    wait(lambda: len(blobs()) == with_copy - 4, "permanent deletion of stored content", 120)
     assert api("GET", "/usage")["used"] < usage_before
     print("PASS trash hides whole subtrees from listing, search and download; restore returns to the folder or My files; deleting forever removes stored content and frees quota")
 
@@ -424,12 +475,12 @@ def expiring():
     data = os.urandom(CHUNK + 10)
     begun = api("POST", "/uploads", dict(parent="root", name="abandoned.bin", size=len(data)), expected=201)
     api("PUT", "/upload", raw=data[:CHUNK], params=dict(id=begun["id"], offset=0, sha256=sha(data[:CHUNK])))
-    save_state(abandoned=begun["id"], abandoned_objects=len(objects()))
+    save_state(abandoned=begun["id"], abandoned_blobs=len(blobs()))
     assert api("GET", "/usage")["reserved"] == len(data)
 
 def expired():
     state = load_state()
-    wait(lambda: api("GET", "/usage")["reserved"] == 0 and len(objects()) == state["abandoned_objects"] - 1, "expired upload cleanup", 120)
+    wait(lambda: api("GET", "/usage")["reserved"] == 0 and len(blobs()) == state["abandoned_blobs"] - 1, "expired upload cleanup", 120)
     api("GET", "/upload", params=dict(id=state["abandoned"]), expected=404)
     print("PASS an expired upload released its reservation and its stored chunks were removed")
 
@@ -440,22 +491,28 @@ def timed(fn):
 
 def performance():
     data = os.urandom(256 * 1024 * 1024)
+    before = blobs()
     node, up = timed(lambda: upload("large-256mib.bin", data))
+    [large] = blobs() - before
     got, down = timed(lambda: download(node["id"]))
     assert sha(got) == sha(data)
     print("PASS 256 MiB file uploaded and streamed back with an identical SHA-256")
+    del got
+    wait(lambda: stored(large) == ["object"], "consolidation of the 256 MiB file", 300, 2)
+    assert sha(download(node["id"])) == sha(data)
+    print("PASS the 256 MiB file was consolidated into one object and reads back with an identical SHA-256")
     print("MEASURE " + json.dumps({"upload_256mib_seconds": round(up, 2), "upload_mib_per_s": round(256 / up, 1),
                                     "download_256mib_seconds": round(down, 2), "download_mib_per_s": round(256 / down, 1)}))
-    del got, data
-    blobs = [os.urandom(32 * 1024 * 1024) for _ in range(4)]
+    del data
+    payloads = [os.urandom(32 * 1024 * 1024) for _ in range(4)]
     def one(i):
-        n = upload(f"parallel-{i}.bin", blobs[i])
-        return sha(download(n["id"])) == sha(blobs[i])
+        n = upload(f"parallel-{i}.bin", payloads[i])
+        return sha(download(n["id"])) == sha(payloads[i])
     (results, parallel) = timed(lambda: list(concurrent.futures.ThreadPoolExecutor(4).map(one, range(4))))
     assert all(results)
     print("PASS four concurrent 32 MiB transfers completed with identical content")
     print("MEASURE " + json.dumps({"concurrent_4x32mib_round_trip_seconds": round(parallel, 2)}))
-    del blobs
+    del payloads
     big = api("POST", "/folders", dict(parent="root", name="Large folder"), expected=201)
     def make(i):
         api("POST", "/folders", dict(parent=big["id"], name=f"item-{i:05d}"), expected=201)
@@ -885,7 +942,7 @@ def ui_verify():
     assert usage["reserved"] == 0 and usage["used"] == sum(i["size"] for i in projects) + len(b"second version of the dropped file"), usage
     print("PASS the service state matches the browser actions: moves, copies, permanent deletion and the cancelled upload")
 
-phases = dict(administration=administration, administration_withdrawn=administration_withdrawn, capabilities=capabilities, capabilities_withdrawn=capabilities_withdrawn, used_bytes=used_bytes, sharing=sharing, groups=groups, groups_withdrawn=groups_withdrawn, revisions=revisions, retention=retention,
+phases = dict(administration=administration, administration_withdrawn=administration_withdrawn, consolidation=consolidation, capabilities=capabilities, capabilities_withdrawn=capabilities_withdrawn, used_bytes=used_bytes, sharing=sharing, groups=groups, groups_withdrawn=groups_withdrawn, revisions=revisions, retention=retention,
               retention_applied=retention_applied, quota_override=quota_override, quota_default=quota_default, archives=archives, ui_seed=ui_seed, ui_verify=ui_verify, prepare=prepare, setup=setup, transfer=transfer, structure=structure, isolation=isolation, quota=quota,
               interrupted=interrupted, resumed=resumed, expiring=expiring, expired=expired, performance=performance,
               outage=outage, recovered=recovered, withdrawn=withdrawn)

@@ -95,6 +95,18 @@ Criteria are in [PRD 0047](../../prds/Todo/0047-files-storage-and-administration
 - On both targets it covered Registry verification, fail-closed controller refusals, read-only input delivery, storage-only egress, mTLS readiness requiring database and storage, native enrollment, the Files flows through the Shell, organization-scoped objects and persistence across workload replacement.
 - K3s also covered RBAC, kubelet holding the Pod without its Secret, Secret mode 0440, the egress-profile NetworkPolicy and the Helm-installed Shell.
 
+## PRD 0047 R2 traceability (storage object consolidation)
+
+Criteria are in [PRD 0047](../../prds/Todo/0047-files-storage-and-administration.md#r2--storage-object-consolidation). CI runs the service suite (`service (files)`). Migration `0005` adds the blob layout.
+
+| ID | Evidence |
+| --- | --- |
+| R2-1 | Service `consolidation`: a four-chunk and a single-chunk file each end as one `object` in their blob directory on the versitygw volume. |
+| R2-2 | Service `consolidation`: full downloads, four ranges (including ones across chunk boundaries), every chunk, a copy (server-side, an `object` at once), and revision 1 after a new version. Service `archives` zips content consolidated by then. Service `performance`: the 256 MiB file after consolidation has an identical SHA-256. |
+| R2-3 | Service `consolidation`: one flipped byte gives `502 CONTENT_CORRUPT` for that chunk only. |
+| R2-4 | Service `consolidation`: permanent deletion removes the objects. The orphan sweep (`resumed`) still reconciles unreferenced objects. Interrupted multipart uploads are recorded and aborted (`multipart`, `multipart_at`). |
+| R2-5 | Unit `consolidate::tests::parts_meet_the_multipart_minimum_and_uploads_stay_below_the_gateway_limit`. |
+
 ## Persistent owner-dev deployment
 
 - Signed `1.0.0-dev.2` (the same candidate and OCI image as above) was regression-qualified on Compose and Restricted K3s at the merged baseline: [results](../../docs/evidence/files/signed/qualification-merged.txt).

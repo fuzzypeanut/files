@@ -5,7 +5,6 @@
 use std::sync::Arc;
 use axum::{body::Bytes, extract::State, http::{HeaderMap, StatusCode}};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use futures::{StreamExt, TryStreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::{PgConnection, Postgres, Transaction};
@@ -427,11 +426,11 @@ pub async fn copy_nodes(State(app): State<Arc<App>>, headers: HeaderMap, bytes: 
         for row in rows.iter().filter(|r| r.4.is_some()) {
             let source = row.4.unwrap_or_default();
             let target = Uuid::new_v4();
-            let chunks: i32 = sqlx::query_scalar("INSERT INTO blob (id,organization,owner,size,chunk_size,chunks,checksum,state)
-                SELECT $2,organization,$3,size,chunk_size,chunks,checksum,'uploading' FROM blob WHERE id=$1 AND state='ready' RETURNING chunks")
+            sqlx::query_scalar::<_, Uuid>("INSERT INTO blob (id,organization,owner,size,chunk_size,chunks,checksum,state)
+                SELECT $2,organization,$3,size,chunk_size,chunks,checksum,'uploading' FROM blob WHERE id=$1 AND state='ready' RETURNING id")
                 .bind(source).bind(target).bind(owner).fetch_optional(&app.db).await?.ok_or(MISSING)?;
-            futures::stream::iter(0..chunks).map(|seq| app.content.copy(&who.organization, source, target, seq))
-                .buffer_unordered(8).try_collect::<Vec<_>>().await?;
+            let layout = crate::transfer::copy_content(&app, &who.organization, source, target).await?;
+            sqlx::query("UPDATE blob SET layout=$2 WHERE id=$1").bind(target).bind(layout).execute(&app.db).await?;
             sqlx::query("INSERT INTO chunk (blob,seq,size,sha256) SELECT $2,seq,size,sha256 FROM chunk WHERE blob=$1")
                 .bind(source).bind(target).execute(&app.db).await?;
             copies.insert(row.0, target);
