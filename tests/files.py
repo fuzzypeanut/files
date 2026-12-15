@@ -930,7 +930,10 @@ def ui_verify():
     root_items = children()[0]
     assert {i["name"] for i in root_items} == {"Projects"}, root_items
     projects = children(root_items[0]["id"])[0]
-    assert {i["name"] for i in projects} == {"dropped.txt", "big.bin", "photo.png"}, projects
+    assert {i["name"] for i in projects} == {"dropped.txt", "big.bin", "photo.png", "Diagram.pdf", "Tone.wav", "Clip.webm", "Long.wav"}, projects
+    previews = {i["name"]: (i["contentType"], i["preview"]) for i in projects}
+    assert previews["Diagram.pdf"] == ("application/pdf", "pdf") and previews["Tone.wav"] == ("audio/x-wav", "audio"), previews
+    assert previews["Clip.webm"] == ("video/webm", "video") and previews["Long.wav"] == ("audio/x-wav", None), previews
     assert api("GET", "/trash")["items"] == [] and api("GET", "/uploads")["items"] == []
     dropped = next(i for i in projects if i["name"] == "dropped.txt")
     assert [r["number"] for r in api("GET", "/revisions", params=dict(id=dropped["id"]))["items"]] == [3, 2, 1]

@@ -52,6 +52,65 @@ async function png() {
   return Buffer.from(encoded, 'base64')
 }
 
+// A minimal two-page PDF drawn with vector paths only (no fonts, no images), with a correct cross-reference table.
+function pdf() {
+  const pages = ['0.07 0.36 0.31 rg 40 40 200 300 re f', '0.58 0.87 0.82 rg 60 80 180 120 re f 0.07 0.36 0.31 RG 4 w 40 40 m 260 360 l S']
+  const objects = [
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    '<< /Type /Pages /Kids [3 0 R 5 0 R] /Count 2 >>',
+    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 400] /Contents 4 0 R /Resources << >> >>',
+    `<< /Length ${pages[0].length} >>\nstream\n${pages[0]}\nendstream`,
+    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 400] /Contents 6 0 R /Resources << >> >>',
+    `<< /Length ${pages[1].length} >>\nstream\n${pages[1]}\nendstream`,
+  ]
+  let body = '%PDF-1.4\n'
+  const offsets = []
+  objects.forEach((object, index) => { offsets.push(body.length); body += `${index + 1} 0 obj\n${object}\nendobj\n` })
+  const xref = body.length
+  body += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n` + offsets.map(o => `${String(o).padStart(10, '0')} 00000 n \n`).join('')
+  body += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`
+  return Buffer.from(body, 'latin1')
+}
+
+// One second of a 440 Hz tone as 8 kHz mono 16-bit PCM WAV, with `padding` extra silent bytes.
+function wav(padding = 0) {
+  const samples = 8000
+  const data = Buffer.alloc(samples * 2 + padding)
+  for (let i = 0; i < samples; i++) data.writeInt16LE(Math.round(Math.sin(2 * Math.PI * 440 * i / 8000) * 12000), i * 2)
+  const header = Buffer.alloc(44)
+  header.write('RIFF', 0); header.writeUInt32LE(36 + data.length, 4); header.write('WAVEfmt ', 8)
+  header.writeUInt32LE(16, 16); header.writeUInt16LE(1, 20); header.writeUInt16LE(1, 22); header.writeUInt32LE(8000, 24)
+  header.writeUInt32LE(16000, 28); header.writeUInt16LE(2, 32); header.writeUInt16LE(16, 34)
+  header.write('data', 36); header.writeUInt32LE(data.length, 40)
+  return Buffer.concat([header, data])
+}
+
+// A short WebM clip recorded by the browser itself from an animated canvas.
+async function webm() {
+  const encoded = await tab.evaluate(async () => {
+    const canvas = document.createElement('canvas')
+    canvas.width = 160; canvas.height = 90
+    const context = canvas.getContext('2d')
+    const recorder = new MediaRecorder(canvas.captureStream(15), {mimeType: 'video/webm;codecs=vp8'})
+    const parts = []
+    recorder.ondataavailable = event => parts.push(event.data)
+    const stopped = new Promise(resolve => { recorder.onstop = resolve })
+    let frame = 0
+    const timer = setInterval(() => {
+      context.fillStyle = frame % 2 ? '#125b50' : '#94ddd0'; context.fillRect(0, 0, 160, 90)
+      context.fillStyle = '#fff'; context.fillRect((frame * 8) % 160, 30, 20, 20); frame++
+    }, 66)
+    recorder.start()
+    await new Promise(resolve => setTimeout(resolve, 1200))
+    recorder.stop(); await stopped; clearInterval(timer)
+    const bytes = new Uint8Array(await new Blob(parts).arrayBuffer())
+    let binary = ''
+    for (const b of bytes) binary += String.fromCharCode(b)
+    return btoa(binary)
+  })
+  return Buffer.from(encoded, 'base64')
+}
+
 try {
   tab = await page({width: 1440, height: 900})
   await tab.getByRole('heading', {name: 'Nothing here yet'}).waitFor()
@@ -94,6 +153,69 @@ try {
   await item('Projects').locator('.files-open').click()
   await tab.getByRole('navigation', {name: 'Folder path'}).getByText('Projects').waitFor()
   await item('dropped.txt').waitFor()
+  await tab.locator('input[type=file][multiple]').setInputFiles([{name: 'Diagram.pdf', mimeType: 'application/pdf', buffer: pdf()}])
+  await uploaded('Diagram.pdf', 'Projects')
+  await item('Diagram.pdf').locator('.files-open').click()
+  const sheet = tab.getByRole('dialog', {name: 'Preview of Diagram.pdf'})
+  const pagesNav = sheet.getByRole('navigation', {name: 'Pages'})
+  await pagesNav.getByText('Page 1 of 2').waitFor()
+  await sheet.getByRole('img', {name: 'Page 1 of Diagram.pdf'}).waitFor()
+  const painted = () => sheet.locator('canvas').evaluate(c => {
+    const pixels = c.getContext('2d').getImageData(0, 0, c.width, c.height).data
+    let dark = 0
+    for (let i = 0; i < pixels.length; i += 4) if (pixels[i + 3] > 0 && pixels[i] < 60 && pixels[i + 1] < 120) dark++
+    return dark
+  })
+  for (let i = 0; i < 50 && await painted() <= 1000; i++) await tab.waitForTimeout(100)
+  assert.ok(await painted() > 1000, 'page 1 was painted to the canvas')
+  assert.ok(await pagesNav.getByRole('button', {name: 'Previous page'}).isDisabled())
+  await tab.screenshot({path: `${shots}/04b-pdf-preview.png`})
+  await pagesNav.getByRole('button', {name: 'Next page'}).click()
+  await pagesNav.getByText('Page 2 of 2').waitFor()
+  await sheet.getByRole('img', {name: 'Page 2 of Diagram.pdf'}).waitFor()
+  assert.ok(await pagesNav.getByRole('button', {name: 'Next page'}).isDisabled())
+  await sheet.getByRole('button', {name: 'Close preview'}).click()
+  assert.deepEqual(await tab.evaluate(() => window.__csp), [], 'the PDF preview caused no CSP violations')
+  pass('PDF previews render page by page to canvas under the Shell CSP')
+
+  // Audio and video play from blob URLs of the verified chunks (Shell CSP `media-src 'self' blob:`).
+  await tab.evaluate(() => {
+    window.__revoked = []
+    const revoke = URL.revokeObjectURL.bind(URL)
+    URL.revokeObjectURL = url => { window.__revoked.push(url); revoke(url) }
+  })
+  const clip = await webm()
+  await tab.locator('input[type=file][multiple]').setInputFiles([
+    {name: 'Tone.wav', mimeType: 'audio/wav', buffer: wav()},
+    {name: 'Clip.webm', mimeType: 'video/webm', buffer: clip},
+    {name: 'Long.wav', mimeType: 'audio/wav', buffer: wav(26 * 1024 * 1024)},
+  ])
+  for (const name of ['Tone.wav', 'Clip.webm', 'Long.wav']) await uploaded(name, 'Projects')
+  const plays = element => element.evaluate(async media => {
+    media.muted = true
+    await media.play()
+    const start = performance.now()
+    while (media.currentTime === 0 && performance.now() - start < 5000) await new Promise(resolve => setTimeout(resolve, 50))
+    media.pause()
+    return {source: media.src.slice(0, 5), advanced: media.currentTime > 0}
+  })
+  for (const [name, kind] of [['Tone.wav', 'audio'], ['Clip.webm', 'video']]) {
+    await item(name).locator('.files-open').click()
+    const player = tab.getByRole('dialog', {name: `Preview of ${name}`}).locator(kind)
+    await player.waitFor()
+    const source = await player.getAttribute('src')
+    assert.deepEqual(await plays(player), {source: 'blob:', advanced: true}, `${name} plays`)
+    if (kind === 'video') await tab.screenshot({path: `${shots}/04c-video-preview.png`})
+    await tab.getByRole('dialog', {name: `Preview of ${name}`}).getByRole('button', {name: 'Close preview'}).click()
+    await tab.waitForFunction(url => window.__revoked.includes(url), source)
+  }
+  assert.equal(await item('Long.wav').locator('.files-open').getAttribute('title'), 'Download Long.wav')
+  await tab.getByRole('button', {name: 'Actions for Long.wav'}).click()
+  await tab.getByRole('menuitem', {name: 'Download'}).waitFor()
+  assert.equal(await tab.getByRole('menuitem', {name: 'Preview'}).count(), 0, 'media over 25 MiB offers Download only')
+  await tab.keyboard.press('Escape')
+  assert.deepEqual(await tab.evaluate(() => window.__csp), [], 'media previews caused no CSP violations')
+  pass('audio and video previews play from revoked-on-close blob URLs under the Shell CSP; media over 25 MiB offers Download only')
   assert.ok(await tab.evaluate(() => window.__navigations) >= 1, 'folder navigation used the Shell address')
   assert.equal(await tab.evaluate(() => window.__location), (await tab.evaluate(() => window.__location)))
   await tab.getByRole('navigation', {name: 'Folder path'}).getByRole('button', {name: 'My files'}).click()
