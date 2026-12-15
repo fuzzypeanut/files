@@ -71,7 +71,7 @@ Signed verification with the real Documents, Spreadsheets and Presentations prov
 
 ## PRD 0047 traceability
 
-Criteria are in [PRD 0047](../../prds/Todo/0047-files-storage-and-administration.md). CI runs the service suite (`service (files)`), the browser suite (`files-browser`, screenshots uploaded as an artifact), the manifest check (`frontend (files)`) and the Registry unit tests (`unit (registry)`).
+Criteria are in [PRD 0047](../../prds/Done/0047-files-storage-and-administration.md). CI runs the service suite (`service (files)`), the browser suite (`files-browser`, screenshots uploaded as an artifact), the manifest check (`frontend (files)`) and the Registry unit tests (`unit (registry)`).
 
 | ID | Evidence |
 | --- | --- |
@@ -97,7 +97,7 @@ Criteria are in [PRD 0047](../../prds/Todo/0047-files-storage-and-administration
 
 ## PRD 0047 R2 traceability (storage object consolidation)
 
-Criteria are in [PRD 0047](../../prds/Todo/0047-files-storage-and-administration.md#r2--storage-object-consolidation). CI runs the service suite (`service (files)`). Migration `0005` adds the blob layout.
+Criteria are in [PRD 0047](../../prds/Done/0047-files-storage-and-administration.md#r2--storage-object-consolidation). CI runs the service suite (`service (files)`). Migration `0005` adds the blob layout.
 
 | ID | Evidence |
 | --- | --- |
@@ -115,7 +115,7 @@ Criteria are in [PRD 0047](../../prds/Todo/0047-files-storage-and-administration
 
 ## PRD 0047 R4 traceability
 
-Criteria are in [PRD 0047](../../prds/Todo/0047-files-storage-and-administration.md). CI runs the browser suite as `files-browser` (screenshots uploaded as an artifact).
+Criteria are in [PRD 0047](../../prds/Done/0047-files-storage-and-administration.md). CI runs the browser suite as `files-browser` (screenshots uploaded as an artifact).
 
 | Criterion | Verification |
 | --- | --- |
