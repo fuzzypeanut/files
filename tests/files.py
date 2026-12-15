@@ -94,6 +94,13 @@ def prepare():
                                    workloadIdentity=WORKLOAD))
     write("files-object-storage.json", dict(endpoint=dict(host="storage", port=7070), ca=(root / "ca.crt").read_text(),
                                             bucket="fuzzypeanut-files", prefix="files", memberQuotaBytes=QUOTA))
+    # TEST FIXTURE ONLY (PRD 0048 increment 2): the operator's external destinations. "fixture-external" is a second
+    # bucket of the test storage server; "denied" names a host Files' network does not admit, as an egress policy would.
+    write("files-external-storage.json", dict(destinations=[
+        dict(id="fixture-external", name="Household bucket (test)", endpoint=dict(host="storage", port=7070),
+             ca=(root / "ca.crt").read_text(), bucket="fuzzypeanut-external", prefix="household"),
+        dict(id="denied", name="Denied by egress policy (test)", endpoint=dict(host="denied-destination", port=7070),
+             ca=(root / "ca.crt").read_text(), bucket="unreachable")]))
 
 def encoded(value):
     return base64.urlsafe_b64encode(value).decode().rstrip("=")
@@ -1187,7 +1194,167 @@ def webdav_withdrawn():
     dav("PROPFIND", headers={"Depth": "0"}, who=other, expected=207)
     print("PASS W-11 withdrawn Files access refuses the next WebDAV request while other members keep access")
 
-phases = dict(administration=administration, administration_withdrawn=administration_withdrawn, consolidation=consolidation, capabilities=capabilities, capabilities_withdrawn=capabilities_withdrawn, used_bytes=used_bytes, sharing=sharing, groups=groups, groups_withdrawn=groups_withdrawn, revisions=revisions, retention=retention,
+# PRD 0048 increment 2: external folders. TEST FIXTURE ONLY: "fixture-external" is a second bucket of the test
+# storage server, so its objects are visible here as files under the same volume.
+external_storage = Path("/storage/fuzzypeanut-external/household")
+
+def external_objects(org="org-first"):
+    directory = external_storage / hashlib.sha256(org.encode()).hexdigest()[:32]
+    return sorted(str(p.relative_to(directory)) for p in directory.rglob("*") if p.is_file()) if directory.exists() else []
+
+def external_blobs(org="org-first"):
+    return {path.split("/")[0] for path in external_objects(org)}
+
+def external():
+    admin = dict(admin=True)
+    owen, member = dict(who=other), dict(who=carol)
+    for kwargs in (dict(), dict(who=other, admin=True), dict(org="org-second", admin=True)):
+        assert api("GET", "/admin/external", expected=403, **kwargs)["code"] == "ACCESS_DENIED", kwargs
+        assert api("POST", "/admin/external", dict(name="X", destination="fixture-external", quotaBytes=1),
+                   expected=403, **kwargs)["code"] == "ACCESS_DENIED", kwargs
+    assert api("GET", "/admin/external", **admin) == {"folders": [], "destinations": [
+        {"id": "denied", "name": "Denied by egress policy (test)"}, {"id": "fixture-external", "name": "Household bucket (test)"}]}
+    print("PASS E-4 external folder administration refuses workspace delegations, members without the entitlement and other organizations")
+    assert api("POST", "/admin/external", dict(name="X", destination="elsewhere", quotaBytes=1000), expected=400,
+               **admin)["code"] == "UNKNOWN_DESTINATION"
+    for bad in (dict(name="X", destination="fixture-external", quotaBytes=1000, endpoint="https://evil.example"),
+                dict(name="X", destination="fixture-external", quotaBytes=1000, bucket="other"),
+                dict(name="X", destination="fixture-external", quotaBytes=1000, credential={"accessKeyId": "a"}),
+                dict(name="X", destination="fixture-external", quotaBytes=0), dict(name="a/b", destination="fixture-external", quotaBytes=1)):
+        assert api("POST", "/admin/external", bad, expected=400, **admin)["code"] in ("INVALID_REQUEST", "INVALID_NAME"), bad
+    print("PASS E-3 administrators choose only an operator-approved destination ID; no request names an endpoint, bucket or credential")
+    quota = 3 * CHUNK
+    folder = api("POST", "/admin/external", dict(name="Household archive", destination="fixture-external", quotaBytes=quota), expected=201, **admin)
+    assert (folder["name"], folder["destination"], folder["available"], folder["quota"], folder["used"], folder["people"], folder["groups"]) \
+        == ("Household archive", "fixture-external", True, quota, 0, [], []), folder
+    assert api("POST", "/admin/external", dict(name="household ARCHIVE", destination="fixture-external", quotaBytes=1), expected=409, **admin)["code"] == "NAME_TAKEN"
+    fid = folder["id"]
+    for who in (owen, member, dict()):
+        api("GET", "/nodes", params=dict(parent=fid), expected=404, **who)
+        assert all(i["id"] != fid for i in api("GET", "/shared", **who)["items"])
+    api("PUT", "/admin/external/access", dict(granteeId=other, role="editor"), params=dict(id=fid), **admin)
+    api("PUT", "/admin/external/access", dict(groupId="files-team", role="viewer"), params=dict(id=fid), **admin)
+    # A group the operator did not admit for Files gives nobody access and costs no one their other group access.
+    granted = api("PUT", "/admin/external/access", dict(groupId="other-team", role="editor"), params=dict(id=fid), **admin)
+    assert granted["people"] == [{"actorId": other, "role": "editor"}] and {g["groupId"] for g in granted["groups"]} == {"files-team", "other-team"}
+    [entry] = [i for i in api("GET", "/shared", **owen)["items"] if i["id"] == fid]
+    assert (entry["name"], entry["access"], entry["external"], entry["kind"]) == ("Household archive", "editor", True, "folder"), entry
+    shared = api("GET", "/shared", **member)["items"]
+    assert [(i["access"], i["external"]) for i in shared if i["id"] == fid] == [("viewer", True)] and any(i["name"] == "Reports" for i in shared)
+    api("GET", "/nodes", params=dict(parent=fid), expected=404)
+    api("GET", "/nodes", params=dict(parent=fid), expected=404, org="org-second")
+    print("PASS E-5 the folder appears in Shared with me only for granted accounts and current members of an admitted group, with inherited access")
+
+    primary = blobs()
+    owen_usage = api("GET", "/usage", **owen)
+    photos = api("POST", "/folders", dict(parent=fid, name="Photos"), expected=201, **owen)
+    assert photos["external"] is True and photos["access"] == "editor"
+    data = os.urandom(2 * CHUNK + 500)
+    scan = upload("scan.bin", data, parent=photos["id"], **owen)
+    note_text = b"stored on the external destination"
+    note = upload("note.txt", note_text, parent=fid, **owen)
+    assert note["preview"] == "text" and note["external"] is True
+    assert blobs() <= primary, "nothing new is stored in the primary bucket"
+    stored_blobs = external_blobs()
+    assert len(stored_blobs) == 2, stored_blobs
+    assert download(scan["id"], **owen) == data and download(scan["id"], **member) == data
+    body, _ = api("GET", "/content", params=dict(id=scan["id"]), headers={"Range": f"bytes={CHUNK - 10}-{CHUNK + 9}"}, binary=True, expected=206, **owen)
+    assert body == data[CHUNK - 10:CHUNK + 10]
+    assert base64.b64decode(api("GET", "/content/chunk", params=dict(id=scan["id"], seq=2), **member)["data"]) == data[2 * CHUNK:]
+    consolidated = lambda: all(external_objects() and [p.split("/")[1] for p in external_objects() if p.startswith(b + "/")] == ["object"] for b in stored_blobs)
+    wait(consolidated, "consolidation on the external destination", 90)
+    assert download(scan["id"], **owen) == data
+    print("PASS E-6 content in an external folder is stored only in the destination's bucket and prefix, and reads back identically after consolidation")
+    assert api("GET", "/usage", **owen) == owen_usage, "content in an external folder never counts toward a member's quota"
+    [status] = api("GET", "/admin/external", **admin)["folders"]
+    assert status["used"] == len(data) + len(note_text) and status["quota"] == quota, status
+    assert api("POST", "/uploads", dict(parent=fid, name="over.bin", size=quota), expected=507, **owen)["code"] == "QUOTA_EXCEEDED"
+    assert api("PUT", "/admin/external", dict(quotaBytes=4 * quota), params=dict(id=fid), **admin)["quota"] == 4 * quota
+    print("PASS E-7 uploads are charged to the folder's own quota, which the administrator changes")
+
+    revised = b"second version on the external destination"
+    begun = api("POST", "/uploads", dict(parent="root", name="ignored", size=len(revised), replace=note["id"]), expected=201, **owen)
+    api("PUT", "/upload", raw=revised, params=dict(id=begun["id"], offset=0, sha256=sha(revised)), **owen)
+    after = api("POST", "/upload/complete", params=dict(id=begun["id"]), expected=201, **owen)
+    assert download(note["id"], **owen) == revised
+    assert api("GET", "/content", params=dict(id=note["id"], revision=1), binary=True, **owen)[0] == note_text
+    api("POST", "/revision/restore", params=dict(id=note["id"], number=1), headers={"If-Match": f'"{after["revision"]}"'}, **owen)
+    assert download(note["id"], **owen) == note_text
+    assert [r["number"] for r in api("GET", "/revisions", params=dict(id=note["id"]), **owen)["items"]] == [3, 2, 1]
+    print("PASS E-8 uploads over an external file add revisions, which download and restore")
+
+    assert api("POST", "/shares", dict(granteeId=alice, role="viewer"), params=dict(id=photos["id"]), expected=404, **owen)["code"] == "NOT_FOUND"
+    root_node = api("GET", "/node", params=dict(id=fid), **owen)
+    assert api("PUT", "/node", dict(name="Mine now"), params=dict(id=fid), headers={"If-Match": f'"{root_node["revision"]}"'},
+               expected=403, **owen)["code"] == "PERMISSION_DENIED"
+    for path in ("/nodes/move", "/nodes/trash", "/nodes/delete"):
+        api("POST", path, dict(ids=[fid], **({"parent": "root"} if path == "/nodes/move" else {})), expected=403, **owen)
+    assert api("GET", "/node", params=dict(id=fid), **owen)["name"] == "Household archive"
+    print("PASS E-10 members cannot share inside an external folder, or rename, move, trash or delete the folder itself")
+
+    mine = upload("from-my-files.txt", b"copied into external storage", **owen)
+    before = external_blobs()
+    [into] = api("POST", "/nodes/copy", dict(ids=[mine["id"]], parent=fid), **owen)["copied"]
+    assert download(into, **owen) == b"copied into external storage" and len(external_blobs() - before) == 1
+    used = api("GET", "/usage", **owen)["used"]
+    [back] = api("POST", "/nodes/copy", dict(ids=[scan["id"]], parent="root"), **owen)["copied"]
+    assert download(back, **owen) == data and api("GET", "/usage", **owen)["used"] == used + len(data)
+    for item, parent in ((mine["id"], fid), (scan["id"], "root")):
+        assert api("POST", "/nodes/move", dict(ids=[item], parent=parent), expected=400, **owen)["code"] == "CROSS_OWNER_MOVE"
+    api("POST", "/nodes/trash", dict(ids=[mine["id"], back]), **owen)
+    api("POST", "/trash/empty", **owen)
+    print("PASS E-11 copies into and out of an external folder are byte-identical and charged to the destination; moves across are refused")
+
+    listing = propfind("", who=other)
+    assert not any("Household" in href for href in listing), list(listing)
+    print("PASS E-12 WebDAV does not show external folders")
+
+    [scan_blob] = [b for b in stored_blobs if (external_storage / hashlib.sha256(b"org-first").hexdigest()[:32] / b / "object").stat().st_size == len(data)]
+    target = external_storage / hashlib.sha256(b"org-first").hexdigest()[:32] / scan_blob / "object"
+    content = bytearray(target.read_bytes())
+    content[CHUNK + 5] ^= 0xFF
+    target.write_bytes(bytes(content))
+    assert api("GET", "/content/chunk", params=dict(id=scan["id"], seq=1), expected=502, **owen)["code"] == "CONTENT_CORRUPT"
+    assert base64.b64decode(api("GET", "/content/chunk", params=dict(id=scan["id"], seq=0), **owen)["data"]) == data[:CHUNK]
+    print("PASS E-13 one altered byte at the provider fails that chunk's integrity check")
+
+    assert api("POST", "/nodes/trash", dict(ids=[note["id"]]), expected=409, **owen)["code"] == "NO_TRASH"
+    assert download(note["id"], **owen) == note_text
+    assert api("POST", "/nodes/delete", dict(ids=[note["id"]]), expected=403, **member)["code"] == "PERMISSION_DENIED"
+    before = external_blobs()
+    api("POST", "/nodes/delete", dict(ids=[note["id"]]), **owen)
+    api("GET", "/node", params=dict(id=note["id"]), expected=404, **owen)
+    assert api("GET", "/trash", **owen)["items"] == []
+    wait(lambda: len(before - external_blobs()) == 2, "removal of a deleted external file's revisions from the bucket", 120)
+    print("PASS E-9 external folders have no trash: trash is refused, editors delete permanently and viewers cannot; the content leaves the bucket")
+
+    api("DELETE", "/admin/external/access", params=dict(id=fid, actor=other), **admin)
+    api("GET", "/nodes", params=dict(parent=fid), expected=404, **owen)
+    assert all(i["id"] != fid for i in api("GET", "/shared", **owen)["items"])
+    assert children(fid, **member)[1]["access"] == "viewer"
+    print("PASS E-5 withdrawing an account's grant denies its next request while group members keep access")
+
+    blocked = api("POST", "/admin/external", dict(name="Unreachable", destination="denied", quotaBytes=1 << 30), expected=201, **admin)
+    api("PUT", "/admin/external/access", dict(granteeId=other, role="editor"), params=dict(id=blocked["id"]), **admin)
+    begun = api("POST", "/uploads", dict(parent=blocked["id"], name="x.txt", size=5), expected=201, **owen)
+    assert api("PUT", "/upload", raw=b"hello", params=dict(id=begun["id"], offset=0, sha256=sha(b"hello")), expected=503, **owen)["code"] == "STORAGE_UNAVAILABLE"
+    api("DELETE", "/upload", params=dict(id=begun["id"]), **owen)
+    native = upload("still-native.txt", b"native folders keep working", **owen)
+    assert download(native["id"], **owen) == b"native folders keep working"
+    api("POST", "/nodes/trash", dict(ids=[native["id"]]), **owen)
+    api("POST", "/trash/empty", **owen)
+    print("PASS E-14 a destination Files' network does not admit fails with STORAGE_UNAVAILABLE and stores nothing; native folders keep working")
+
+    api("DELETE", "/admin/external", params=dict(id=fid), **admin)
+    api("DELETE", "/admin/external", params=dict(id=blocked["id"]), **admin)
+    api("DELETE", "/admin/external", params=dict(id=fid), expected=404, **admin)
+    api("GET", "/node", params=dict(id=fid), expected=404, **member)
+    assert all(i["id"] != fid for i in api("GET", "/shared", **member)["items"])
+    assert api("GET", "/admin/external", **admin)["folders"] == []
+    wait(lambda: not external_objects(), "removal of the deleted external folder's content", 120)
+    print("PASS E-15 deleting an external folder removes its grants and items, and its content leaves the bucket")
+
+phases = dict(external=external, administration=administration, administration_withdrawn=administration_withdrawn, consolidation=consolidation, capabilities=capabilities, capabilities_withdrawn=capabilities_withdrawn, used_bytes=used_bytes, sharing=sharing, groups=groups, groups_withdrawn=groups_withdrawn, revisions=revisions, retention=retention,
               retention_applied=retention_applied, quota_override=quota_override, quota_default=quota_default, archives=archives, ui_seed=ui_seed, ui_verify=ui_verify, prepare=prepare, setup=setup, transfer=transfer, structure=structure, isolation=isolation, quota=quota,
               interrupted=interrupted, resumed=resumed, expiring=expiring, expired=expired, performance=performance,
               outage=outage, recovered=recovered, withdrawn=withdrawn, webdav=webdav, webdav_quota=webdav_quota,

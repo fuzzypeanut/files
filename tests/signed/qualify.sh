@@ -41,6 +41,7 @@ pass() { printf 'PASS %s\n' "$*" | tee -a "$evidence/qualification.txt"; }
 teardown() {
     docker rm -f "$project-k3s" >/dev/null 2>&1 || true
     docker network rm "$project-k3s" >/dev/null 2>&1 || true
+    docker network rm "${project}_externalnet" >/dev/null 2>&1 || true
     # Remove only workloads the controller created on this project's connected network.
     for container in $(docker ps -aq --filter "label=fuzzypeanut.io/execution" --filter "network=${project}_connected"); do
         docker rm -f "$container" >/dev/null
@@ -139,6 +140,9 @@ operator registry registry catalog trust 0 /bootstrap/publisher-trust.json >/dev
 dc up -d --wait postgres identity fp-auth admin-auth authorization audit registry app admin activator storage
 FP_CONNECTED_ID=$(docker network inspect "${project}_connected" --format '{{.Id}}')
 storagenet=$(docker network inspect "${project}_storagenet" --format '{{.Id}}')
+# Files' external storage profile (PRD 0048 increment 2): an internal network with no member, as the installer makes it.
+docker network inspect "${project}_externalnet" >/dev/null 2>&1 || docker network create --internal "${project}_externalnet" >/dev/null
+externalnet=$(docker network inspect "${project}_externalnet" --format '{{.Id}}')
 pass "isolated Compose platform bootstrapped from this checkout ($FP_QUAL_TAG) with its own project, ports and secrets"
 
 step "Stage and verify the signed Files package"
@@ -196,7 +200,8 @@ org=files-qual
 request=files-qual-dev2
 prepare_files "$org" "$request" compose >"$state/install-$org"
 read -r fence host principal <"$state/install-$org"
-jq -e '.workloadSecrets == {"api":["files-storage-credential"]} and .workloadEgress == {"api":["files-object-storage"]}' "$state/intent-$org.json" >/dev/null
+jq -e '(.workloadSecrets | keys) == ["api"] and (.workloadSecrets.api | sort) == ["files-external-storage-credential","files-storage-credential"]
+    and (.workloadEgress | keys) == ["api"] and (.workloadEgress.api | sort) == ["files-external-storage","files-object-storage"]' "$state/intent-$org.json" >/dev/null
 pass "signed intent carries workloadSecrets and workloadEgress names from the manifest, with no values"
 scope=$(dc exec -T controller /usr/local/bin/fp-deployment-controller application-scope "$org" org.fuzzypeanut.files | tr -d '\r')
 dc restart identity authorization app >/dev/null
@@ -208,9 +213,9 @@ expect_refusal() {
     [[ -z "$(docker ps -aq --filter "name=^$host\$")" ]] || { echo "Workload exists after $expected" >&2; return 1; }
 }
 expect_refusal ADAPTER_CONFIGURATION
-configure approvals "$storagenet" some-other-org
+configure approvals "$storagenet" "$externalnet" some-other-org
 expect_refusal WORKLOAD_POLICY
-configure approvals "$storagenet" "$org"
+configure approvals "$storagenet" "$externalnet" "$org"
 expect_refusal APPLICATION_INPUT_UNAVAILABLE
 configure inputs "$scope" "$(id -u)" secret
 expect_refusal APPLICATION_INPUT_UNAVAILABLE
@@ -222,11 +227,13 @@ pass "controller refused to start Files without an operator policy, without appr
 configure inputs "$scope" "$(id -u)"
 reconcile "$org" "$request" "$fence" | tail -1
 inspection=$(docker inspect "$host")
-jq -e --arg root "$FP_SECRETS_DIR/application-inputs/$scope" --arg storagenet "$storagenet" --arg connected "$FP_CONNECTED_ID" '.[0] as $c |
+jq -e --arg root "$FP_SECRETS_DIR/application-inputs/$scope" --arg storagenet "$storagenet" --arg externalnet "$externalnet" --arg connected "$FP_CONNECTED_ID" '.[0] as $c |
     ([$c.Mounts[] | select(.Destination | startswith("/run/fp/application/")) | {d: .Destination, s: .Source, rw: .RW}] | sort_by(.d)) ==
-      [{d:"/run/fp/application/egress/files-object-storage.json", s:($root+"/egress.files-object-storage.json"), rw:false},
+      [{d:"/run/fp/application/egress/files-external-storage.json", s:($root+"/egress.files-external-storage.json"), rw:false},
+       {d:"/run/fp/application/egress/files-object-storage.json", s:($root+"/egress.files-object-storage.json"), rw:false},
+       {d:"/run/fp/application/secrets/files-external-storage-credential", s:($root+"/secret.files-external-storage-credential"), rw:false},
        {d:"/run/fp/application/secrets/files-storage-credential", s:($root+"/secret.files-storage-credential"), rw:false}]
-    and ([$c.NetworkSettings.Networks[].NetworkID] | sort) == ([$storagenet, $connected] | sort)
+    and ([$c.NetworkSettings.Networks[].NetworkID] | sort) == ([$storagenet, $externalnet, $connected] | sort)
     and $c.HostConfig.ReadonlyRootfs and $c.Config.User == "999:999"' <<<"$inspection" >/dev/null
 key_value=$(jq -er .secretAccessKey "$FP_SECRETS_DIR/application-inputs/$scope/secret.files-storage-credential")
 if dc logs --no-color controller activator 2>&1 | grep -q "$key_value"; then echo "Secret value appeared in controller logs" >&2; exit 1; fi

@@ -89,8 +89,9 @@ k3s_policy() {
 import json, os, sys
 from pathlib import Path
 path = Path("/owner/controller/k3s-application-inputs.json")
-path.write_text(json.dumps({"egressProfiles": {"files-object-storage": {}}, "approvals": [dict(organization=o, plugin="org.fuzzypeanut.files",
-    secretRefs=["files-storage-credential"], egressProfiles=["files-object-storage"]) for o in sys.argv[1:]]}))
+path.write_text(json.dumps({"egressProfiles": {"files-object-storage": {}, "files-external-storage": {}}, "approvals": [dict(organization=o, plugin="org.fuzzypeanut.files",
+    secretRefs=["files-storage-credential", "files-external-storage-credential"],
+    egressProfiles=["files-object-storage", "files-external-storage"]) for o in sys.argv[1:]]}))
 os.chmod(path, 0o640)' "$@"
     secret_from fp-control controller controller.key=controller/controller.key ca.crt=development-ca.crt \
         application-inputs.json=controller/k3s-application-inputs.json
@@ -242,7 +243,9 @@ MANIFEST
     scope=$(docker exec "$project-controller-1" /usr/local/bin/fp-deployment-controller application-scope "$k3s_org" org.fuzzypeanut.files)
     configure inputs "$scope" "$(id -u)" host=storage.fp-fixture
     secret_from fp-workloads "$scope" "secret.files-storage-credential=application-inputs/$scope/secret.files-storage-credential" \
-        "egress.files-object-storage.json=application-inputs/$scope/egress.files-object-storage.json"
+        "egress.files-object-storage.json=application-inputs/$scope/egress.files-object-storage.json" \
+        "secret.files-external-storage-credential=application-inputs/$scope/secret.files-external-storage-credential" \
+        "egress.files-external-storage.json=application-inputs/$scope/egress.files-external-storage.json"
     # The operator's policy for the approved profile: the storage server's TLS S3 endpoint only.
     kube apply -f - >/dev/null <<MANIFEST
 apiVersion: networking.k8s.io/v1
@@ -271,9 +274,12 @@ MANIFEST
     pod=$(kube -n fp-workloads get pods -l "fuzzypeanut.io/workload=$k3s_host" -o jsonpath='{.items[0].metadata.name}')
     spec=$(kube -n fp-workloads get pod "$pod" -o json)
     jq -e --arg scope "$scope" '.metadata.labels["egress.fuzzypeanut.io/files-object-storage"] == "approved"
-        and ([.spec.volumes[] | select(.name == "application-inputs") | .secret] == [{secretName: $scope, defaultMode: 288,
-             items: [{key: "secret.files-storage-credential", path: "secrets/files-storage-credential"},
-                     {key: "egress.files-object-storage.json", path: "egress/files-object-storage.json"}]}])
+        and .metadata.labels["egress.fuzzypeanut.io/files-external-storage"] == "approved"
+        and ([.spec.volumes[] | select(.name == "application-inputs") | .secret | .items |= sort_by(.key)] == [{secretName: $scope, defaultMode: 288,
+             items: [{key: "egress.files-external-storage.json", path: "egress/files-external-storage.json"},
+                     {key: "egress.files-object-storage.json", path: "egress/files-object-storage.json"},
+                     {key: "secret.files-external-storage-credential", path: "secrets/files-external-storage-credential"},
+                     {key: "secret.files-storage-credential", path: "secrets/files-storage-credential"}]}])
         and ([.spec.containers[0].volumeMounts[] | select(.name == "application-inputs")] == [{name: "application-inputs", mountPath: "/run/fp/application", readOnly: true}])
         and .spec.automountServiceAccountToken == false' <<<"$spec" >/dev/null
     pass "K3s Pod received the application Secret read-only at /run/fp/application (mode 0440) and the approved egress profile label"

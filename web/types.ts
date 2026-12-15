@@ -14,6 +14,8 @@ export type Node = {
   id: string; parent: string | null; kind: Kind; name: string; revision: number; size: number; contentType: string
   createdAt: string; updatedAt: string; trashedAt: string | null; favorite: boolean; preview: 'image' | 'text' | 'pdf' | 'audio' | 'video' | null
   access: Access; shared: boolean
+  /** In an external folder (PRD 0048): stored on operator-approved external storage, with no trash. */
+  external?: boolean
   target?: {provider: string; organization: string; id: string; revision: number | null} | null
   source?: {provider: string; label: string} | null
   location?: string; checksum?: string | null; path?: Crumb[]; inShared?: boolean
@@ -35,3 +37,8 @@ export type Revision = {number: number; size: number; contentType: string; creat
 type ShareLabel = {displayName?: string; disambiguator?: string}
 export type Shares = {people: (ShareLabel & {actorId: string; role: 'viewer' | 'editor'})[]; groups: (ShareLabel & {groupId: string; role: 'viewer' | 'editor'})[]}
 export type Retention = {trashDays: number; keepRevisions: number; revisionDays: number | null}
+export type ExternalFolder = {
+  id: string; name: string; destination: string; available: boolean; quota: number; used: number; reserved: number; createdAt: string
+  people: {actorId: string; role: 'viewer' | 'editor'}[]; groups: {groupId: string; role: 'viewer' | 'editor'}[]
+}
+export type ExternalPage = {destinations: {id: string; name: string}[]; folders: ExternalFolder[]}

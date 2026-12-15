@@ -42,5 +42,20 @@ pub async fn current(app: &App, organization: &str, actor: uuid::Uuid, resource:
         WHERE g.organization=$1 AND n.owner<>$2 ORDER BY 1 LIMIT $3")
         .bind(organization).bind(actor).bind(MAX_GROUPS).fetch_all(&app.db).await?;
     if candidates.is_empty() { return Ok(Vec::new()) }
-    Ok(match check(app, organization, resource, proof, &candidates).await { Outcome::Matched(groups) => groups, _ => Vec::new() })
+    Ok(match check(app, organization, resource, proof, &candidates).await {
+        Outcome::Matched(groups) => groups,
+        // Members' shares name only groups the directory validated, but an administrator grants external folders
+        // (PRD 0048) by group ID. A group the operator did not admit must not cost the others their access, so each
+        // group is then checked alone.
+        Outcome::NotAdmitted => {
+            let mut matched = Vec::new();
+            for group in &candidates {
+                if let Outcome::Matched(groups) = check(app, organization, resource, proof, std::slice::from_ref(group)).await {
+                    matched.extend(groups);
+                }
+            }
+            matched
+        }
+        Outcome::Unavailable => Vec::new(),
+    })
 }

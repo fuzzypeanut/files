@@ -10,7 +10,7 @@ use std::{sync::Arc, time::Duration};
 use bytes::{Bytes, BytesMut};
 use futures::StreamExt;
 use uuid::Uuid;
-use crate::{App, transfer::verified};
+use crate::{App, store::Content, transfer::verified};
 
 /// Chunks per multipart part: 4 × 4,128,768 bytes, about 15.7 MiB.
 const PART_CHUNKS: i32 = 4;
@@ -30,32 +30,36 @@ pub fn spawn(app: Arc<App>) {
     });
 }
 
-/// One unit of work; `false` when there is nothing to do.
+/// One unit of work; `false` when there is nothing to do. Blobs on an external destination the operator withdrew
+/// (PRD 0048) are left alone until it returns.
 async fn step(app: &App) -> anyhow::Result<bool> {
+    let stores = app.stores();
     // Chunk objects of blobs that are now complete objects.
-    let stale: Option<(Uuid, String, i32)> = sqlx::query_as("SELECT id, organization, chunks FROM blob WHERE stale_chunks LIMIT 1")
-        .fetch_optional(&app.db).await?;
-    if let Some((blob, organization, chunks)) = stale {
-        remove_chunks(app, &organization, blob, chunks).await?;
+    let stale: Option<(Uuid, String, i32, Option<String>)> = sqlx::query_as("SELECT id, organization, chunks, store FROM blob
+        WHERE stale_chunks AND (store IS NULL OR store = ANY($1)) ORDER BY store IS NOT NULL LIMIT 1").bind(&stores).fetch_optional(&app.db).await?;
+    if let Some((blob, organization, chunks, store)) = stale {
+        remove_chunks(app, store.as_deref(), &organization, blob, chunks).await?;
         sqlx::query("UPDATE blob SET stale_chunks=false WHERE id=$1").bind(blob).execute(&app.db).await?;
         return Ok(true);
     }
     // Multipart uploads whose writer stopped (a restart or an error before the abort succeeded).
-    let abandoned: Option<(Uuid, String, String)> = sqlx::query_as("SELECT id, organization, multipart FROM blob
-        WHERE multipart IS NOT NULL AND multipart_at < clock_timestamp() - interval '10 minutes' LIMIT 1")
-        .fetch_optional(&app.db).await?;
-    if let Some((blob, organization, id)) = abandoned {
-        app.content.abort_object(&organization, blob, &id).await?;
+    let abandoned: Option<(Uuid, String, String, Option<String>)> = sqlx::query_as("SELECT id, organization, multipart, store FROM blob
+        WHERE multipart IS NOT NULL AND multipart_at < clock_timestamp() - interval '10 minutes' AND (store IS NULL OR store = ANY($1))
+        ORDER BY store IS NOT NULL LIMIT 1")
+        .bind(&stores).fetch_optional(&app.db).await?;
+    if let Some((blob, organization, id, store)) = abandoned {
+        app.store(store.as_deref()).map_err(|fault| anyhow::anyhow!(fault.1))?.abort_object(&organization, blob, &id).await?;
         sqlx::query("UPDATE blob SET multipart=NULL, multipart_at=NULL WHERE id=$1 AND multipart=$2").bind(blob).bind(&id)
             .execute(&app.db).await?;
         return Ok(true);
     }
-    let next: Option<(Uuid, String, i32)> = sqlx::query_as("SELECT id, organization, chunks FROM blob
+    let next: Option<(Uuid, String, i32, Option<String>)> = sqlx::query_as("SELECT id, organization, chunks, store FROM blob
         WHERE layout='chunks' AND state='ready' AND purpose='content' AND chunks > 0 AND multipart IS NULL
-            AND (consolidate_after IS NULL OR consolidate_after < clock_timestamp())
-        ORDER BY created_at LIMIT 1").fetch_optional(&app.db).await?;
-    let Some((blob, organization, chunks)) = next else { return Ok(false) };
-    if let Err(error) = consolidate(app, &organization, blob, chunks).await {
+            AND (consolidate_after IS NULL OR consolidate_after < clock_timestamp()) AND (store IS NULL OR store = ANY($1))
+        ORDER BY created_at LIMIT 1").bind(&stores).fetch_optional(&app.db).await?;
+    let Some((blob, organization, chunks, store)) = next else { return Ok(false) };
+    let content = app.store(store.as_deref()).map_err(|fault| anyhow::anyhow!(fault.1))?;
+    if let Err(error) = consolidate(app, content, &organization, blob, chunks).await {
         // Content that cannot be consolidated now (for example a chunk failing its check) stays readable as chunks
         // and is retried later without holding up other blobs.
         sqlx::query("UPDATE blob SET consolidate_after=clock_timestamp() + interval '1 hour' WHERE id=$1").bind(blob)
@@ -65,29 +69,29 @@ async fn step(app: &App) -> anyhow::Result<bool> {
     Ok(true)
 }
 
-async fn consolidate(app: &App, organization: &str, blob: Uuid, chunks: i32) -> anyhow::Result<()> {
+async fn consolidate(app: &App, content: &Content, organization: &str, blob: Uuid, chunks: i32) -> anyhow::Result<()> {
     if chunks == 1 {
         // A single chunk is already complete: verify it and copy it in place on the server.
         verified(app, organization, blob, 0).await.map_err(|fault| anyhow::anyhow!(fault.1))?;
-        app.content.promote(organization, blob).await?;
+        content.promote(organization, blob).await?;
     } else {
-        write_object(app, organization, blob, chunks).await?;
+        write_object(app, content, organization, blob, chunks).await?;
     }
     let switched = sqlx::query("UPDATE blob SET layout='object', stale_chunks=true, multipart=NULL, multipart_at=NULL
         WHERE id=$1 AND layout='chunks' AND state='ready'").bind(blob).execute(&app.db).await?.rows_affected();
     if switched == 0 {
         // Deleted while it was being written.
-        app.content.delete_object(organization, blob).await?;
+        content.delete_object(organization, blob).await?;
     }
     Ok(())
 }
 
-async fn write_object(app: &App, organization: &str, blob: Uuid, chunks: i32) -> anyhow::Result<()> {
-    let id = app.content.begin_object(organization, blob).await?;
+async fn write_object(app: &App, content: &Content, organization: &str, blob: Uuid, chunks: i32) -> anyhow::Result<()> {
+    let id = content.begin_object(organization, blob).await?;
     let recorded = sqlx::query("UPDATE blob SET multipart=$2, multipart_at=clock_timestamp() WHERE id=$1 AND multipart IS NULL")
         .bind(blob).bind(&id).execute(&app.db).await?.rows_affected();
     if recorded == 0 {
-        app.content.abort_object(organization, blob, &id).await?;
+        content.abort_object(organization, blob, &id).await?;
         anyhow::bail!("blob {blob} is already being consolidated");
     }
     let result = async {
@@ -99,18 +103,18 @@ async fn write_object(app: &App, organization: &str, blob: Uuid, chunks: i32) ->
                 for seq in first..(first + PART_CHUNKS).min(chunks) {
                     part.extend_from_slice(&verified(app, organization, blob, seq).await.map_err(|fault| anyhow::anyhow!(fault.1))?);
                 }
-                app.content.put_part(organization, blob, &id, index, Bytes::from(part)).await?
+                content.put_part(organization, blob, &id, index, Bytes::from(part)).await?
             };
             parts.push(part);
             sqlx::query("UPDATE blob SET multipart_at=clock_timestamp() WHERE id=$1 AND multipart=$2").bind(blob).bind(&id)
                 .execute(&app.db).await?;
         }
-        app.content.complete_object(organization, blob, &id, parts).await?;
+        content.complete_object(organization, blob, &id, parts).await?;
         anyhow::Ok(())
     }.await;
     if let Err(error) = result {
         // Leave the blob readable in its chunk layout; the abort is retried if it fails now.
-        if app.content.abort_object(organization, blob, &id).await.is_ok() {
+        if content.abort_object(organization, blob, &id).await.is_ok() {
             sqlx::query("UPDATE blob SET multipart=NULL, multipart_at=NULL WHERE id=$1 AND multipart=$2").bind(blob).bind(&id)
                 .execute(&app.db).await?;
         }
@@ -119,8 +123,9 @@ async fn write_object(app: &App, organization: &str, blob: Uuid, chunks: i32) ->
     Ok(())
 }
 
-pub async fn remove_chunks(app: &App, organization: &str, blob: Uuid, chunks: i32) -> anyhow::Result<()> {
-    let removed = futures::stream::iter(0..chunks).map(|seq| app.content.delete(organization, blob, seq))
+pub async fn remove_chunks(app: &App, store: Option<&str>, organization: &str, blob: Uuid, chunks: i32) -> anyhow::Result<()> {
+    let content = app.store(store).map_err(|fault| anyhow::anyhow!(fault.1))?;
+    let removed = futures::stream::iter(0..chunks).map(|seq| content.delete(organization, blob, seq))
         .buffer_unordered(8).collect::<Vec<_>>().await;
     removed.into_iter().collect::<Result<Vec<_>, _>>()?;
     Ok(())

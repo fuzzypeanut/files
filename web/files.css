@@ -267,3 +267,21 @@
 .files-device-facts { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: .35rem .75rem; }
 .files-device-facts dt { font-weight: 580; }
 .files-device-facts dd { margin: 0; overflow-wrap: anywhere; }
+
+/* External storage (PRD 0048 increment 2). */
+.files-external { margin-block: 1.25rem .5rem; }
+.files-external h3 { font-size: 1rem; margin: 0 0 .4rem; }
+.files-external-create { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 2fr) minmax(0, 1fr) auto; gap: .5rem; align-items: end; margin-bottom: .75rem; }
+.files-external-create .files-field, .files-external-row .files-field { margin: 0; }
+.files-external-list { list-style: none; margin: 0; padding: 0; display: grid; gap: .75rem; }
+.files-external-list > li { border: 1px solid var(--divider); border-radius: .5rem; padding: .6rem .75rem; display: grid; gap: .5rem; }
+.files-external-list header { display: flex; flex-wrap: wrap; gap: .25rem 1rem; align-items: baseline; }
+.files-external-list header span { color: var(--muted); font-size: .9rem; }
+.files-external-row { display: flex; flex-wrap: wrap; gap: .4rem; align-items: end; }
+.files-external-row input { width: 7rem; }
+.files-external-row input:not([type=number]) { width: auto; flex: 1 1 14rem; }
+.files-external-access { list-style: none; margin: 0; padding: 0; display: grid; gap: .25rem; font-size: .9rem; }
+.files-external-access code { overflow-wrap: anywhere; font-size: .8rem; }
+.files-external-list > li > .danger { justify-self: start; }
+.files-external-mark { margin-inline-start: .3rem; vertical-align: -2px; color: var(--muted); }
+@media (max-width: 47rem) { .files-external-create { grid-template-columns: minmax(0, 1fr); } }
