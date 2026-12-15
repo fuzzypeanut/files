@@ -18,7 +18,7 @@ sys.path.insert(0, "/tests")
 import files  # noqa: E402
 
 ROUTE = "/api/v1/plugins/org.fuzzypeanut.files"
-SHELL_CSP = "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
+SHELL_CSP = "default-src 'self'; media-src 'self' blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
 DIST = Path("/dist")
 DESIGN = Path("/design-system/src")
 HERE = Path(__file__).parent

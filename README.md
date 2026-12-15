@@ -10,7 +10,7 @@ Native FuzzyPeanut file management ([PRD](../../prds/Done/0013-files-native.md))
 - Verified downloads; large files save straight to disk where the browser supports it.
 - New folder, rename, move, copy, trash, restore, delete forever and empty trash, individually and in bulk.
 - Favorites, Recent, name search and properties (including the content checksum).
-- Safe previews: images painted to a canvas and UTF-8 text shown as text. Other types download.
+- Safe previews: images painted to a canvas, UTF-8 text shown as text, PDF pages rendered to a canvas by pdf.js on the main thread, and audio and video up to 25 MiB played from a revoked-on-close blob URL of the verified chunks. Other types download.
 - Per-member quota, with responsive light and dark layouts.
 
 ## Increment 2
@@ -44,5 +44,4 @@ Without both inputs Files does not start. Readiness requires both the database a
 - Quota administration in the browser. It needs a separately permissioned route or an administrative capability, which is a platform contract change.
 - Cross-application capabilities (Increment 3; [proposed contracts](../../prds/Done/files-capabilities.md)).
 - WebDAV, sync and external providers (Increment 4).
-- Audio, video and PDF preview: the Shell CSP blocks them.
 - Local filesystem storage: this needs a provisioned writable storage location, a deployment contract not yet defined.
