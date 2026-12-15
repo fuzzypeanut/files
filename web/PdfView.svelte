@@ -20,9 +20,12 @@
     rendering?.cancel()
     const current = await pdf.getPage(number)
     const natural = current.getViewport({scale: 1})
-    const width = Math.max(200, (frame?.clientWidth ?? 800) - 32)
+    // Fit the whole page in the preview, below the page controls, so they stay in view.
+    const body = frame?.parentElement
+    const width = Math.max(200, (body?.clientWidth ?? 800) - 32)
+    const height = Math.max(200, (body?.clientHeight ?? 600) - 32 - (frame?.querySelector('nav')?.offsetHeight ?? 40) - 10)
     const ratio = window.devicePixelRatio || 1
-    const viewport = current.getViewport({scale: Math.min(4, width / natural.width) * ratio})
+    const viewport = current.getViewport({scale: Math.min(4, width / natural.width, height / natural.height) * ratio})
     canvas.width = Math.floor(viewport.width)
     canvas.height = Math.floor(viewport.height)
     canvas.style.width = `${Math.floor(viewport.width / ratio)}px`

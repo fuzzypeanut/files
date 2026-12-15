@@ -237,7 +237,7 @@
 .files-office-actions { display: flex; gap: .25rem; }
 
 /* PDF preview (PRD 0047 R4): pages painted to a canvas. */
-.files-preview-pdf { display: grid; justify-items: center; align-content: start; gap: .6rem; width: 100%; min-height: 100%; }
+.files-preview-pdf { display: grid; justify-items: center; align-content: start; align-self: start; gap: .6rem; width: 100%; }
 .files-preview-pages { display: flex; align-items: center; gap: .5rem; color: var(--muted); font-size: .9rem; }
 .files-preview-pdf canvas { background: #fff; height: auto; max-height: none; }
 .files-preview-audio { width: min(100%, 32rem); align-self: center; }
