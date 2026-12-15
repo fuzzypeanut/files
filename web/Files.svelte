@@ -9,6 +9,7 @@
   import Preview from './Preview.svelte'
   import SettingsDialog from './Settings.svelte'
   import AdminDialog from './Admin.svelte'
+  import Devices from './Devices.svelte'
   import Share from './Share.svelte'
   import Thumb from './Thumb.svelte'
   import Versions from './Versions.svelte'
@@ -553,6 +554,7 @@
       {/each}
     </nav>
     <button type="button" class="files-settings-button" onclick={() => show('settings', [])}><Gear size={17}/> Settings</button>
+    <Devices {context}/>
     {#if administrator}
       <button type="button" class="files-settings-button files-admin-button" onclick={() => show('admin', [])}><HardDrive size={17}/> Storage administration</button>
     {/if}

@@ -302,17 +302,23 @@ pub async fn create_folder(State(app): State<Arc<App>>, headers: HeaderMap, byte
     let who = actor(&app, &headers).await?;
     let request: NewFolder = body(&headers, &bytes)?;
     let parent = destination(&request.parent)?;
-    let name = valid_name(&request.name)?;
+    let (node, level) = create_folder_as(&app, &who, parent, &request.name).await?;
+    created(node.json(level))
+}
+
+/// Create a folder in PARENT: the web application and WebDAV MKCOL.
+pub async fn create_folder_as(app: &App, who: &Actor, parent: Option<Uuid>, name: &str) -> Result<(Node, Level), Fault> {
+    let name = valid_name(name)?;
     let mut tx = app.db.begin().await?;
-    let owner = writable_folder(&mut tx, &who, parent).await?;
+    let owner = writable_folder(&mut tx, who, parent).await?;
     free_name(&mut tx, &who.organization, owner, parent, &name, false).await?;
     let id = Uuid::new_v4();
     sqlx::query("INSERT INTO node (organization,owner,id,parent,kind,name,name_key) VALUES ($1,$2,$3,$4,'folder',$5,$6)")
         .bind(&who.organization).bind(owner).bind(id).bind(parent).bind(&name).bind(key(&name)).execute(&mut *tx).await?;
-    let (node, level) = access(&mut tx, &who, id).await?;
+    let (node, level) = access(&mut tx, who, id).await?;
     tx.commit().await?;
-    audit(&app.db, &who, "folder.create", Some(id), "success").await?;
-    created(node.json(level))
+    audit(&app.db, who, "folder.create", Some(id), "success").await?;
+    Ok((node, level))
 }
 
 /// Whether `destination` is `id` or lies inside it.
@@ -324,7 +330,7 @@ async fn inside(conn: &mut PgConnection, id: Uuid, destination: Option<Uuid>) ->
 }
 
 /// Rename or move a node the member may change. Moves stay inside one owner's space.
-async fn relocate(tx: &mut Transaction<'_, Postgres>, who: &Actor, node: &Node, parent: Option<Uuid>, name: &str) -> Result<(), Fault> {
+pub(crate) async fn relocate(tx: &mut Transaction<'_, Postgres>, who: &Actor, node: &Node, parent: Option<Uuid>, name: &str) -> Result<(), Fault> {
     if node.trashed_at.is_some() { return Err(MISSING) }
     if parent != node.parent {
         if !can_detach(tx, who, node).await? { return Err(FORBIDDEN) }
@@ -404,28 +410,35 @@ pub async fn copy_nodes(State(app): State<Arc<App>>, headers: HeaderMap, bytes: 
     let request: Batch = body(&headers, &bytes)?;
     batch(&request.ids)?;
     let parent = destination(request.parent.as_deref().ok_or(INVALID)?)?;
+    let top = copy_as(&app, &who, &request.ids, parent, None).await?;
+    ok(json!({"copied": top}))
+}
+
+/// Copy IDS into PARENT; returns the new top-level items. A top-level copy is numbered when its name is taken, or,
+/// with NAME (WebDAV COPY of one item), takes exactly that name and fails with `NAME_TAKEN` when it is taken.
+pub async fn copy_as(app: &App, who: &Actor, ids: &[Uuid], parent: Option<Uuid>, name: Option<&str>) -> Result<Vec<Uuid>, Fault> {
     let owner = {
         let mut conn = app.db.acquire().await?;
-        for id in &request.ids {
-            let (node, _) = access(&mut conn, &who, *id).await?;
+        for id in ids {
+            let (node, _) = access(&mut conn, who, *id).await?;
             if node.trashed_at.is_some() { return Err(MISSING) }
             if node.kind == "folder" && inside(&mut conn, node.id, parent).await? {
                 return Err(Fault(StatusCode::BAD_REQUEST, "INVALID_MOVE", "A folder cannot be copied into itself."));
             }
         }
-        writable_folder(&mut conn, &who, parent).await?
+        writable_folder(&mut conn, who, parent).await?
     };
     let rows: Vec<CopyRow> = sqlx::query_as("WITH RECURSIVE tree(id, depth) AS (
             SELECT id, 0 FROM node WHERE organization=$1 AND id = ANY($2) AND trashed_at IS NULL
             UNION ALL SELECT n.id, tree.depth + 1 FROM node n JOIN tree ON n.parent = tree.id WHERE n.trashed_at IS NULL AND tree.depth < 256)
         SELECT n.id, n.parent, n.kind, n.name, n.blob, n.size, n.content_type, t.depth,
             n.target_provider, n.target_id, n.target_revision, n.source_provider, n.source_label FROM tree t JOIN node n ON n.id = t.id ORDER BY t.depth, n.id")
-        .bind(&who.organization).bind(&request.ids).fetch_all(&app.db).await?;
+        .bind(&who.organization).bind(ids).fetch_all(&app.db).await?;
     if rows.len() as i64 > MAX_COPY_NODES {
         return Err(Fault(StatusCode::BAD_REQUEST, "COPY_TOO_LARGE", "Copy at most 2,000 items at a time."));
     }
     let total: i64 = rows.iter().map(|r| r.5).sum();
-    crate::transfer::reserve(&app, &who.organization, owner, total).await?;
+    crate::transfer::reserve(app, &who.organization, owner, total).await?;
     let mut copies = std::collections::HashMap::new();
     let result: Result<(), Fault> = async {
         for row in rows.iter().filter(|r| r.4.is_some()) {
@@ -434,7 +447,7 @@ pub async fn copy_nodes(State(app): State<Arc<App>>, headers: HeaderMap, bytes: 
             sqlx::query_scalar::<_, Uuid>("INSERT INTO blob (id,organization,owner,size,chunk_size,chunks,checksum,state)
                 SELECT $2,organization,$3,size,chunk_size,chunks,checksum,'uploading' FROM blob WHERE id=$1 AND state='ready' RETURNING id")
                 .bind(source).bind(target).bind(owner).fetch_optional(&app.db).await?.ok_or(MISSING)?;
-            let layout = crate::transfer::copy_content(&app, &who.organization, source, target).await?;
+            let layout = crate::transfer::copy_content(app, &who.organization, source, target).await?;
             sqlx::query("UPDATE blob SET layout=$2 WHERE id=$1").bind(target).bind(layout).execute(&app.db).await?;
             sqlx::query("INSERT INTO chunk (blob,seq,size,sha256) SELECT $2,seq,size,sha256 FROM chunk WHERE blob=$1")
                 .bind(source).bind(target).execute(&app.db).await?;
@@ -443,17 +456,19 @@ pub async fn copy_nodes(State(app): State<Arc<App>>, headers: HeaderMap, bytes: 
         Ok(())
     }.await;
     if let Err(error) = result {
-        crate::transfer::release(&app, &who.organization, owner, total).await?;
+        crate::transfer::release(app, &who.organization, owner, total).await?;
         return Err(error);
     }
     let mut tx = app.db.begin().await?;
-    writable_folder(&mut tx, &who, parent).await?;
+    writable_folder(&mut tx, who, parent).await?;
     let mut mapped = std::collections::HashMap::new();
     let mut top = Vec::new();
     for row in &rows {
         let id = Uuid::new_v4();
         let (target_parent, name) = if row.7 == 0 {
-            (parent, free_name(&mut tx, &who.organization, owner, parent, &row.3, true).await?)
+            let numbered = free_name(&mut tx, &who.organization, owner, parent, name.unwrap_or(row.3.as_str()), name.is_none()).await;
+            if numbered.is_err() { crate::transfer::release(app, &who.organization, owner, total).await?; }
+            (parent, numbered?)
         } else {
             (Some(*mapped.get(&row.1.unwrap_or_default()).ok_or(MISSING)?), row.3.clone())
         };
@@ -473,8 +488,8 @@ pub async fn copy_nodes(State(app): State<Arc<App>>, headers: HeaderMap, bytes: 
     sqlx::query("UPDATE usage SET reserved=greatest(reserved-$3,0) WHERE organization=$1 AND owner=$2")
         .bind(&who.organization).bind(owner).bind(total).execute(&mut *tx).await?;
     tx.commit().await?;
-    audit(&app.db, &who, "node.copy", None, &rows.len().to_string()).await?;
-    ok(json!({"copied": top}))
+    audit(&app.db, who, "node.copy", None, &rows.len().to_string()).await?;
+    Ok(top)
 }
 
 #[derive(Deserialize)]
@@ -487,18 +502,22 @@ pub async fn trash(State(app): State<Arc<App>>, headers: HeaderMap, bytes: Bytes
     let request: Ids = body(&headers, &bytes)?;
     batch(&request.ids)?;
     let mut tx = app.db.begin().await?;
-    for id in &request.ids {
-        let (node, _) = access(&mut tx, &who, *id).await?;
-        if node.trashed_at.is_some() { return Err(MISSING) }
-        if !can_detach(&mut tx, &who, &node).await? { return Err(FORBIDDEN) }
-        sqlx::query("WITH RECURSIVE tree(id, depth) AS (SELECT $1::uuid, 0 UNION ALL
-                SELECT n.id, tree.depth + 1 FROM node n JOIN tree ON n.parent = tree.id WHERE n.trashed_at IS NULL AND tree.depth < 256)
-            UPDATE node SET trashed_at=clock_timestamp(), trash_root=$1 WHERE id IN (SELECT id FROM tree)")
-            .bind(node.id).execute(&mut *tx).await?;
-    }
+    for id in &request.ids { trash_one(&mut tx, &who, *id).await?; }
     tx.commit().await?;
     audit(&app.db, &who, "node.trash", None, &request.ids.len().to_string()).await?;
     ok(json!({"trashed": request.ids}))
+}
+
+/// Move one item and its contents to its owner's trash as a single trash entry (the web application and WebDAV).
+pub(crate) async fn trash_one(tx: &mut PgConnection, who: &Actor, id: Uuid) -> Result<(), Fault> {
+    let (node, _) = access(tx, who, id).await?;
+    if node.trashed_at.is_some() { return Err(MISSING) }
+    if !can_detach(tx, who, &node).await? { return Err(FORBIDDEN) }
+    sqlx::query("WITH RECURSIVE tree(id, depth) AS (SELECT $1::uuid, 0 UNION ALL
+            SELECT n.id, tree.depth + 1 FROM node n JOIN tree ON n.parent = tree.id WHERE n.trashed_at IS NULL AND tree.depth < 256)
+        UPDATE node SET trashed_at=clock_timestamp(), trash_root=$1 WHERE id IN (SELECT id FROM tree)")
+        .bind(node.id).execute(&mut *tx).await?;
+    Ok(())
 }
 
 async fn owned(conn: &mut PgConnection, who: &Actor, id: Uuid) -> Result<Node, Fault> {

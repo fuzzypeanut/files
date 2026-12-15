@@ -137,6 +137,9 @@ quota set org-first bffffa2f-48e8-4113-9d7c-d0c24c34b64e default >/dev/null
 run_phase quota_default
 # PRD 0047 R1: browser quota administration on the separately permissioned administration route.
 run_phase administration
+# PRD 0048: WebDAV for connected devices, with quota refusal.
+run_phase webdav
+run_phase webdav_quota
 run_phase archives
 # Restart recovery: an interrupted upload resumes, and the startup sweep removes unreferenced objects.
 run_phase interrupted
@@ -161,6 +164,7 @@ run_phase recovered
 run_authority install-policy files-test org-first 2 /fixture/policy-org-first-revoked
 run_phase withdrawn
 run_phase administration_withdrawn
+run_phase webdav_withdrawn
 if echo "DELETE FROM files_audit;" | as_runtime >/dev/null 2>&1; then echo "FAIL runtime role deleted audit records"; exit 1; fi
 if echo "SELECT 1;" | as_runtime fp_authorization >/dev/null 2>&1; then echo "FAIL runtime role reached another service database"; exit 1; fi
 [ "$(as_owner <<'SQL'

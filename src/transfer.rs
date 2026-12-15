@@ -80,7 +80,7 @@ const UPLOAD: &str = "id, owner, parent, replace, name, size, blob, received, co
 
 async fn upload(tx: &mut sqlx::PgConnection, who: &Actor, id: Uuid) -> Result<Upload, Fault> {
     sqlx::query_as(&format!("SELECT {UPLOAD} FROM upload
-        WHERE id=$1 AND organization=$2 AND actor=$3 AND expires_at > clock_timestamp() FOR UPDATE"))
+        WHERE id=$1 AND organization=$2 AND actor=$3 AND origin='browser' AND expires_at > clock_timestamp() FOR UPDATE"))
         .bind(id).bind(&who.organization).bind(who.id).fetch_optional(&mut *tx).await?.ok_or(MISSING)
 }
 
@@ -88,7 +88,7 @@ async fn upload(tx: &mut sqlx::PgConnection, who: &Actor, id: Uuid) -> Result<Up
 pub async fn uploads(State(app): State<Arc<App>>, headers: HeaderMap) -> Reply {
     let who = actor(&app, &headers).await?;
     let rows: Vec<Upload> = sqlx::query_as(&format!("SELECT {UPLOAD} FROM upload
-        WHERE organization=$1 AND actor=$2 AND expires_at > clock_timestamp() ORDER BY created_at"))
+        WHERE organization=$1 AND actor=$2 AND origin='browser' AND expires_at > clock_timestamp() ORDER BY created_at"))
         .bind(&who.organization).bind(who.id).fetch_all(&app.db).await?;
     ok(json!({"items": rows.iter().map(Upload::json).collect::<Vec<_>>()}))
 }
@@ -226,6 +226,16 @@ pub async fn complete(State(app): State<Arc<App>>, headers: HeaderMap, Query(tar
         Err(error) => return Err(error),
     };
     if row.received != row.size { return Err(Fault(StatusCode::CONFLICT, "UPLOAD_INCOMPLETE", "The upload has not finished.")) }
+    let id = finish(&mut tx, &who, &row).await?;
+    let (node, level) = nodes::access(&mut tx, &who, id).await?;
+    tx.commit().await?;
+    if nodes::touch(&app.db, &who, id).await.is_err() { eprintln!("files: recent-files update skipped for {id}") }
+    created(node.json(level))
+}
+
+/// Commit a fully received upload, locked by the caller's transaction: the new file or revision, the released
+/// reservation, the completion record and the audit record. The browser's completion and WebDAV PUT share it.
+async fn finish(tx: &mut sqlx::PgConnection, who: &Actor, row: &Upload) -> Result<Uuid, Fault> {
     let digests: Vec<Vec<u8>> = sqlx::query_scalar("SELECT sha256 FROM chunk WHERE blob=$1 ORDER BY seq").bind(row.blob).fetch_all(&mut *tx).await?;
     if digests.len() as i64 != chunk_count(row.size) { return Err(crate::UNAVAILABLE) }
     let checksum = digests.iter().fold(Sha256::new(), |mut hash, digest| { hash.update(digest); hash }).finalize().to_vec();
@@ -234,14 +244,14 @@ pub async fn complete(State(app): State<Arc<App>>, headers: HeaderMap, Query(tar
     let id = match row.replace {
         Some(id) => {
             // Access is checked again at commit: a withdrawn editor cannot finish a new revision.
-            let (node, level) = nodes::access(&mut tx, &who, id).await?;
+            let (node, level) = nodes::access(&mut *tx, who, id).await?;
             if level < nodes::Level::Editor || node.trashed_at.is_some() { return Err(MISSING) }
-            nodes::add_revision(&mut tx, id, row.blob, row.size, &content_type, who.id).await?;
+            nodes::add_revision(&mut *tx, id, row.blob, row.size, &content_type, who.id).await?;
             id
         }
         None => {
-            if nodes::writable_folder(&mut tx, &who, row.parent).await? != row.owner { return Err(MISSING) }
-            let name = nodes::free_name(&mut tx, &who.organization, row.owner, row.parent, &row.name, true).await?;
+            if nodes::writable_folder(&mut *tx, who, row.parent).await? != row.owner { return Err(MISSING) }
+            let name = nodes::free_name(&mut *tx, &who.organization, row.owner, row.parent, &row.name, true).await?;
             let id = Uuid::new_v4();
             sqlx::query("INSERT INTO node (organization,owner,id,parent,kind,name,name_key,blob,size,content_type,source_provider,source_label)
                 VALUES ($1,$2,$3,$4,'file',$5,$6,$7,$8,$9,$10,$11)")
@@ -258,13 +268,10 @@ pub async fn complete(State(app): State<Arc<App>>, headers: HeaderMap, Query(tar
         .bind(row.id).bind(&who.organization).bind(who.id).bind(id).bind(row.blob).bind(row.size)
         .execute(&mut *tx).await?;
     sqlx::query("DELETE FROM upload WHERE id=$1").bind(row.id).execute(&mut *tx).await?;
-    let (node, level) = nodes::access(&mut tx, &who, id).await?;
     // Audit inside the transaction: once the file is committed the response must report success, or a client such
     // as Mail would discard and retry a save that already happened. Recent-files bookkeeping is best effort.
-    audit(&mut *tx, &who, if row.replace.is_some() { "file.revise" } else { "file.upload" }, Some(id), "success").await?;
-    tx.commit().await?;
-    if nodes::touch(&app.db, &who, id).await.is_err() { eprintln!("files: recent-files update skipped for {id}") }
-    created(node.json(level))
+    audit(&mut *tx, who, if row.replace.is_some() { "file.revise" } else { "file.upload" }, Some(id), "success").await?;
+    Ok(id)
 }
 
 pub async fn cancel(State(app): State<Arc<App>>, headers: HeaderMap, Query(target): Query<Target>) -> Reply {
@@ -380,12 +387,17 @@ pub struct Download { id: Uuid, revision: Option<i32> }
 /// Stream a file's content chunk by chunk, verifying each chunk, with single-range support.
 pub async fn download(State(app): State<Arc<App>>, headers: HeaderMap, Query(target): Query<Download>) -> Reply {
     let who = actor(&app, &headers).await?;
-    let (node, blob, size, _, checksum) = readable(&app, &who, target.id, target.revision).await?;
-    let requested = range(crate::single(&headers, "range"), size)
+    content(app, &who, target.id, target.revision, crate::single(&headers, "range")).await
+}
+
+/// A readable file's content: the web application's download and WebDAV GET.
+pub async fn content(app: Arc<App>, who: &Actor, id: Uuid, revision: Option<i32>, range_header: Option<&str>) -> Reply {
+    let (node, blob, size, _, checksum) = readable(&app, who, id, revision).await?;
+    let requested = range(range_header, size)
         .map_err(|_| Fault(StatusCode::RANGE_NOT_SATISFIABLE, "RANGE_NOT_SATISFIABLE", "The requested range is not available."))?;
     let (start, end) = requested.unwrap_or((0, size - 1));
-    nodes::touch(&app.db, &who, node.id).await?;
-    audit(&app.db, &who, "file.download", Some(node.id), "success").await?;
+    nodes::touch(&app.db, who, node.id).await?;
+    audit(&app.db, who, "file.download", Some(node.id), "success").await?;
     let organization = who.organization.clone();
     let chunk = CHUNK as i64;
     let first = if size == 0 { 0 } else { (start / chunk) as i32 };
@@ -414,6 +426,122 @@ pub async fn download(State(app): State<Arc<App>>, headers: HeaderMap, Query(tar
         response = response.status(StatusCode::PARTIAL_CONTENT).header(header::CONTENT_RANGE, format!("bytes {start}-{end}/{size}"));
     }
     Ok(response.body(Body::from_stream(stream)).map_err(|_| crate::UNAVAILABLE)?.into_response())
+}
+
+const TOO_LARGE: Fault = Fault(StatusCode::PAYLOAD_TOO_LARGE, "TOO_LARGE", "This file is larger than Files allows.");
+pub const ABORTED: Fault = Fault(StatusCode::BAD_REQUEST, "UPLOAD_ABORTED", "The upload ended before its content arrived.");
+
+/// A WebDAV upload in progress. Unless it commits, dropping it (an error, or the client going away) removes the
+/// upload, releases its reservation and queues its stored chunks for removal.
+struct Pending { app: Arc<App>, upload: Uuid, committed: bool }
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        if self.committed { return }
+        let (app, upload) = (self.app.clone(), self.upload);
+        tokio::spawn(async move {
+            let ended = sqlx::query("WITH ended AS (DELETE FROM upload WHERE id=$1 RETURNING organization, owner, blob, size),
+                    queued AS (UPDATE blob SET state='deleting' WHERE id IN (SELECT blob FROM ended))
+                UPDATE usage u SET reserved=greatest(u.reserved-e.size,0) FROM ended e WHERE u.organization=e.organization AND u.owner=e.owner")
+                .bind(upload).execute(&app.db).await;
+            // The reconciler removes an upload left behind here once it expires.
+            if ended.is_err() { eprintln!("files: an abandoned WebDAV upload is left to expire") }
+        });
+    }
+}
+
+/// Receive a WebDAV PUT body (PRD 0048) as a new file named NAME in PARENT, or as the next revision of REPLACE.
+/// The body is cut into the same verified chunks as browser uploads; quota is reserved chunk by chunk, so content
+/// over the quota is refused before it is stored. A declared length is checked against the quota first.
+pub async fn receive<S, E>(app: Arc<App>, who: &Actor, parent: Option<Uuid>, replace: Option<Uuid>, name: &str,
+    declared: Option<i64>, mut body: S) -> Result<Uuid, Fault>
+where S: futures::Stream<Item = Result<Bytes, E>> + Unpin
+{
+    let owner = {
+        let mut conn = app.db.acquire().await?;
+        let active: i64 = sqlx::query_scalar("SELECT count(*) FROM upload WHERE organization=$1 AND actor=$2")
+            .bind(&who.organization).bind(who.id).fetch_one(&mut *conn).await?;
+        if active >= MAX_ACTIVE_UPLOADS { return Err(Fault(StatusCode::SERVICE_UNAVAILABLE, "TOO_MANY_UPLOADS", "Finish some uploads first.")) }
+        let owner = match replace {
+            Some(id) => {
+                let (node, level) = nodes::access(&mut conn, who, id).await?;
+                if node.kind != "file" || node.trashed_at.is_some() { return Err(MISSING) }
+                if level < nodes::Level::Editor { return Err(Fault(StatusCode::FORBIDDEN, "PERMISSION_DENIED", "You do not have permission to change this item.")) }
+                node.owner
+            }
+            None => nodes::writable_folder(&mut conn, who, parent).await?,
+        };
+        if let Some(size) = declared {
+            if !(0..=MAX_FILE).contains(&size) { return Err(TOO_LARGE) }
+            let (used, reserved, quota) = standing(&mut conn, &who.organization, owner, app.quota).await?;
+            if used.saturating_add(reserved).saturating_add(size) > quota { return Err(QUOTA) }
+        }
+        owner
+    };
+    let (id, blob) = (Uuid::new_v4(), Uuid::new_v4());
+    let mut tx = app.db.begin().await?;
+    sqlx::query("INSERT INTO blob (id,organization,owner,size,chunk_size,chunks,state) VALUES ($1,$2,$3,0,$4,0,'uploading')")
+        .bind(blob).bind(&who.organization).bind(owner).bind(CHUNK as i32).execute(&mut *tx).await?;
+    sqlx::query("INSERT INTO upload (id,organization,actor,owner,parent,replace,name,size,blob,expires_at,origin)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,0,$8,clock_timestamp()+interval '1 hour','webdav')")
+        .bind(id).bind(&who.organization).bind(who.id).bind(owner).bind(parent).bind(replace).bind(name).bind(blob)
+        .execute(&mut *tx).await?;
+    tx.commit().await?;
+    let mut pending = Pending { app: app.clone(), upload: id, committed: false };
+    let mut buffer = bytes::BytesMut::new();
+    let (mut seq, mut total) = (0i32, 0i64);
+    loop {
+        let end = match body.next().await {
+            Some(Ok(data)) => { buffer.extend_from_slice(&data); false }
+            Some(Err(_)) => return Err(ABORTED),
+            None => true,
+        };
+        while buffer.len() >= CHUNK || (end && !buffer.is_empty()) {
+            let data = buffer.split_to(buffer.len().min(CHUNK)).freeze();
+            total += data.len() as i64;
+            if total > MAX_FILE { return Err(TOO_LARGE) }
+            store(&app, who, id, blob, owner, seq, data, name).await?;
+            seq += 1;
+        }
+        if end { break }
+    }
+    if declared.is_some_and(|size| size != total) { return Err(ABORTED) }
+    let mut tx = app.db.begin().await?;
+    let row: Upload = sqlx::query_as(&format!("SELECT {UPLOAD} FROM upload WHERE id=$1 FOR UPDATE"))
+        .bind(id).fetch_optional(&mut *tx).await?.ok_or(MISSING)?;
+    let node = finish(&mut tx, who, &row).await?;
+    tx.commit().await?;
+    pending.committed = true;
+    if nodes::touch(&app.db, who, node).await.is_err() { eprintln!("files: recent-files update skipped for {node}") }
+    Ok(node)
+}
+
+/// Reserve quota for one chunk of a WebDAV upload, store it and record its digest.
+#[allow(clippy::too_many_arguments)]
+async fn store(app: &App, who: &Actor, upload: Uuid, blob: Uuid, owner: Uuid, seq: i32, data: Bytes, name: &str) -> Result<(), Fault> {
+    let length = data.len() as i64;
+    let digest = Sha256::digest(&data).to_vec();
+    let sniffed = (seq == 0).then(|| sniff(&data[..data.len().min(8192)], name));
+    let mut tx = app.db.begin().await?;
+    sqlx::query("INSERT INTO usage (organization,owner) VALUES ($1,$2) ON CONFLICT DO NOTHING")
+        .bind(&who.organization).bind(owner).execute(&mut *tx).await?;
+    sqlx::query("SELECT 1 FROM usage WHERE organization=$1 AND owner=$2 FOR UPDATE").bind(&who.organization).bind(owner).execute(&mut *tx).await?;
+    let (used, reserved, quota) = standing(&mut tx, &who.organization, owner, app.quota).await?;
+    if used.saturating_add(reserved).saturating_add(length) > quota { return Err(QUOTA) }
+    sqlx::query("UPDATE usage SET reserved=reserved+$3 WHERE organization=$1 AND owner=$2")
+        .bind(&who.organization).bind(owner).bind(length).execute(&mut *tx).await?;
+    // The upload's size is what it holds reserved; the blob counts the chunks to remove if it is abandoned.
+    let updated = sqlx::query("UPDATE upload SET size=size+$2, received=received+$2, content_type=coalesce($3,content_type),
+            expires_at=clock_timestamp()+interval '1 hour' WHERE id=$1")
+        .bind(upload).bind(length).bind(sniffed).execute(&mut *tx).await?;
+    if updated.rows_affected() != 1 { return Err(MISSING) }
+    sqlx::query("UPDATE blob SET size=size+$2, chunks=chunks+1 WHERE id=$1").bind(blob).bind(length).execute(&mut *tx).await?;
+    tx.commit().await?;
+    let _permit = app.transfers.acquire().await.map_err(|_| crate::UNAVAILABLE)?;
+    app.content.put(&who.organization, blob, seq, data).await?;
+    sqlx::query("INSERT INTO chunk (blob,seq,size,sha256) VALUES ($1,$2,$3,$4)").bind(blob).bind(seq).bind(length as i32).bind(&digest)
+        .execute(&app.db).await?;
+    Ok(())
 }
 
 #[cfg(test)]

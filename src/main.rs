@@ -1,6 +1,7 @@
 mod admin;
 mod archive;
 mod consolidate;
+mod dav;
 mod groups;
 mod sharing_directory;
 mod nodes;
@@ -12,7 +13,7 @@ mod worker;
 use std::{fs, net::SocketAddr, path::Path, sync::Arc};
 use anyhow::{Context, Result, ensure};
 use axum::{Json, Router, extract::{DefaultBodyLimit, State}, http::{HeaderMap, StatusCode, header},
-    response::{IntoResponse, Response}, routing::{get, post, put}};
+    response::{IntoResponse, Response}, routing::{any, get, post, put}};
 use axum_server::tls_rustls::RustlsConfig;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use fuzzypeanut_sdk::{Client, ResourceReference};
@@ -51,7 +52,14 @@ pub struct App {
 }
 
 #[derive(Deserialize)]
-struct Claims { sub: Uuid, organization_id: String }
+struct Claims {
+    sub: Uuid,
+    organization_id: String,
+    /// Set by Identity on a connected device's proof (contracts/capabilities/dav-v1.md).
+    device_protocol: Option<String>,
+    #[serde(default)]
+    device_books: Vec<String>,
+}
 
 /// The verified canonical member of a request.
 pub struct Actor {
@@ -154,6 +162,8 @@ async fn decide(app: &App, action: &str, resource: &ResourceReference, token: &s
 /// Every operation verifies the delegated proof with the Authorization authority.
 pub async fn actor(app: &App, headers: &HeaderMap) -> Result<Actor, Fault> {
     let (token, claims) = delegation(headers)?;
+    // Connected devices reach Files only through WebDAV (`device`), never the JSON API.
+    if claims.device_protocol.is_some() { return Err(UNAUTHORIZED) }
     decide(app, ACTION, &route_resource(&claims.organization_id), token).await?;
     let groups = groups::current(app, &claims.organization_id, claims.sub, &route_resource(&claims.organization_id), token).await?;
     Ok(Actor { organization: claims.organization_id, id: claims.sub, groups })
@@ -164,7 +174,18 @@ pub async fn actor(app: &App, headers: &HeaderMap) -> Result<Actor, Fault> {
 /// them through the workspace route (an installation that did not approve the administrative permission).
 pub async fn administrator(app: &App, headers: &HeaderMap) -> Result<Actor, Fault> {
     let (token, claims) = delegation(headers)?;
+    if claims.device_protocol.is_some() { return Err(UNAUTHORIZED) }
     decide(app, ADMIN_ACTION, &admin_resource(&claims.organization_id), token).await?;
+    Ok(Actor { organization: claims.organization_id, id: claims.sub, groups: Vec::new() })
+}
+
+/// A connected device's WebDAV proof (PRD 0048): Identity bound it to this application's route, protocol `webdav` and
+/// the one scope `personal`, the member's own files. Authorization verifies it like any delegation. Group grants are
+/// not consulted, because WebDAV exposes only the member's own files.
+pub async fn device(app: &App, headers: &HeaderMap) -> Result<Actor, Fault> {
+    let (token, claims) = delegation(headers)?;
+    if claims.device_protocol.as_deref() != Some("webdav") || claims.device_books != ["personal"] { return Err(UNAUTHORIZED) }
+    decide(app, ACTION, &route_resource(&claims.organization_id), token).await?;
     Ok(Actor { organization: claims.organization_id, id: claims.sub, groups: Vec::new() })
 }
 
@@ -286,6 +307,11 @@ async fn main() -> Result<()> {
         .route(&route("/upload/complete"), post(transfer::complete))
         .route(&route("/content"), get(transfer::download))
         .route(&route("/content/chunk"), get(transfer::download_chunk))
+        // PRD 0048: WebDAV for connected devices, reached only through the Gateway's /dav/webdav/.
+        .route(&route("/device-scope"), post(dav::device_scope))
+        .route(&route("/dav"), any(dav::serve))
+        .route(&route("/dav/"), any(dav::serve))
+        .route(&route("/dav/{*path}"), any(dav::serve))
         .route("/health", get(health))
         .route("/.well-known/fp/readiness", post(readiness))
         .layer(DefaultBodyLimit::max(256 * 1024))
