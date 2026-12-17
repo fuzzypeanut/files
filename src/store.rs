@@ -57,25 +57,95 @@ fn valid_segment(value: &str) -> bool {
         && value != "." && value != ".."
 }
 
+/// The most external destinations an operator may approve.
+pub const MAX_EXTERNAL: usize = 16;
+
+/// The operator-written document of the `files-external-storage` egress profile (PRD 0048 increment 2).
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExternalDocument { destinations: Vec<ExternalDestination> }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct ExternalDestination {
+    id: String,
+    name: String,
+    endpoint: Endpoint,
+    bucket: String,
+    #[serde(default = "region")] region: String,
+    #[serde(default)] prefix: String,
+    /// PEM certificate authority; without it Mozilla's public roots are trusted.
+    #[serde(default)] ca: Option<String>,
+}
+
+/// An operator-approved external destination: its display name and its store.
+pub struct External { pub name: String, pub content: Content }
+
+/// A destination ID: lower-case letters, digits and hyphens, at most 40 characters, as migration 0007 checks.
+pub fn valid_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 40 && !id.starts_with('-')
+        && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// The approved external destinations from the operator's document and credential file. A missing document means
+/// none. Every destination needs exactly one credential entry; anything malformed stops Files at startup.
+pub fn external(document: Option<&[u8]>, credentials: Option<&[u8]>) -> Result<std::collections::BTreeMap<String, External>> {
+    let mut approved = std::collections::BTreeMap::new();
+    let Some(document) = document else { return Ok(approved) };
+    let document: ExternalDocument = serde_json::from_slice(document).context("invalid external storage destinations")?;
+    ensure!(document.destinations.len() <= MAX_EXTERNAL, "too many external storage destinations");
+    let mut credentials: std::collections::BTreeMap<String, Credential> = match credentials {
+        Some(bytes) => serde_json::from_slice(bytes).context("invalid external storage credential")?,
+        None => Default::default(),
+    };
+    for destination in document.destinations {
+        let id = destination.id;
+        ensure!(valid_id(&id) && !approved.contains_key(&id), "invalid external storage destination ID");
+        let name = destination.name.trim().to_owned();
+        ensure!(!name.is_empty() && name.chars().count() <= 80 && !name.chars().any(char::is_control), "invalid external storage name");
+        let credential = credentials.remove(&id).with_context(|| format!("no credential for external storage destination {id}"))?;
+        let content = Content::connect(&destination.endpoint, destination.ca.as_deref(), &destination.bucket, &destination.region,
+            &destination.prefix, credential).with_context(|| format!("external storage destination {id}"))?;
+        approved.insert(id, External { name, content });
+    }
+    ensure!(credentials.is_empty(), "external storage credential for an unknown destination");
+    Ok(approved)
+}
+
+fn valid_region(region: &str) -> bool {
+    !region.is_empty() && region.len() <= 64 && region.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
 impl Content {
     pub fn load(destination: &Destination, credential: &[u8]) -> Result<Content> {
         let credential: Credential = serde_json::from_slice(credential).context("invalid storage credential")?;
-        ensure!(valid_host(&destination.endpoint.host) && destination.endpoint.port > 0, "invalid storage endpoint");
-        ensure!(!destination.bucket.is_empty() && valid_segment(&destination.bucket), "invalid bucket");
-        ensure!(destination.prefix.split('/').filter(|s| !s.is_empty()).all(valid_segment), "invalid prefix");
         ensure!(destination.member_quota_bytes > 0, "invalid quota");
-        let certificate = object_store::Certificate::from_pem(destination.ca.as_bytes()).context("invalid storage CA")?;
-        let client = ClientOptions::new().with_root_certificate(certificate).with_allow_http(false)
+        Content::connect(&destination.endpoint, Some(&destination.ca), &destination.bucket, &destination.region, &destination.prefix, credential)
+    }
+
+    /// An S3-compatible store over HTTPS. With CA only that authority is trusted; otherwise Mozilla's public roots.
+    fn connect(endpoint: &Endpoint, ca: Option<&str>, bucket: &str, region: &str, prefix: &str, credential: Credential) -> Result<Content> {
+        ensure!(valid_host(&endpoint.host) && endpoint.port > 0, "invalid storage endpoint");
+        ensure!(!bucket.is_empty() && valid_segment(bucket), "invalid bucket");
+        ensure!(valid_region(region), "invalid region");
+        ensure!(prefix.split('/').filter(|s| !s.is_empty()).all(valid_segment), "invalid prefix");
+        let mut client = ClientOptions::new().with_allow_http(false)
             .with_timeout(std::time::Duration::from_secs(30)).with_connect_timeout(std::time::Duration::from_secs(5));
+        match ca {
+            Some(ca) => client = client.with_root_certificate(object_store::Certificate::from_pem(ca.as_bytes()).context("invalid storage CA")?),
+            None => for root in webpki_root_certs::TLS_SERVER_ROOT_CERTS {
+                client = client.with_root_certificate(object_store::Certificate::from_der(root.as_ref()).context("invalid public root")?);
+            },
+        }
         // Bounded retries: a storage outage surfaces as a clear error instead of a minutes-long stall.
         let retry = RetryConfig { max_retries: 2, retry_timeout: std::time::Duration::from_secs(20), backoff: BackoffConfig::default() };
         let store = AmazonS3Builder::new()
-            .with_endpoint(format!("https://{}:{}", destination.endpoint.host, destination.endpoint.port))
-            .with_bucket_name(&destination.bucket).with_region(&destination.region)
+            .with_endpoint(format!("https://{}:{}", endpoint.host, endpoint.port))
+            .with_bucket_name(bucket).with_region(region)
             .with_access_key_id(credential.access_key_id).with_secret_access_key(credential.secret_access_key)
             .with_virtual_hosted_style_request(false).with_client_options(client).with_retry(retry).build()
             .context("invalid storage configuration")?;
-        let prefix = destination.prefix.split('/').filter(|s| !s.is_empty()).collect::<Vec<_>>().join("/");
+        let prefix = prefix.split('/').filter(|s| !s.is_empty()).collect::<Vec<_>>().join("/");
         let store = Arc::new(store);
         Ok(Content { store: store.clone(), multipart: store, prefix })
     }
@@ -185,5 +255,45 @@ mod tests {
         assert!(valid_host("storage") && valid_host("s3.example.test") && !valid_host("bad host") && !valid_host("-x") && !valid_host(""));
         assert!(valid_segment("fuzzypeanut-files") && !valid_segment("..") && !valid_segment("a/b") && !valid_segment("a b"));
         assert!(CHUNK < 4 * 1024 * 1024);
+    }
+
+    fn destination(id: &str) -> serde_json::Value {
+        serde_json::json!({"id": id, "name": "Household B2", "endpoint": {"host": "s3.example.test", "port": 443}, "bucket": "family", "prefix": "fp/files"})
+    }
+
+    fn approve(destinations: Vec<serde_json::Value>, ids: &[&str]) -> Result<Vec<String>> {
+        let document = serde_json::to_vec(&serde_json::json!({"destinations": destinations}))?;
+        let credentials: serde_json::Map<String, serde_json::Value> = ids.iter()
+            .map(|id| (id.to_string(), serde_json::json!({"accessKeyId": "a", "secretAccessKey": "s"}))).collect();
+        Ok(external(Some(&document), Some(&serde_json::to_vec(&credentials)?))?.into_keys().collect())
+    }
+
+    #[test]
+    fn external_destinations_are_operator_approved_and_complete() {
+        assert!(external(None, None).unwrap().is_empty(), "no document: no destinations");
+        assert!(external(Some(br#"{"destinations":[]}"#), None).unwrap().is_empty());
+        assert_eq!(approve(vec![destination("b2"), destination("nas-minio")], &["b2", "nas-minio"]).unwrap(), ["b2", "nas-minio"]);
+        assert!(approve(vec![destination("b2")], &[]).is_err(), "a destination without a credential");
+        assert!(approve(vec![destination("b2")], &["b2", "other"]).is_err(), "a credential without a destination");
+        assert!(approve(vec![destination("b2"), destination("b2")], &["b2"]).is_err(), "duplicate ID");
+        for id in ["", "B2", "-b2", "b2/x", "b 2", &"x".repeat(41)] { assert!(approve(vec![destination(id)], &[id]).is_err(), "{id:?}") }
+        let mut bad = destination("b2");
+        bad["endpoint"]["host"] = "http://evil".into();
+        assert!(approve(vec![bad], &["b2"]).is_err(), "a URL is not a host");
+        let mut bad = destination("b2");
+        bad["bucket"] = "../other".into();
+        assert!(approve(vec![bad], &["b2"]).is_err());
+        let mut bad = destination("b2");
+        bad["prefix"] = "a/../b".into();
+        assert!(approve(vec![bad], &["b2"]).is_err());
+        let mut bad = destination("b2");
+        bad["url"] = "https://elsewhere".into();
+        assert!(approve(vec![bad], &["b2"]).is_err(), "unknown fields are refused");
+        let mut bad = destination("b2");
+        bad["name"] = "".into();
+        assert!(approve(vec![bad], &["b2"]).is_err());
+        let many: Vec<String> = (0..=MAX_EXTERNAL).map(|i| format!("d{i}")).collect();
+        assert!(approve(many.iter().map(|id| destination(id)).collect(), &many.iter().map(String::as_str).collect::<Vec<_>>()).is_err());
+        assert!(external(Some(br#"{"destinations":[]}"#), Some(b"not json")).is_err());
     }
 }

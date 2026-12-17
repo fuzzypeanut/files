@@ -17,10 +17,12 @@ const MAX_ACTIVE_UPLOADS: i64 = 64;
 const CORRUPT: Fault = Fault(StatusCode::BAD_GATEWAY, "CONTENT_CORRUPT", "Stored content failed its integrity check.");
 
 /// Stored bytes (every retained revision's content, counted once), active reservations and the effective quota.
+/// An external folder (PRD 0048) is its own owner, limited by the quota its administrator set.
 pub async fn standing(conn: &mut sqlx::PgConnection, organization: &str, owner: Uuid, default: i64) -> Result<(i64, i64, i64), Fault> {
     Ok(sqlx::query_as("SELECT (SELECT coalesce(sum(size),0)::int8 FROM blob WHERE organization=$1 AND owner=$2 AND state='ready' AND purpose='content'),
             coalesce((SELECT reserved FROM usage WHERE organization=$1 AND owner=$2), 0),
-            coalesce((SELECT bytes FROM quota WHERE organization=$1 AND owner=$2), $3)")
+            coalesce((SELECT bytes FROM quota WHERE organization=$1 AND owner=$2),
+                (SELECT quota_bytes FROM external_folder WHERE organization=$1 AND id=$2), $3)")
         .bind(organization).bind(owner).bind(default).fetch_one(&mut *conn).await?)
 }
 
@@ -67,7 +69,7 @@ pub fn sniff(first: &[u8], name: &str) -> String {
 
 #[derive(sqlx::FromRow)]
 struct Upload { id: Uuid, owner: Uuid, parent: Option<Uuid>, replace: Option<Uuid>, name: String, size: i64, blob: Uuid, received: i64, content_type: String,
-    source_provider: Option<String>, source_label: Option<String> }
+    source_provider: Option<String>, source_label: Option<String>, store: Option<String> }
 
 impl Upload {
     fn json(&self) -> serde_json::Value {
@@ -76,7 +78,8 @@ impl Upload {
     }
 }
 
-const UPLOAD: &str = "id, owner, parent, replace, name, size, blob, received, content_type, source_provider, source_label";
+const UPLOAD: &str = "id, owner, parent, replace, name, size, blob, received, content_type, source_provider, source_label,
+    (SELECT b.store FROM blob b WHERE b.id = upload.blob) AS store";
 
 async fn upload(tx: &mut sqlx::PgConnection, who: &Actor, id: Uuid) -> Result<Upload, Fault> {
     sqlx::query_as(&format!("SELECT {UPLOAD} FROM upload
@@ -121,12 +124,13 @@ pub async fn begin(State(app): State<Arc<App>>, headers: HeaderMap, bytes: Bytes
             None => nodes::writable_folder(&mut conn, &who, parent).await?,
         }
     };
+    let store = crate::external::store_of(&app, &who.organization, owner).await?;
     reserve(&app, &who.organization, owner, request.size).await?;
     let (id, blob) = (Uuid::new_v4(), Uuid::new_v4());
     let chunks = chunk_count(request.size) as i32;
     let mut tx = app.db.begin().await?;
-    sqlx::query("INSERT INTO blob (id,organization,owner,size,chunk_size,chunks,state) VALUES ($1,$2,$3,$4,$5,$6,'uploading')")
-        .bind(blob).bind(&who.organization).bind(owner).bind(request.size).bind(CHUNK as i32).bind(chunks).execute(&mut *tx).await?;
+    sqlx::query("INSERT INTO blob (id,organization,owner,size,chunk_size,chunks,state,store) VALUES ($1,$2,$3,$4,$5,$6,'uploading',$7)")
+        .bind(blob).bind(&who.organization).bind(owner).bind(request.size).bind(CHUNK as i32).bind(chunks).bind(&store).execute(&mut *tx).await?;
     sqlx::query("INSERT INTO upload (id,organization,actor,owner,parent,replace,name,size,blob,expires_at,source_provider,source_label)
         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,clock_timestamp()+interval '24 hours',$10,$11)")
         .bind(id).bind(&who.organization).bind(who.id).bind(owner).bind(parent).bind(request.replace).bind(&name).bind(request.size).bind(blob)
@@ -203,7 +207,7 @@ pub async fn chunk(State(app): State<Arc<App>>, headers: HeaderMap, Query(part):
     }
     let _permit = app.transfers.acquire().await.map_err(|_| crate::UNAVAILABLE)?;
     let sniffed = (seq == 0).then(|| sniff(&data[..data.len().min(8192)], &row.name));
-    app.content.put(&who.organization, row.blob, seq, data).await?;
+    app.store(row.store.as_deref())?.put(&who.organization, row.blob, seq, data).await?;
     sqlx::query("INSERT INTO chunk (blob,seq,size,sha256) VALUES ($1,$2,$3,$4)").bind(row.blob).bind(seq).bind(length as i32).bind(&expected)
         .execute(&mut *tx).await?;
     sqlx::query("UPDATE upload SET received=received+$2, content_type=coalesce($3,content_type) WHERE id=$1")
@@ -306,14 +310,15 @@ async fn readable(app: &App, who: &Actor, id: Uuid, revision: Option<i32>) -> Re
 pub async fn verified(app: &App, organization: &str, blob: Uuid, seq: i32) -> Result<Bytes, Fault> {
     let mut retried = false;
     loop {
-        let (digest, size, chunk_size, layout): (Vec<u8>, i32, i32, String) = sqlx::query_as(
-            "SELECT c.sha256, c.size, b.chunk_size, b.layout FROM chunk c JOIN blob b ON b.id=c.blob WHERE c.blob=$1 AND c.seq=$2")
+        let (digest, size, chunk_size, layout, store): (Vec<u8>, i32, i32, String, Option<String>) = sqlx::query_as(
+            "SELECT c.sha256, c.size, b.chunk_size, b.layout, b.store FROM chunk c JOIN blob b ON b.id=c.blob WHERE c.blob=$1 AND c.seq=$2")
             .bind(blob).bind(seq).fetch_optional(&app.db).await?.ok_or(CORRUPT)?;
+        let content = app.store(store.as_deref())?;
         let read = if layout == "object" {
             let start = seq as u64 * chunk_size as u64;
-            app.content.get_range(organization, blob, start, start + size as u64).await
+            content.get_range(organization, blob, start, start + size as u64).await
         } else {
-            app.content.get(organization, blob, seq).await
+            content.get(organization, blob, seq).await
         };
         let data = match read {
             Err(object_store::Error::NotFound { .. }) if layout == "chunks" && !retried => { retried = true; continue }
@@ -327,18 +332,29 @@ pub async fn verified(app: &App, organization: &str, blob: Uuid, seq: i32) -> Re
     }
 }
 
-/// Copy a ready blob's content to a new blob in the same namespace, server-side: its complete object, or each
-/// chunk. Returns the layout written, which the caller records for the copy.
-pub async fn copy_content(app: &App, organization: &str, source: Uuid, target: Uuid) -> Result<&'static str, Fault> {
+/// Copy a ready blob's content to a new blob in the store TARGET_STORE. Within one store the copy is server-side: its
+/// complete object, or each chunk. Between stores (an external folder, PRD 0048) each verified chunk is written to
+/// the target as a chunk object, and consolidation follows. Returns the layout written, which the caller records.
+pub async fn copy_content(app: &App, organization: &str, source: Uuid, target: Uuid, target_store: Option<&str>) -> Result<&'static str, Fault> {
     let mut retried = false;
     loop {
-        let (chunks, layout): (i32, String) = sqlx::query_as("SELECT chunks, layout FROM blob WHERE id=$1 AND state='ready'")
+        let (chunks, layout, store): (i32, String, Option<String>) = sqlx::query_as("SELECT chunks, layout, store FROM blob WHERE id=$1 AND state='ready'")
             .bind(source).fetch_optional(&app.db).await?.ok_or(MISSING)?;
+        let content = app.store(store.as_deref())?;
+        if store.as_deref() != target_store {
+            let destination = app.store(target_store)?;
+            for seq in 0..chunks {
+                let data = verified(app, organization, source, seq).await?;
+                let _permit = app.transfers.acquire().await.map_err(|_| crate::UNAVAILABLE)?;
+                destination.put(organization, target, seq, data).await?;
+            }
+            return Ok("chunks");
+        }
         if layout == "object" {
-            app.content.copy_object(organization, source, target).await?;
+            content.copy_object(organization, source, target).await?;
             return Ok("object");
         }
-        let copied = futures::stream::iter(0..chunks).map(|seq| app.content.copy(organization, source, target, seq))
+        let copied = futures::stream::iter(0..chunks).map(|seq| content.copy(organization, source, target, seq))
             .buffer_unordered(8).collect::<Vec<_>>().await.into_iter().collect::<Result<Vec<_>, _>>();
         match copied {
             Ok(_) => return Ok("chunks"),
@@ -478,10 +494,12 @@ where S: futures::Stream<Item = Result<Bytes, E>> + Unpin
         }
         owner
     };
+    let target = crate::external::store_of(&app, &who.organization, owner).await?;
+    let content = app.store(target.as_deref())?;
     let (id, blob) = (Uuid::new_v4(), Uuid::new_v4());
     let mut tx = app.db.begin().await?;
-    sqlx::query("INSERT INTO blob (id,organization,owner,size,chunk_size,chunks,state) VALUES ($1,$2,$3,0,$4,0,'uploading')")
-        .bind(blob).bind(&who.organization).bind(owner).bind(CHUNK as i32).execute(&mut *tx).await?;
+    sqlx::query("INSERT INTO blob (id,organization,owner,size,chunk_size,chunks,state,store) VALUES ($1,$2,$3,0,$4,0,'uploading',$5)")
+        .bind(blob).bind(&who.organization).bind(owner).bind(CHUNK as i32).bind(&target).execute(&mut *tx).await?;
     sqlx::query("INSERT INTO upload (id,organization,actor,owner,parent,replace,name,size,blob,expires_at,origin)
         VALUES ($1,$2,$3,$4,$5,$6,$7,0,$8,clock_timestamp()+interval '1 hour','webdav')")
         .bind(id).bind(&who.organization).bind(who.id).bind(owner).bind(parent).bind(replace).bind(name).bind(blob)
@@ -500,7 +518,7 @@ where S: futures::Stream<Item = Result<Bytes, E>> + Unpin
             let data = buffer.split_to(buffer.len().min(CHUNK)).freeze();
             total += data.len() as i64;
             if total > MAX_FILE { return Err(TOO_LARGE) }
-            store(&app, who, id, blob, owner, seq, data, name).await?;
+            store(&app, content, who, id, blob, owner, seq, data, name).await?;
             seq += 1;
         }
         if end { break }
@@ -518,7 +536,9 @@ where S: futures::Stream<Item = Result<Bytes, E>> + Unpin
 
 /// Reserve quota for one chunk of a WebDAV upload, store it and record its digest.
 #[allow(clippy::too_many_arguments)]
-async fn store(app: &App, who: &Actor, upload: Uuid, blob: Uuid, owner: Uuid, seq: i32, data: Bytes, name: &str) -> Result<(), Fault> {
+async fn store(app: &App, content: &crate::store::Content, who: &Actor, upload: Uuid, blob: Uuid, owner: Uuid, seq: i32, data: Bytes, name: &str)
+    -> Result<(), Fault>
+{
     let length = data.len() as i64;
     let digest = Sha256::digest(&data).to_vec();
     let sniffed = (seq == 0).then(|| sniff(&data[..data.len().min(8192)], name));
@@ -538,7 +558,7 @@ async fn store(app: &App, who: &Actor, upload: Uuid, blob: Uuid, owner: Uuid, se
     sqlx::query("UPDATE blob SET size=size+$2, chunks=chunks+1 WHERE id=$1").bind(blob).bind(length).execute(&mut *tx).await?;
     tx.commit().await?;
     let _permit = app.transfers.acquire().await.map_err(|_| crate::UNAVAILABLE)?;
-    app.content.put(&who.organization, blob, seq, data).await?;
+    content.put(&who.organization, blob, seq, data).await?;
     sqlx::query("INSERT INTO chunk (blob,seq,size,sha256) VALUES ($1,$2,$3,$4)").bind(blob).bind(seq).bind(length as i32).bind(&digest)
         .execute(&app.db).await?;
     Ok(())

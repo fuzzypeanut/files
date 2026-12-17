@@ -2,6 +2,7 @@ mod admin;
 mod archive;
 mod consolidate;
 mod dav;
+mod external;
 mod groups;
 mod sharing_directory;
 mod nodes;
@@ -35,6 +36,10 @@ const BUNDLE: &str = "/run/fp/workload";
 /// `secretRefs: [files-storage-credential]` and `egressProfiles: [files-object-storage]`.
 const CREDENTIAL: &str = "/run/fp/application/secrets/files-storage-credential";
 const DESTINATION: &str = "/run/fp/application/egress/files-object-storage.json";
+/// PRD 0048 increment 2: the operator's approved external destinations and their credentials
+/// (`egressProfiles: [files-external-storage]`, `secretRefs: [files-external-storage-credential]`).
+const EXTERNAL: &str = "/run/fp/application/egress/files-external-storage.json";
+const EXTERNAL_CREDENTIAL: &str = "/run/fp/application/secrets/files-external-storage-credential";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -46,9 +51,25 @@ pub struct App {
     principal: String,
     readiness: Ed25519KeyPair,
     pub content: store::Content,
+    /// Operator-approved external destinations by ID (PRD 0048 increment 2).
+    pub external: std::collections::BTreeMap<String, store::External>,
     pub quota: i64,
     /// Bounds concurrent chunk transfers so memory stays predictable.
     pub transfers: tokio::sync::Semaphore,
+}
+
+impl App {
+    /// The store holding a blob: the primary store, or an approved external destination. A destination the operator
+    /// withdrew is unavailable, and nothing stored there is touched.
+    pub fn store(&self, store: Option<&str>) -> Result<&store::Content, Fault> {
+        match store {
+            None => Ok(&self.content),
+            Some(id) => self.external.get(id).map(|external| &external.content).ok_or(STORAGE),
+        }
+    }
+
+    /// The approved external destination IDs, for background work that must skip withdrawn ones.
+    pub fn stores(&self) -> Vec<String> { self.external.keys().cloned().collect() }
 }
 
 #[derive(Deserialize)]
@@ -258,6 +279,12 @@ async fn main() -> Result<()> {
     let destination: store::Destination = serde_json::from_slice(&fs::read(DESTINATION).context("approved storage destination unavailable")?)
         .context("invalid storage destination")?;
     let content = store::Content::load(&destination, &fs::read(CREDENTIAL).context("storage credential unavailable")?)?;
+    let optional = |path: &str| match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    };
+    let external = store::external(optional(EXTERNAL)?.as_deref(), optional(EXTERNAL_CREDENTIAL)?.as_deref())?;
     let mut roots = RootCertStore::empty();
     for cert in CertificateDer::pem_file_iter(&ca_path)? { roots.add(cert?)?; }
     let client = WebPkiClientVerifier::builder(Arc::new(roots)).build()?;
@@ -265,7 +292,7 @@ async fn main() -> Result<()> {
     let key = PrivateKeyDer::from_pem_file(bundle.join("tls.key"))?;
     let tls = ServerConfig::builder().with_client_cert_verifier(client).with_single_cert(certs, key)?;
     let app = Arc::new(App {
-        db, authorization, principal: config.workload_identity, readiness: readiness_key, content,
+        db, authorization, principal: config.workload_identity, readiness: readiness_key, content, external,
         quota: destination.member_quota_bytes, transfers: tokio::sync::Semaphore::new(8),
     });
     worker::spawn(app.clone());
@@ -292,6 +319,9 @@ async fn main() -> Result<()> {
         .route(&route("/usage"), get(transfer::usage))
         .route(&route("/admin/quotas"), get(admin::quotas))
         .route(&route("/admin/quota"), put(admin::set_quota))
+        // PRD 0048 increment 2: external folders on operator-approved destinations.
+        .route(&route("/admin/external"), get(external::list).post(external::create).put(external::update).delete(external::remove))
+        .route(&route("/admin/external/access"), put(external::grant).delete(external::revoke))
         .route(&route("/settings"), get(nodes::settings).put(nodes::save_settings))
         .route(&route("/shared"), get(nodes::shared))
         .route(&route("/shares"), get(nodes::shares).post(nodes::share).delete(nodes::unshare))

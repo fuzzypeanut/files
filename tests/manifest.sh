@@ -36,5 +36,10 @@ assert routes["administration"]["permission"] == "org.fuzzypeanut.files.administ
 requests = {r["id"]: r["optional"] for r in manifest["permissions"]["requests"]}
 assert requests == {"org.fuzzypeanut.files.workspace": False, "org.fuzzypeanut.files.administer": True}, requests
 print("PASS storage administration is a separate, optional permission on its own nested route (PRD 0047)")
+[service] = manifest["services"]
+assert service["secretRefs"] == ["files-storage-credential", "files-external-storage-credential"], service["secretRefs"]
+assert service["egressProfiles"] == ["files-object-storage", "files-external-storage"], service["egressProfiles"]
+assert routes["administration"]["methods"] == ["GET", "POST", "PUT", "DELETE"]
+print("PASS E-1 Files requests the operator-approved external storage profile and credential; external folders are administered on the administration route (PRD 0048)")
 print("PASS Files provides org.fuzzypeanut.files.resources and optionally consumes the three Office identifiers with the byte-identical common contract")
 PY'

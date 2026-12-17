@@ -77,19 +77,21 @@ manifest = {
     # PRD 0047: storage administration is a separate, optional permission on its own route. Installation admits it
     # only to the group the administrator names for it, never with the members' workspace access.
     "permissions": {"definitions": [{"id": action, "description": "Store and organize your own files in this organization"},
-                                    {"id": administer, "description": "Administer the storage limits of this organization's Files members"}],
+                                    {"id": administer, "description": "Administer storage limits and external storage folders of this organization's Files"}],
                     "requests": [{"id": action, "optional": False}, {"id": administer, "optional": True}]},
     "services": [{"id": "api", "image": {"repository": repository, "digest": digest}, "port": 8080,
                   "health": {"liveness": health, "readiness": health}, "resources": {"cpuMillis": 500, "memoryMiB": 256},
-                  "storage": {"database": True}, "migration": {"targetRevision": "0006", "mode": "expand"},
-                  # Operator-provisioned: the object-storage credential and the approved storage destination.
-                  "secretRefs": ["files-storage-credential"], "egressProfiles": ["files-object-storage"]}],
+                  "storage": {"database": True}, "migration": {"targetRevision": "0007", "mode": "expand"},
+                  # Operator-provisioned: the object-storage credential and the approved storage destination, and (PRD 0048)
+                  # the approved external destinations with their credentials, which may be empty.
+                  "secretRefs": ["files-storage-credential", "files-external-storage-credential"],
+                  "egressProfiles": ["files-object-storage", "files-external-storage"]}],
     "registrations": {"routes": [{"id": "workspace", "prefix": "/api/v1/plugins/" + plugin, "service": "api",
                                    "methods": ["GET", "POST", "PUT", "DELETE"], "permission": action,
                                    "contract": {"path": "/files.openapi.json", "digest": stage(api)}},
                                   # Nested under the workspace prefix; the Registry resolves the longest prefix.
                                   {"id": "administration", "prefix": "/api/v1/plugins/" + plugin + "/admin", "service": "api",
-                                   "methods": ["GET", "PUT"], "permission": administer,
+                                   "methods": ["GET", "POST", "PUT", "DELETE"], "permission": administer,
                                    "contract": {"path": "/files-admin.openapi.json", "digest": stage(admin)}}],
                       "resourceTypes": []},
     "events": {"published": [], "subscribed": []},

@@ -43,7 +43,7 @@ docker run --rm --network none -v "$root:/fixtures" --entrypoint sh "$postgres" 
     chown -R 999:999 /fixtures/storage-tls /fixtures/identity-tls'
 docker volume create "$volume" >/dev/null
 docker run --rm --network none -v "$volume:/data" --entrypoint sh "$postgres" -ec \
-    'mkdir -p /data/fuzzypeanut-files && chown -R 999:999 /data && chmod 0700 /data'
+    'mkdir -p /data/fuzzypeanut-files /data/fuzzypeanut-external && chown -R 999:999 /data && chmod 0700 /data'
 fixture() {
     docker run --rm --network "$network" --user 999:999 -v "$root/client:/fixture" -v "$volume:/storage" \
         -v "$tests:/tests:ro" -e FP_PROJECT="$project" "$python" python -B /tests/files.py "$@"
@@ -51,7 +51,11 @@ fixture() {
 compose up -d --wait postgres
 docker run --rm --network none --user 999:999 -v "$root/storage-tls:/s:ro" -v "$root/client:/fixture" "$python" python -c '
 import json
-open("/fixture/files-storage-credential","w").write(json.dumps({"accessKeyId":open("/s/access").read().strip(),"secretAccessKey":open("/s/secret").read().strip()}))'
+credential={"accessKeyId":open("/s/access").read().strip(),"secretAccessKey":open("/s/secret").read().strip()}
+open("/fixture/files-storage-credential","w").write(json.dumps(credential))
+# TEST FIXTURE ONLY (PRD 0048 increment 2): the "external" destination is a second bucket of the same test server, and
+# "denied" names a host that Files'"'"' network does not admit.
+open("/fixture/files-external-storage-credential","w").write(json.dumps({"fixture-external":credential,"denied":credential}))'
 fixture prepare
 compose exec -T postgres sh -ec 'export PGUSER=postgres PGPASSWORD="$(cat /run/fp/admin-password)"
     sh /etc/fp/provision-db.sh authorization /fixture/first-migration /fixture/first-runtime >/dev/null
@@ -87,7 +91,9 @@ start_files() {
         --read-only --cap-drop ALL --security-opt no-new-privileges --memory 256m --cpus 1 \
         -v "$root/client:/run/fp/workload:ro" \
         -v "$root/client/files-storage-credential:/run/fp/application/secrets/files-storage-credential:ro" \
-        -v "$root/client/files-object-storage.json:/run/fp/application/egress/files-object-storage.json:ro" "$files" >/dev/null
+        -v "$root/client/files-object-storage.json:/run/fp/application/egress/files-object-storage.json:ro" \
+        -v "$root/client/files-external-storage-credential:/run/fp/application/secrets/files-external-storage-credential:ro" \
+        -v "$root/client/files-external-storage.json:/run/fp/application/egress/files-external-storage.json:ro" "$files" >/dev/null
 }
 start_files
 on_failure() { docker logs --tail 60 "$project-files" 2>&1 || true; docker logs --tail 20 "$project-storage" 2>&1 || true; docker logs --tail 30 "$project-authorization" 2>&1 || true; docker logs --tail 20 "$project-identity" 2>&1 || true; }
@@ -119,6 +125,8 @@ run_phase quota
 # Increment 2: sharing, scoped group membership, revisions, retention, operator quotas and folder archives.
 run_phase sharing
 run_phase groups
+# PRD 0048 increment 2: external folders on operator-approved destinations (while carol is in the admitted group).
+run_phase external
 # Cross-application capabilities (prds/files-capabilities.md).
 run_phase capabilities
 run_authority install-policy files-test org-first 1 /fixture/policy-org-first-carol-out

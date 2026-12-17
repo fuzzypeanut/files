@@ -30,7 +30,8 @@ pub async fn quotas(State(app): State<Arc<App>>, headers: HeaderMap, Query(listi
                 SELECT owner FROM blob WHERE organization=$1 AND state='ready' AND purpose='content'
                 UNION SELECT owner FROM usage WHERE organization=$1 AND reserved > 0
                 UNION SELECT owner FROM quota WHERE organization=$1) m
-            WHERE $2::uuid IS NULL OR owner > $2 ORDER BY owner LIMIT $3")
+            WHERE ($2::uuid IS NULL OR owner > $2) AND owner NOT IN (SELECT id FROM external_folder WHERE organization=$1)
+            ORDER BY owner LIMIT $3")
             .bind(&who.organization).bind(listing.after).bind(PAGE + 1).fetch_all(&mut *conn).await?,
     };
     let more = members.len() as i64 > PAGE;

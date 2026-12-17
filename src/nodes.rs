@@ -15,6 +15,7 @@ pub const MAX_BATCH: usize = 500;
 const MAX_COPY_NODES: i64 = 2000;
 const MAX_GRANTS: i64 = 100;
 const FORBIDDEN: Fault = Fault(StatusCode::FORBIDDEN, "PERMISSION_DENIED", "You do not have permission to change this item.");
+const NO_TRASH: Fault = Fault(StatusCode::CONFLICT, "NO_TRASH", "External storage has no trash. Delete the item permanently instead.");
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub enum Level { Viewer = 1, Editor = 2, Owner = 3 }
@@ -30,6 +31,8 @@ pub struct Node {
     pub trashed_at: Option<chrono::DateTime<chrono::Utc>>, pub favorite: bool, pub shared: bool,
     pub organization: String, pub target_provider: Option<String>, pub target_id: Option<String>, pub target_revision: Option<i64>,
     pub source_provider: Option<String>, pub source_label: Option<String>, pub current_revision: Option<i32>,
+    /// In an external folder (PRD 0048): stored on an operator-approved external destination, with no trash.
+    pub external: bool,
 }
 
 /// Columns for `Node`; `$2` must be the actor.
@@ -37,7 +40,8 @@ pub const COLUMNS: &str = "n.id, n.owner, n.parent, n.kind, n.name, n.revision, 
     EXISTS (SELECT FROM favorite f WHERE f.organization=n.organization AND f.actor=$2 AND f.node=n.id) AS favorite,
     (EXISTS (SELECT FROM node_grant g WHERE g.node=n.id) OR EXISTS (SELECT FROM node_group_grant gg WHERE gg.node=n.id)) AS shared,
     n.organization, n.target_provider, n.target_id, n.target_revision, n.source_provider, n.source_label,
-    (SELECT max(r.number) FROM revision r WHERE r.node=n.id) AS current_revision";
+    (SELECT max(r.number) FROM revision r WHERE r.node=n.id) AS current_revision,
+    EXISTS (SELECT FROM external_folder x WHERE x.id=n.owner) AS external";
 
 /// This application's plugin identifier, the provider of its references.
 pub const PLUGIN: &str = "org.fuzzypeanut.files";
@@ -63,7 +67,7 @@ impl Node {
             "size": self.size, "contentType": self.content_type, "createdAt": self.created_at, "updatedAt": self.updated_at,
             "trashedAt": self.trashed_at, "favorite": self.favorite, "preview": preview(&self.kind, &self.content_type, self.size),
             "access": level.name(), "shared": level == Level::Owner && self.shared,
-            "target": self.target(), "source": self.source()})
+            "target": self.target(), "source": self.source(), "external": self.external})
     }
 
     /// Links only: the referenced resource in another application of the same organization.
@@ -332,6 +336,8 @@ async fn inside(conn: &mut PgConnection, id: Uuid, destination: Option<Uuid>) ->
 /// Rename or move a node the member may change. Moves stay inside one owner's space.
 pub(crate) async fn relocate(tx: &mut Transaction<'_, Postgres>, who: &Actor, node: &Node, parent: Option<Uuid>, name: &str) -> Result<(), Fault> {
     if node.trashed_at.is_some() { return Err(MISSING) }
+    // An external folder itself (PRD 0048) is named and placed by its administrator only.
+    if node.id == node.owner { return Err(FORBIDDEN) }
     if parent != node.parent {
         if !can_detach(tx, who, node).await? { return Err(FORBIDDEN) }
         let owner = writable_folder(tx, who, parent).await?;
@@ -438,16 +444,18 @@ pub async fn copy_as(app: &App, who: &Actor, ids: &[Uuid], parent: Option<Uuid>,
         return Err(Fault(StatusCode::BAD_REQUEST, "COPY_TOO_LARGE", "Copy at most 2,000 items at a time."));
     }
     let total: i64 = rows.iter().map(|r| r.5).sum();
+    // The destination's store: content copied into or out of an external folder moves between stores.
+    let store = crate::external::store_of(app, &who.organization, owner).await?;
     crate::transfer::reserve(app, &who.organization, owner, total).await?;
     let mut copies = std::collections::HashMap::new();
     let result: Result<(), Fault> = async {
         for row in rows.iter().filter(|r| r.4.is_some()) {
             let source = row.4.unwrap_or_default();
             let target = Uuid::new_v4();
-            sqlx::query_scalar::<_, Uuid>("INSERT INTO blob (id,organization,owner,size,chunk_size,chunks,checksum,state)
-                SELECT $2,organization,$3,size,chunk_size,chunks,checksum,'uploading' FROM blob WHERE id=$1 AND state='ready' RETURNING id")
-                .bind(source).bind(target).bind(owner).fetch_optional(&app.db).await?.ok_or(MISSING)?;
-            let layout = crate::transfer::copy_content(app, &who.organization, source, target).await?;
+            sqlx::query_scalar::<_, Uuid>("INSERT INTO blob (id,organization,owner,size,chunk_size,chunks,checksum,state,store)
+                SELECT $2,organization,$3,size,chunk_size,chunks,checksum,'uploading',$4 FROM blob WHERE id=$1 AND state='ready' RETURNING id")
+                .bind(source).bind(target).bind(owner).bind(&store).fetch_optional(&app.db).await?.ok_or(MISSING)?;
+            let layout = crate::transfer::copy_content(app, &who.organization, source, target, store.as_deref()).await?;
             sqlx::query("UPDATE blob SET layout=$2 WHERE id=$1").bind(target).bind(layout).execute(&app.db).await?;
             sqlx::query("INSERT INTO chunk (blob,seq,size,sha256) SELECT $2,seq,size,sha256 FROM chunk WHERE blob=$1")
                 .bind(source).bind(target).execute(&app.db).await?;
@@ -513,6 +521,7 @@ pub(crate) async fn trash_one(tx: &mut PgConnection, who: &Actor, id: Uuid) -> R
     let (node, _) = access(tx, who, id).await?;
     if node.trashed_at.is_some() { return Err(MISSING) }
     if !can_detach(tx, who, &node).await? { return Err(FORBIDDEN) }
+    if node.external { return Err(NO_TRASH) }
     sqlx::query("WITH RECURSIVE tree(id, depth) AS (SELECT $1::uuid, 0 UNION ALL
             SELECT n.id, tree.depth + 1 FROM node n JOIN tree ON n.parent = tree.id WHERE n.trashed_at IS NULL AND tree.depth < 256)
         UPDATE node SET trashed_at=clock_timestamp(), trash_root=$1 WHERE id IN (SELECT id FROM tree)")
@@ -576,6 +585,12 @@ pub async fn delete(State(app): State<Arc<App>>, headers: HeaderMap, bytes: Byte
     batch(&request.ids)?;
     let mut tx = app.db.begin().await?;
     for id in &request.ids {
+        // An item in an external folder has no trash (PRD 0048): whoever may detach it deletes it permanently.
+        if let Ok((node, _)) = access(&mut tx, &who, *id).await && node.external && node.trashed_at.is_none() {
+            if !can_detach(&mut tx, &who, &node).await? { return Err(FORBIDDEN) }
+            purge(&mut tx, &who.organization, node.owner, node.id).await?;
+            continue;
+        }
         let root: Option<Option<Uuid>> = sqlx::query_scalar("SELECT trash_root FROM node WHERE organization=$1 AND owner=$2 AND id=$3")
             .bind(&who.organization).bind(who.id).bind(id).fetch_optional(&mut *tx).await?;
         if root != Some(Some(*id)) {

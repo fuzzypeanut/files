@@ -2,6 +2,7 @@
   import {onMount} from 'svelte'
   import {explain, size, type Api} from './api'
   import type {MemberQuota, QuotaPage} from './types'
+  import External from './External.svelte'
 
   // Storage administration on Files' separately permissioned administration route (PRD 0047). The service refuses
   // every request that is not delegated for org.fuzzypeanut.files.administer; this dialog only presents the result.
@@ -119,6 +120,7 @@
       {/each}
     </tbody>
   </table>
+  <External {api}/>
   <footer>
     {#if next}<button type="button" class="fp-button files-button" disabled={working} onclick={more}>Show more</button>{/if}
     <button type="button" class="fp-button files-button primary" data-variant="primary" onclick={() => element?.close()}>Close</button>

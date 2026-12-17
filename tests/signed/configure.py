@@ -8,7 +8,8 @@ Runs as root in a disposable container with the installation secrets at /owner.
                                   workload credentials, readiness trust and the Gateway route
   inputs SCOPE UID [secret|egress|world] [host=HOST]
                                   application inputs; the optional fault omits or exposes one
-  approvals NETWORK ORG [ORG...]  controller approval policy for Files' storage secret and egress profile
+  approvals NETWORK EXTERNAL_NETWORK ORG [ORG...]
+                                  controller approval policy for Files' secrets and egress profiles
   storage                         TLS certificate and root keys for the disposable S3-compatible server
   fixture-names                   add <name>.fp-fixture names to the PostgreSQL and Authorization
                                   certificates so K3s workloads reach them through fixture Services
@@ -130,7 +131,9 @@ elif command == "inputs":
     credential = dict(accessKeyId=(storage / "access").read_text().strip(), secretAccessKey=(storage / "secret").read_text().strip())
     destination = dict(endpoint=dict(host=storage_host, port=7070), ca=(root / "development-ca.crt").read_text(),
                        bucket="fuzzypeanut-files", prefix="files", memberQuotaBytes=2 * 1024 ** 3)
-    files = {"secret.files-storage-credential": json.dumps(credential), "egress.files-object-storage.json": json.dumps(destination)}
+    files = {"secret.files-storage-credential": json.dumps(credential), "egress.files-object-storage.json": json.dumps(destination),
+             # No external storage approved (PRD 0048 increment 2).
+             "secret.files-external-storage-credential": "{}", "egress.files-external-storage.json": json.dumps({"destinations": []})}
     if fault == ["secret"]:
         del files["secret.files-storage-credential"]
     if fault == ["egress"]:
@@ -138,10 +141,11 @@ elif command == "inputs":
     for name, value in files.items():
         secure(directory / name, value, 0o444 if fault == ["world"] else 0o440, int(uid))
 elif command == "approvals":
-    network, *organizations = args
+    network, external, *organizations = args
     secure(root / "controller" / "application-inputs.json", {
-        "egressProfiles": {"files-object-storage": {"composeNetwork": network}},
-        "approvals": [dict(organization=org, plugin=FILES, secretRefs=["files-storage-credential"], egressProfiles=["files-object-storage"])
+        "egressProfiles": {"files-object-storage": {"composeNetwork": network}, "files-external-storage": {"composeNetwork": external}},
+        "approvals": [dict(organization=org, plugin=FILES, secretRefs=["files-storage-credential", "files-external-storage-credential"],
+                           egressProfiles=["files-object-storage", "files-external-storage"])
                       for org in organizations]})
 elif command == "storage":
     directory = root / "storage"

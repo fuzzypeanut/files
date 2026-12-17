@@ -1,7 +1,7 @@
 <script lang="ts">
   import {onMount, tick} from 'svelte'
   import './files.css'
-  import {ArrowDown, ArrowUp, ChevronRight, Clock, Copy, Download, Ellipsis, Eye, File as FileIcon, FileArchive, FileAudio, FileImage, FileText, FileVideo, FileUp,
+  import {ArrowDown, ArrowUp, ChevronRight, Clock, Cloud, Copy, Download, Ellipsis, Eye, File as FileIcon, FileArchive, FileAudio, FileImage, FileText, FileVideo, FileUp,
     Folder as FolderIcon, FolderInput, FolderPlus, HardDrive, History, Info, LayoutGrid, List, Pencil, Plus, RotateCcw, Search, Settings as Gear,
     Link2, Briefcase, Share2, Star, Trash2, Upload, Users, X} from '@lucide/svelte'
   import {Api, explain, fileSource, save, size, typeLabel, upload, when} from './api'
@@ -81,7 +81,8 @@
   const uploadTarget = $derived(view === 'files' ? {id: folderId ?? 'root', name: folder.name} : {id: 'root', name: 'My files'})
   /** Whether the open folder accepts new items: the member's own files, or a folder shared with them as editor. */
   const canEdit = $derived(view !== 'files' || (folder.access ?? 'owner') !== 'viewer')
-  const editable = (node: Node) => node.access !== 'viewer'
+  /** An external folder itself (PRD 0048) is named and placed by an administrator, so members cannot change it. */
+  const editable = (node: Node) => node.access !== 'viewer' && !(node.external && node.parent === null)
 
   $effect(() => { if (dialogElement && dialog && !dialogElement.open) dialogElement.showModal() })
 
@@ -393,7 +394,9 @@
       `${copying ? 'Copied' : 'Moved'} ${plural(ids.length, 'item')}.`)
   }
 
-  const trash = (nodes: Node[]) => act(() => api.send('POST', '/nodes/trash', {ids: nodes.map(n => n.id)}), `Moved ${plural(nodes.length, 'item')} to the trash.`)
+  // External storage has no trash (PRD 0048): its items are deleted permanently after confirmation.
+  const trash = (nodes: Node[]) => nodes.some(n => n.external) ? show('delete', nodes)
+    : act(() => api.send('POST', '/nodes/trash', {ids: nodes.map(n => n.id)}), `Moved ${plural(nodes.length, 'item')} to the trash.`)
   const restore = (nodes: Node[]) => act(() => api.send('POST', '/nodes/restore', {ids: nodes.map(n => n.id)}), `Restored ${plural(nodes.length, 'item')}.`)
   const forever = (nodes: Node[]) => act(() => api.send('POST', '/nodes/delete', {ids: nodes.map(n => n.id)}), `Deleted ${plural(nodes.length, 'item')} forever.`)
   const empty = () => act(() => api.send('POST', '/trash/empty'), 'The trash is empty.')
@@ -636,7 +639,7 @@
           {/if}
           {#if selection.every(editable)}<button type="button" class="fp-button files-button" onclick={() => show('move', selection)}><FolderInput size={16}/> Move</button>{/if}
           <button type="button" class="fp-button files-button" onclick={() => show('copy', selection)}><Copy size={16}/> Copy</button>
-          {#if selection.every(editable)}<button type="button" class="fp-button files-button" disabled={working} onclick={() => trash(selection)}><Trash2 size={16}/> Move to trash</button>{/if}
+          {#if selection.every(editable)}<button type="button" class="fp-button files-button" disabled={working} onclick={() => trash(selection)}><Trash2 size={16}/> {selection.some(n => n.external) ? 'Delete permanently' : 'Move to trash'}</button>{/if}
         {/if}
       </div>
     {/if}
@@ -687,7 +690,7 @@
                 {:else}
                   <span class="files-glyph small" class:folder={node.kind === 'folder'}><Icon size={17}/></span>
                 {/if}
-                <span class="files-name">{node.kind === 'link' && resolved[node.id] ? resolved[node.id]!.title : node.name}{#if node.shared}<Users size={14} class="files-shared-mark" aria-label="Shared"/>{/if}</span>
+                <span class="files-name">{node.kind === 'link' && resolved[node.id] ? resolved[node.id]!.title : node.name}{#if node.shared}<Users size={14} class="files-shared-mark" aria-label="Shared"/>{/if}{#if node.external && node.parent === null}<Cloud size={14} class="files-external-mark" aria-label="External storage"/>{/if}</span>
                 {#if node.kind === 'link' && resolved[node.id] === null}<span class="files-role-badge small">Not available</span>{/if}
                 {#if node.access !== 'owner' && view !== 'files'}<span class="files-role-badge small">{node.access === 'editor' ? 'Editor' : 'Viewer'}</span>{/if}
               </button>
@@ -734,7 +737,7 @@
                       <button type="button" role="menuitem" onclick={() => show('copy', [node])}><Copy size={16}/> Make a copy</button>
                       <button type="button" role="menuitem" onclick={() => show('properties', [node])}><Info size={16}/> Properties</button>
                       {#if editable(node)}
-                        <button type="button" role="menuitem" class="danger" onclick={() => trash([node])}><Trash2 size={16}/> Move to trash</button>
+                        <button type="button" role="menuitem" class="danger" onclick={() => trash([node])}><Trash2 size={16}/> {node.external ? 'Delete permanently' : 'Move to trash'}</button>
                       {/if}
                     {/if}
                   </div>
@@ -825,7 +828,7 @@
           <label class="files-field">Name <input required maxlength="255" bind:value={nameValue} aria-invalid={!!dialogError}/></label>
         {:else if dialog.kind === 'delete'}
           <h2 id="{id}-dialog">Delete forever?</h2>
-          <p>{dialog.nodes.length === 1 ? `“${dialog.nodes[0].name}”` : plural(dialog.nodes.length, 'item')} and everything inside will be deleted permanently. This cannot be undone.</p>
+          <p>{dialog.nodes.length === 1 ? `“${dialog.nodes[0].name}”` : plural(dialog.nodes.length, 'item')} and everything inside will be deleted permanently.{#if dialog.nodes.some(n => n.external)} External storage has no trash.{/if} This cannot be undone.</p>
         {:else if dialog.kind === 'empty'}
           <h2 id="{id}-dialog">Empty trash?</h2>
           <p>All {plural(items.length, 'item')} in the trash will be deleted permanently. This cannot be undone.</p>

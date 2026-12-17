@@ -2518,7 +2518,8 @@
           "access",
           "shared",
           "target",
-          "source"
+          "source",
+          "external"
         ],
         "properties": {
           "id": {
@@ -2623,6 +2624,10 @@
           },
           "source": {
             "$ref": "#/components/schemas/Source"
+          },
+          "external": {
+            "type": "boolean",
+            "description": "In an external folder (PRD 0048): stored on an operator-approved external destination. It has no trash: POST /nodes/trash returns 409 NO_TRASH and POST /nodes/delete removes it permanently."
           }
         }
       },

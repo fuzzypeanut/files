@@ -124,7 +124,7 @@ Criteria are in [PRD 0047](../../prds/Done/0047-files-storage-and-administration
 
 ## PRD 0048 traceability (WebDAV and desktop sync)
 
-Criteria are in [PRD 0048](../../prds/Todo/0048-files-interoperability.md).
+Criteria are in [PRD 0048](../../prds/Done/0048-files-interoperability.md).
 
 | Criterion | Verification |
 | --- | --- |
@@ -134,6 +134,19 @@ Criteria are in [PRD 0048](../../prds/Todo/0048-files-interoperability.md).
 | W-15 | `tests/manifest.sh`: the manifest provides `org.fuzzypeanut.files.webdav` 1.0.0 with the workspace route contract. |
 | D-1, D-2 | Installer `clean-install` and `helm`: the browser issues a credential in Files' Connected devices, `tools/installer/tests/webdav-sync.sh` synchronizes a tree with rclone through the Gateway and back, the `webdav_revoke` phase checks revisions and trash in the Files API, then revokes and gets `401`. |
 | D-3 | Manual: [owner checklist](../../docs/owner-checklist.md#client-interoperability). |
+
+## PRD 0048 increment 2 traceability (external storage)
+
+Criteria are in [PRD 0048](../../prds/Done/0048-files-interoperability.md#increment-2--external-storage-providers). The service suite's test-only `fixture-external` destination is a second bucket on the disposable versitygw server; `denied` names a host Files' test network cannot reach.
+
+| Criterion | Verification |
+| --- | --- |
+| E-1 | `tests/manifest.sh`: the secret reference, egress profile and administration route methods. |
+| E-2 | Unit `store::tests::external_destinations_are_operator_approved_and_complete` (CI job `unit (files)`). |
+| E-3 to E-15 | Service suite phase `external`: administration and its refusals, grants to accounts and an admitted group, storage only in the destination bucket and prefix (also after consolidation), the folder's quota, revisions, no trash, sharing and root restrictions, cross-store copies and refused moves, WebDAV invisibility, one altered byte refused as `CONTENT_CORRUPT`, `503 STORAGE_UNAVAILABLE` for the unreachable destination with native folders unaffected, and removal from the bucket. |
+| E-16 | Installer `clean-install`: `suite.sh files-external-storage` approves a test-only S3-compatible server on the `files-external` network, and the browser phase `external` stores and reads back a file in an external folder on it. `upgrade`: an update from the previous revision, which gains the new network and approval, still succeeds. `helm`: Files' Secret holds both new inputs, its Pod carries the profile label, and no external-storage policy exists by default. |
+| E-17 | Browser suite (`files-browser`): an administrator creates an external folder and grants a member, who sees it marked in Shared with me, uploads into it and is offered permanent deletion. |
+| E-18 | Manual: [owner checklist](../../docs/owner-checklist.md#client-interoperability). |
 
 ## Measurements (service suite, AMD64 development host)
 

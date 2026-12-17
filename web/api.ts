@@ -36,6 +36,9 @@ const messages: Record<string, string> = {
   TOO_MANY_ARCHIVES: 'Wait for your other folder downloads to finish.',
   ACCESS_DENIED: 'You no longer have access to Files.',
   FILES_UNAVAILABLE: 'Files is temporarily unavailable.',
+  NO_TRASH: 'External storage has no trash. Delete the item permanently instead.',
+  UNKNOWN_DESTINATION: 'The operator has not approved this storage destination.',
+  TOO_MANY_FOLDERS: 'This organization has reached its external folder limit.',
 }
 
 export function explain(error: unknown, fallback = 'Something went wrong. Try again.'): string {
