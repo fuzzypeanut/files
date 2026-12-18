@@ -1,0 +1,2 @@
+# Reviewed license exceptions: "<package name> <exact license expression> <reason and obligations>".
+# Strong copyleft, source-available and undeclared licenses must not ship. Keep this list empty if you can.

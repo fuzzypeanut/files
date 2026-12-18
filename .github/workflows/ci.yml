@@ -1,0 +1,58 @@
+# Container builds on AMD64 and ARM64 hosted runners (the backend workload and the frontend module, each a
+# scratch image with an image-contents check), plus the license policy and inventory. Unit, service and
+# browser tests run in the Compatibility workflow against the pinned platform.
+name: CI
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Build the workload and module images
+        run: |
+          docker build -t fp-files:ci .
+          docker build -t fp-files-web:ci -f Web.Dockerfile .
+      - name: Check the image contents
+        run: |
+          # Scratch images: the static binary and its license notices, and the signed module entry; nothing else.
+          check() {
+            local image=$1; shift
+            container=$(docker create "$image" none)
+            docker export "$container" | tar -t | grep -v '/$' | sort >contents.txt
+            docker rm "$container" >/dev/null
+            cat contents.txt
+            printf '%s\n' "$@" | sort >expected.txt
+            extra=$(comm -23 contents.txt expected.txt | grep -vE '^(\.dockerenv|dev/|etc/(hostname|hosts|resolv\.conf|mtab)|proc/|sys/)' || true)
+            missing=$(comm -13 contents.txt expected.txt)
+            if [ -n "$extra$missing" ]; then echo "::error::Unexpected contents in $image. Extra: $extra Missing: $missing"; exit 1; fi
+            echo "$image built for $(docker image inspect "$image" --format '{{.Os}}/{{.Architecture}}')"
+          }
+          check fp-files:ci usr/local/bin/fp-files usr/share/licenses/fp-files/LICENSE usr/share/licenses/fp-files/NOTICE \
+            usr/share/licenses/fp-files/THIRD_PARTY_LICENSES.md
+          check fp-files-web:ci dist/main.js
+  licenses:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: License policy and inventory
+        run: |
+          bash tools/licenses.sh
+          git diff --exit-code THIRD_PARTY_LICENSES.md || {
+            echo "::error::THIRD_PARTY_LICENSES.md is out of date. Run bash tools/licenses.sh and commit the result."
+            exit 1
+          }

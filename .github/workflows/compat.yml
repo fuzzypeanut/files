@@ -1,0 +1,40 @@
+# Platform compatibility (compat/README.md): Files' unit tests, signed manifest, service suite and browser
+# suite against Authorization, the PostgreSQL deployment, the SDK, the design system and the Shell's browser
+# fixture of the platform pinned in compat/suite.json, on every change on AMD64 and ARM64, and weekly (or on
+# demand) against the latest platform.
+name: Compatibility
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "53 5 * * 1"
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  compat:
+    name: ${{ matrix.suite }} (${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && 'latest' || 'pinned' }}, ${{ matrix.runner }})
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [service, browser]
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Compatibility suite
+        env:
+          MODE: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && 'latest' || 'pinned' }}
+          SUITE: ${{ matrix.suite }}
+          FP_FILES_SCREENSHOTS: ${{ runner.temp }}/files-evidence
+        run: bash tests/compat.sh "$MODE" "$SUITE"
+      - if: always() && matrix.suite == 'browser'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: browser-screenshots-${{ matrix.runner }}
+          path: ${{ runner.temp }}/files-evidence
+          if-no-files-found: ignore
