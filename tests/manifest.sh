@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
-# Build a throwaway signed Files manifest from the current sources and validate it against the platform schema.
+# Build a throwaway signed Files manifest from the current sources and validate it against the platform schema
+# (FP_PLATFORM_DIR, the platform checkout tests/compat.sh fetches) and its authoritative Office contract.
 set -euo pipefail
 python=python@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
-dist=${FP_TEST_DIST:-$PWD/components/files/dist}
-docker run --rm --network bridge -v "$PWD/components/files:/files:ro" -v "$PWD/contracts:/contracts:ro" -v "$dist:/dist:ro" "$python" sh -ec '
-    pip install -q --disable-pip-version-check --no-cache-dir --require-hashes -r /contracts/conformance/requirements.lock >/dev/null
+cd "$(dirname "$0")/.."
+platform=$(cd "${FP_PLATFORM_DIR:?Set FP_PLATFORM_DIR to a platform checkout, or run bash tests/compat.sh}" && pwd)
+dist=${FP_TEST_DIST:?Set FP_TEST_DIST to the built module}
+docker run --rm --network bridge -v "$PWD:/files:ro" -v "$platform/contracts:/contracts:ro" -v "$dist:/dist:ro" "$python" sh -ec '
+    pip install -q --disable-pip-version-check --no-cache-dir --require-hashes -r /files/tests/manifest-requirements.lock >/dev/null
     work=$(mktemp -d); mkdir -p "$work/operator" "$work/ca" "$work/packages"
     openssl genpkey -algorithm ED25519 -out "$work/ca/publisher.key"
     public=$(openssl pkey -in "$work/ca/publisher.key" -pubout -outform DER | tail -c 32 | base64 | tr "+/" "-_" | tr -d "=")

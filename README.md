@@ -1,6 +1,25 @@
 # Files
 
-Native FuzzyPeanut file management ([PRD](../../prds/Done/0013-files-native.md)). A Rust service owns its PostgreSQL metadata: folders, names, content references, checksums and storage accounting. File content is stored as verified chunk objects in operator-approved S3-compatible storage, under an organization-scoped namespace. A Svelte 5 module mounts in the Shell.
+Native FuzzyPeanut file management ([PRD](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/prds/Done/0013-files-native.md)). A Rust service owns its PostgreSQL metadata: folders, names, content references, checksums and storage accounting. File content is stored as verified chunk objects in operator-approved S3-compatible storage, under an organization-scoped namespace. A Svelte 5 module mounts in the Shell.
+
+This is a native application of [FuzzyPeanut](https://github.com/fuzzypeanut/fuzzypeanut). It was split from `components/files` of the platform repository with its history (PRD 0052, step 4) and follows the layout of the [plugin template](https://github.com/fuzzypeanut/plugin-template-rust) (application option), keeping its existing source layout. During the transition the platform repository still builds and installs its own copy, so a change to Files lands in both repositories in the same form. The platform switches to this repository's signed releases once those exist (PRD 0052 R-5 to R-7).
+
+## Develop and test
+
+You need Docker (with Compose), bash, git and tar. Everything else runs in pinned containers.
+
+```bash
+docker build -t fp-files:dev .                        # backend: static musl binary in a scratch image
+docker build -t fp-files-web:dev -f Web.Dockerfile .  # frontend: /dist/main.js in a scratch image
+bash tests/compat.sh                 # unit, manifest, service and browser suites against the pinned platform
+bash tests/compat.sh pinned service  # or one suite: service (unit, manifest, service) or browser
+bash tests/compat.sh latest          # the same against the latest platform
+bash tools/licenses.sh               # license policy; regenerates THIRD_PARTY_LICENSES.md
+```
+
+The Rust SDK (`Cargo.toml`) and the design system (`Web.Dockerfile`) come from the platform repository at the exact commit pinned in [compat/suite.json](compat/suite.json), until they are published at the beta (PRD 0052 D-3). `tests/compat.sh` fails if the three pins differ. CI builds both images on AMD64 and ARM64 with an image-contents check, runs the license policy, DCO and public-history checks, and runs the service and browser suites against the pinned platform on both architectures on every pull request, and against the latest platform weekly. Every compatibility bug becomes a regression test under `tests/compat/` here and in each other repository involved.
+
+`tests/signed/` (signed Compose and Restricted K3s qualification) and `tests/owner-dev.mjs` still run from the platform repository's `components/files` until Files installs from its own releases (PRD 0052 R-6).
 
 ## Increment 1
 
@@ -41,12 +60,12 @@ The deployment controller delivers them read-only:
 - `secretRefs: [files-storage-credential]` at `/run/fp/application/secrets/files-storage-credential`. JSON: `{"accessKeyId": "…", "secretAccessKey": "…"}`.
 - `egressProfiles: [files-object-storage]` at `/run/fp/application/egress/files-object-storage.json`. JSON: `{"endpoint": {"host": "storage", "port": 7070}, "ca": "<PEM>", "bucket": "fuzzypeanut-files", "region": "us-east-1", "prefix": "files", "memberQuotaBytes": 10737418240}`. TLS is required.
 
-- `secretRefs: [files-external-storage-credential]` and `egressProfiles: [files-external-storage]` (PRD 0048 increment 2), at `/run/fp/application/secrets/files-external-storage-credential` and `/run/fp/application/egress/files-external-storage.json`: the operator-approved S3-compatible destinations for external folders, `{"destinations": [{"id", "name", "endpoint": {"host", "port"}, "bucket", "region"?, "prefix"?, "ca"?}]}` (at most 16), and their credentials, `{"<id>": {"accessKeyId", "secretAccessKey"}}`. Both are optional for the service; the installer delivers an empty list and `{}`. HTTPS only; without `ca`, Mozilla's public roots are trusted. `suite.sh files-external-storage FILE` writes both ([INSTALL.md](../../INSTALL.md), section 8).
+- `secretRefs: [files-external-storage-credential]` and `egressProfiles: [files-external-storage]` (PRD 0048 increment 2), at `/run/fp/application/secrets/files-external-storage-credential` and `/run/fp/application/egress/files-external-storage.json`: the operator-approved S3-compatible destinations for external folders, `{"destinations": [{"id", "name", "endpoint": {"host", "port"}, "bucket", "region"?, "prefix"?, "ca"?}]}` (at most 16), and their credentials, `{"<id>": {"accessKeyId", "secretAccessKey"}}`. Both are optional for the service; the installer delivers an empty list and `{}`. HTTPS only; without `ca`, Mozilla's public roots are trusted. `suite.sh files-external-storage FILE` writes both ([INSTALL.md](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/INSTALL.md), section 8).
 
 Without the first two inputs Files does not start, and an invalid external destination stops it too. Readiness requires both the database and the primary storage bucket; an unreachable external destination affects only its folders. Browsers never receive storage credentials.
 
 ## Not yet implemented
 
-- Cross-application capabilities (Increment 3; [proposed contracts](../../prds/Done/files-capabilities.md)).
+- Cross-application capabilities (Increment 3; [proposed contracts](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/prds/Done/files-capabilities.md)).
 - External storage from member-added credentials, consumer cloud drives and WebDAV mounts (deferred by the owner decision of 2026-12-15; PRD 0048 increment 2 covers operator-approved S3-compatible destinations).
 - Local filesystem storage: this needs a provisioned writable storage location, a deployment contract not yet defined.

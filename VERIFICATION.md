@@ -1,14 +1,14 @@
 # Files verification
 
-Acceptance rows are F1-01 to F1-17 (Increment 1) and F2-01 to F2-11 (Increment 2) in the [Files PRD](../../prds/Done/0013-files-native.md).
+Acceptance rows are F1-01 to F1-17 (Increment 1) and F2-01 to F2-11 (Increment 2) in the [Files PRD](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/prds/Done/0013-files-native.md).
 
 - **Service:** `bash components/files/tests/run.sh` runs the Files image against:
   - disposable PostgreSQL over TLS;
   - the real Authorization service with synthetic proofs;
   - versitygw v1.11.0 (test-only, Apache-2.0) over TLS, with a POSIX backend on a disposable volume.
 
-  Inputs are mounted at the controller's delivery paths. [Results](../../docs/evidence/files/service-suite.txt).
-- **Browser:** `FP_TEST_SUITE=ui bash components/files/tests/run.sh`. Chromium drives the built signed-entry bundle in a fixture host that serves the Shell's Content-Security-Policy and mount contract, including the remount on navigation. Requests reach the real service and storage. This is not the signed Shell. [Results](../../docs/evidence/files/browser-suite.txt) · [Screenshots](../../docs/evidence/files/increment-1/)
+  Inputs are mounted at the controller's delivery paths. [Results](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/docs/evidence/files/service-suite.txt).
+- **Browser:** `FP_TEST_SUITE=ui bash components/files/tests/run.sh`. Chromium drives the built signed-entry bundle in a fixture host that serves the Shell's Content-Security-Policy and mount contract, including the remount on navigation. Requests reach the real service and storage. This is not the signed Shell. [Results](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/docs/evidence/files/browser-suite.txt) · [Screenshots](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/docs/evidence/files/increment-1/)
 - **Unit:** `cargo test` in the build image covers names, numbering, cursors, previews, sniffing, ranges and storage configuration.
 - **Signed:** `FP_FILES_QUAL_K3S=1 bash components/files/tests/signed/qualify.sh` uses an isolated Compose project `fp-files-qual` on loopback ports 38443 and 38444, plus a disposable Restricted K3s node, both built from this branch.
 
@@ -34,7 +34,7 @@ Acceptance rows are F1-01 to F1-17 (Increment 1) and F2-01 to F2-11 (Increment 2
 
 ## Increment 2 traceability
 
-The service suite runs against the real Authorization service with scoped group membership. The operator admits `files-team` for Files in `org-first`; `other-team` is not admitted; and a policy revision removes a member from the group mid-run. [Screenshots](../../docs/evidence/files/increment-2/)
+The service suite runs against the real Authorization service with scoped group membership. The operator admits `files-team` for Files in `org-first`; `other-team` is not admitted; and a policy revision removes a member from the group mid-run. [Screenshots](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/docs/evidence/files/increment-2/)
 
 | ID | Evidence |
 | --- | --- |
@@ -51,7 +51,7 @@ The service suite runs against the real Authorization service with scoped group 
 
 ## Cross-application capabilities traceability
 
-Contract commit `8f668ba` ([specification](../../prds/Done/files-capabilities.md)). Evidence: [service](../../docs/evidence/files/capabilities/service-suite.txt) (40 checks), [browser](../../docs/evidence/files/capabilities/browser-suite.txt) (32 checks), [manifest](../../docs/evidence/files/capabilities/manifest.txt) and [screenshots](../../docs/evidence/files/capabilities/). Migration `0003` adds links and source labels.
+Contract commit `8f668ba` ([specification](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/prds/Done/files-capabilities.md)). Evidence: [service](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/docs/evidence/files/capabilities/service-suite.txt) (40 checks), [browser](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/docs/evidence/files/capabilities/browser-suite.txt) (32 checks), [manifest](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/docs/evidence/files/capabilities/manifest.txt) and [screenshots](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/docs/evidence/files/capabilities/). Migration `0003` adds links and source labels.
 
 | ID | Verification |
 | --- | --- |
@@ -63,15 +63,15 @@ Contract commit `8f668ba` ([specification](../../prds/Done/files-capabilities.md
 | C-6 | Browser, against the clearly identified in-memory Office fixture in `tests/ui/host.py` (Documents bound; Spreadsheets bound but unavailable): Office view, link, New document, Open as document (verified chunk import), Save a copy (digest-verified export), search groups, not-available targets and unbound behavior. Real Office providers, Mail and signed qualification (C-7 to C-9) are not done. |
 | C-7 | Mail-owned, on `prd/mail-native`: Attach from Files and Save to Files, verified through both signed applications in one organization on isolated Compose (`components/mail/tests/signed/files-interop.sh`). The recipient's mailbox and Files' content API confirmed identical SHA-256 digests; a file trashed between listing and transfer was refused; sending granted no access to the original. See `components/mail/VERIFICATION.md`. |
 
-**Reconciled with main `aaf12b9`** (merge `00f1e94`, fixes `41073a5`). Public Styling, recipient discovery and the sharing controls are preserved. Self-shares are rejected before the recipient directory check. The suites now run Authorization's recipient broker with a clearly identified Identity stub, and the browser suite uses the recipient picker. Service suite: 40 PASS. Browser suite: 32 PASS. [Evidence](../../docs/evidence/files/reconciled-aaf12b9)
+**Reconciled with main `aaf12b9`** (merge `00f1e94`, fixes `41073a5`). Public Styling, recipient discovery and the sharing controls are preserved. Self-shares are rejected before the recipient directory check. The suites now run Authorization's recipient broker with a clearly identified Identity stub, and the browser suite uses the recipient picker. Service suite: 40 PASS. Browser suite: 32 PASS. [Evidence](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/docs/evidence/files/reconciled-aaf12b9)
 
-**Office link privacy and contract errors** (`51564ec`, `ae27477`, `2d81595`). A link's stored name is an alias the member assigns, never provider metadata. Files' own flows (Add to My files, New document, Open as) now store a neutral alias such as "Linked document", numbered when repeated, instead of the provider's title. The title is shown only from a fresh resolution that the provider authorizes for the viewer, and earlier answers are discarded before each listing. Files search, duplicate numbering and stored names therefore disclose nothing about the target. Malformed query strings now return the versioned `INVALID_REQUEST` JSON error instead of axum's plain-text 400. Link content reads were already `404 NOT_FOUND`, identical to missing and unreadable entries. The 400 seen in the Office qualifications came from a probe that read `link.id`, which is undefined (the identifier is `reference.id`). Upload completion audits inside its transaction, so a committed file is never reported as failed. Service suite: 41 PASS. Browser suite: 32 PASS. [Evidence](../../docs/evidence/files/office-privacy)
+**Office link privacy and contract errors** (`51564ec`, `ae27477`, `2d81595`). A link's stored name is an alias the member assigns, never provider metadata. Files' own flows (Add to My files, New document, Open as) now store a neutral alias such as "Linked document", numbered when repeated, instead of the provider's title. The title is shown only from a fresh resolution that the provider authorizes for the viewer, and earlier answers are discarded before each listing. Files search, duplicate numbering and stored names therefore disclose nothing about the target. Malformed query strings now return the versioned `INVALID_REQUEST` JSON error instead of axum's plain-text 400. Link content reads were already `404 NOT_FOUND`, identical to missing and unreadable entries. The 400 seen in the Office qualifications came from a probe that read `link.id`, which is undefined (the identifier is `reference.id`). Upload completion audits inside its transaction, so a committed file is never reported as failed. Service suite: 41 PASS. Browser suite: 32 PASS. [Evidence](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/docs/evidence/files/office-privacy)
 
 Signed verification with the real Documents, Spreadsheets and Presentations providers, Mail and a second member is recorded in `components/mail/VERIFICATION.md` (Files and Office interoperability). A folder shared with the member showed only aliases as Not available, with no title in listings, search or page text. That held before any grant, after an individual Documents grant was revoked, after office-team membership was withdrawn and after in-page navigation. Requests naming another organization were denied without metadata.
 
 ## PRD 0047 traceability
 
-Criteria are in [PRD 0047](../../prds/Done/0047-files-storage-and-administration.md). CI runs the service suite (`service (files)`), the browser suite (`files-browser`, screenshots uploaded as an artifact), the manifest check (`frontend (files)`) and the Registry unit tests (`unit (registry)`).
+Criteria are in [PRD 0047](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/prds/Done/0047-files-storage-and-administration.md). CI runs the service suite (`service (files)`), the browser suite (`files-browser`, screenshots uploaded as an artifact), the manifest check (`frontend (files)`) and the Registry unit tests (`unit (registry)`).
 
 | ID | Evidence |
 | --- | --- |
@@ -86,7 +86,7 @@ Criteria are in [PRD 0047](../../prds/Done/0047-files-storage-and-administration
 **`1.0.0-dev.2` (Increment 2):**
 
 - Candidate `sha256:f4c5819d47d5878aef0619b9975faa0d50eac96a497d182a8d6c8ac27c7e2b6f`, OCI image `sha256:7d9ffa7cc9fb1471d2430fc8fc5e84a9b2dc4e2d08039323e63fe5d4d55fcab2`.
-- Passed on isolated Compose and Restricted K3s at `4916b40`, with migration `0002` applied by the controller: [results](../../docs/evidence/files/signed/qualification.txt) (31 checks) · [screenshots](../../docs/evidence/files/signed/).
+- Passed on isolated Compose and Restricted K3s at `4916b40`, with migration `0002` applied by the controller: [results](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/docs/evidence/files/signed/qualification.txt) (31 checks) · [screenshots](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/docs/evidence/files/signed/).
 - The run repeated every `1.0.0-dev.1` check. It also exercised version upload, history and restore and a folder ZIP download through the real Shell on both targets.
 
 **`1.0.0-dev.1` (Increment 1):**
@@ -97,7 +97,7 @@ Criteria are in [PRD 0047](../../prds/Done/0047-files-storage-and-administration
 
 ## PRD 0047 R2 traceability (storage object consolidation)
 
-Criteria are in [PRD 0047](../../prds/Done/0047-files-storage-and-administration.md#r2--storage-object-consolidation). CI runs the service suite (`service (files)`). Migration `0005` adds the blob layout.
+Criteria are in [PRD 0047](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/prds/Done/0047-files-storage-and-administration.md#r2--storage-object-consolidation). CI runs the service suite (`service (files)`). Migration `0005` adds the blob layout.
 
 | ID | Evidence |
 | --- | --- |
@@ -109,13 +109,13 @@ Criteria are in [PRD 0047](../../prds/Done/0047-files-storage-and-administration
 
 ## Persistent owner-dev deployment
 
-- Signed `1.0.0-dev.2` (the same candidate and OCI image as above) was regression-qualified on Compose and Restricted K3s at the merged baseline: [results](../../docs/evidence/files/signed/qualification-merged.txt).
+- Signed `1.0.0-dev.2` (the same candidate and OCI image as above) was regression-qualified on Compose and Restricted K3s at the merged baseline: [results](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/docs/evidence/files/signed/qualification-merged.txt).
 - Installed into `owner-contacts` with `owner-dev.sh files` at Registry generation 111. Existing application data was fingerprinted before and after the rollout and preserved.
-- [`tests/owner-dev.mjs`](tests/owner-dev.mjs) ran against the loopback Shell with three temporary synthetic accounts. It covered navigation across all seven applications and these Files workflows: folders, upload and download, resumable transfer, sharing with an individual and a group, inherited access, withdrawal of both grants, version restore, trash restore, quota enforcement, the ZIP archive, and persistence across Files workload and storage provider restarts: [evidence](../../docs/evidence/files/owner-dev/verification.txt).
+- [`tests/owner-dev.mjs`](tests/owner-dev.mjs) ran against the loopback Shell with three temporary synthetic accounts. It covered navigation across all seven applications and these Files workflows: folders, upload and download, resumable transfer, sharing with an individual and a group, inherited access, withdrawal of both grants, version restore, trash restore, quota enforcement, the ZIP archive, and persistence across Files workload and storage provider restarts: [evidence](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/docs/evidence/files/owner-dev/verification.txt).
 
 ## PRD 0047 R4 traceability
 
-Criteria are in [PRD 0047](../../prds/Done/0047-files-storage-and-administration.md). CI runs the browser suite as `files-browser` (screenshots uploaded as an artifact).
+Criteria are in [PRD 0047](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/prds/Done/0047-files-storage-and-administration.md). CI runs the browser suite as `files-browser` (screenshots uploaded as an artifact).
 
 | Criterion | Verification |
 | --- | --- |
@@ -124,7 +124,7 @@ Criteria are in [PRD 0047](../../prds/Done/0047-files-storage-and-administration
 
 ## PRD 0048 traceability (WebDAV and desktop sync)
 
-Criteria are in [PRD 0048](../../prds/Done/0048-files-interoperability.md).
+Criteria are in [PRD 0048](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/prds/Done/0048-files-interoperability.md).
 
 | Criterion | Verification |
 | --- | --- |
@@ -133,11 +133,11 @@ Criteria are in [PRD 0048](../../prds/Done/0048-files-interoperability.md).
 | W-14 | Identity unit `webdav_is_a_separate_device_protocol`; the complete-suite `webdav` phase issues a real credential. |
 | W-15 | `tests/manifest.sh`: the manifest provides `org.fuzzypeanut.files.webdav` 1.0.0 with the workspace route contract. |
 | D-1, D-2 | Installer `clean-install` and `helm`: the browser issues a credential in Files' Connected devices, `tools/installer/tests/webdav-sync.sh` synchronizes a tree with rclone through the Gateway and back, the `webdav_revoke` phase checks revisions and trash in the Files API, then revokes and gets `401`. |
-| D-3 | Manual: [owner checklist](../../docs/owner-checklist.md#client-interoperability). |
+| D-3 | Manual: [owner checklist](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/docs/owner-checklist.md#client-interoperability). |
 
 ## PRD 0048 increment 2 traceability (external storage)
 
-Criteria are in [PRD 0048](../../prds/Done/0048-files-interoperability.md#increment-2--external-storage-providers). The service suite's test-only `fixture-external` destination is a second bucket on the disposable versitygw server; `denied` names a host Files' test network cannot reach.
+Criteria are in [PRD 0048](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/prds/Done/0048-files-interoperability.md#increment-2--external-storage-providers). The service suite's test-only `fixture-external` destination is a second bucket on the disposable versitygw server; `denied` names a host Files' test network cannot reach.
 
 | Criterion | Verification |
 | --- | --- |
@@ -146,8 +146,8 @@ Criteria are in [PRD 0048](../../prds/Done/0048-files-interoperability.md#increm
 | E-3 to E-15 | Service suite phase `external`: administration and its refusals, grants to accounts and an admitted group, storage only in the destination bucket and prefix (also after consolidation), the folder's quota, revisions, no trash, sharing and root restrictions, cross-store copies and refused moves, WebDAV invisibility, one altered byte refused as `CONTENT_CORRUPT`, `503 STORAGE_UNAVAILABLE` for the unreachable destination with native folders unaffected, and removal from the bucket. |
 | E-16 | Installer `clean-install`: `suite.sh files-external-storage` approves a test-only S3-compatible server on the `files-external` network, and the browser phase `external` stores and reads back a file in an external folder on it. `upgrade`: an update from the previous revision, which gains the new network and approval, still succeeds. `helm`: Files' Secret holds both new inputs, its Pod carries the profile label, and no external-storage policy exists by default. |
 | E-17 | Browser suite (`files-browser`): an administrator creates an external folder and grants a member, who sees it marked in Shared with me, uploads into it and is offered permanent deletion. |
-| E-18 | Manual: [owner checklist](../../docs/owner-checklist.md#client-interoperability). |
+| E-18 | Manual: [owner checklist](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/docs/owner-checklist.md#client-interoperability). |
 
 ## Measurements (service suite, AMD64 development host)
 
-Recorded in the [service evidence](../../docs/evidence/files/service-suite.txt). These are from a single run with the signed image. They include the test client's TLS, Authorization checks per request, SHA-256 verification and the S3 round trip. These are development-host figures, not capacity claims. ARM64 and Raspberry Pi-class measurements are not done.
+Recorded in the [service evidence](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/docs/evidence/files/service-suite.txt). These are from a single run with the signed image. They include the test client's TLS, Authorization checks per request, SHA-256 verification and the S3 round trip. These are development-host figures, not capacity claims. ARM64 and Raspberry Pi-class measurements are not done.

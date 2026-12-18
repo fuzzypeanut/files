@@ -1,0 +1,48 @@
+# Public history guard. This repository was split from github.com/fuzzypeanut/fuzzypeanut with
+# git filter-repo (components/files), so its history starts at the same publication snapshot
+# (https://github.com/fuzzypeanut/fuzzypeanut/blob/main/docs/source-history.md). Any history with a
+# different root, such as private pre-publication history, fails. Optionally, commits whose author or
+# committer address appears in the BLOCKED_COMMIT_EMAILS secret (one per line) fail too. Required on main.
+name: History
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  public-history:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check the single publication root
+        env:
+          SUBJECT: "FuzzyPeanut native groupware: public development preview"
+          IDENTITY: "1096923+trollboy@users.noreply.github.com"
+        run: |
+          roots=$(git rev-list --max-parents=0 HEAD)
+          if [ "$(printf '%s\n' "$roots" | wc -l)" -ne 1 ]; then
+            echo "::error::History has more than one root commit: $(printf '%s ' "$roots"). Only the public snapshot history may be merged."
+            exit 1
+          fi
+          if [ "$(git log -1 --format=%s "$roots")" != "$SUBJECT" ] || [ "$(git log -1 --format=%ae "$roots")" != "$IDENTITY" ]; then
+            echo "::error::Root commit $roots is not the public publication snapshot."
+            exit 1
+          fi
+      - name: Check blocked commit addresses
+        env:
+          BLOCKED: ${{ secrets.BLOCKED_COMMIT_EMAILS }}
+          RANGE: ${{ github.event_name == 'pull_request' && format('{0}..{1}', github.event.pull_request.base.sha, github.event.pull_request.head.sha) || format('{0}..{1}', github.event.before, github.sha) }}
+        run: |
+          if [ -z "$BLOCKED" ]; then echo "No blocked addresses configured."; exit 0; fi
+          case "$RANGE" in 0000000000000000000000000000000000000000..*) RANGE=HEAD;; esac
+          printf '%s\n' "$BLOCKED" | tr '[:upper:]' '[:lower:]' | sed '/^$/d' >"$RUNNER_TEMP/blocked"
+          found=$(git log --format='%H %ae%n%H %ce' "$RANGE" | tr '[:upper:]' '[:lower:]' | grep -wFf "$RUNNER_TEMP/blocked" | cut -d' ' -f1 | sort -u || true)
+          if [ -n "$found" ]; then
+            echo "::error::Commits use a blocked address: $(printf '%s ' "$found"). Recommit them with your public identity."
+            exit 1
+          fi
