@@ -1,0 +1,4 @@
+# Trivy exceptions for the backend image scan (tools/release.sh image), in Trivy's ignorefile format: one CVE per
+# line with an exp:YYYY-MM-DD expiry, after a comment giving the package, image, upstream status and why it is
+# accepted. Only an owner-approved finding that has no fix belongs here; keep this list empty if you can.
+# tools/release.sh refuses an entry without an expiry or past it, and the scan log lists every suppressed finding.
