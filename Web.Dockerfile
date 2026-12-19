@@ -4,7 +4,7 @@ FROM node@sha256:49f7adaf9f1574bc45c20ea317139b39a59d7e758d0e93745e112fd85cb4262
 # The design system is not yet on npm (PRD 0052 D-3). Share.svelte imports it from the platform repository
 # at this exact commit, which must equal the platform commit in compat/suite.json; tests/compat.sh checks it
 # and overrides it for the latest-platform run.
-ARG FP_PLATFORM_COMMIT=0f1edd60b034a8d4393c4c843239e4e0cb4d9b23
+ARG FP_PLATFORM_COMMIT=1cddcf95062e730f78f2f335af845c3700c6186f
 RUN git init -q /tmp/platform && \
     git -C /tmp/platform fetch -q --depth 1 https://github.com/fuzzypeanut/fuzzypeanut "$FP_PLATFORM_COMMIT" && \
     test "$(git -C /tmp/platform rev-parse FETCH_HEAD)" = "$FP_PLATFORM_COMMIT" && \
