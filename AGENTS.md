@@ -20,6 +20,7 @@ AGENTS.md, SPECIFICATION.md and docs/security.md before changing behavior. They 
 - Releases: `tools/release.sh` and `.github/workflows/release.yml` (README, "Releasing"; skill `release`). Pull requests
   run a dry run with test-only keys and install it on the pinned platform (`tests/install.sh`, CI only). Nothing is
   published before the beta (PRD 0052 D-3); add a Trivy exception only with the owner's approval and an expiry.
+  The binary is built with `cargo auditable` and embeds its dependency list, so Trivy scans its Rust crates.
 - Every compatibility bug becomes a regression test under `tests/compat/`, and its counterpart in each
   other repository involved (`compat/README.md`).
 - Sign off every commit (`git commit -s`). Apache-2.0; keep `THIRD_PARTY_LICENSES.md` current. Never commit
