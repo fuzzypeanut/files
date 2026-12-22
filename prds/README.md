@@ -2,6 +2,10 @@
 
 Product requirements for Files. They were moved here from the [platform repository](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/prds/README.md) on 2026-12-22; their earlier history is there.
 
+## Open
+
+- [0068 Files: settings levels](Todo/0068-files-settings-levels.md)
+
 ## Done
 
 - [0013-2 Files increment 2: sharing and revision management](Done/0013-2-files-sharing-and-revisions.md)
