@@ -1,6 +1,6 @@
 # Files verification
 
-Acceptance rows are F1-01 to F1-17 (Increment 1) and F2-01 to F2-11 (Increment 2) in the [Files PRD](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/prds/Done/0013-files-native.md).
+Acceptance rows are F1-01 to F1-17 (Increment 1) and F2-01 to F2-11 (Increment 2) in the [Files PRD](prds/Done/0013-files-native.md).
 
 - **Service:** `bash components/files/tests/run.sh` runs the Files image against:
   - disposable PostgreSQL over TLS;
@@ -71,7 +71,7 @@ Signed verification with the real Documents, Spreadsheets and Presentations prov
 
 ## PRD 0047 traceability
 
-Criteria are in [PRD 0047](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/prds/Done/0047-files-storage-and-administration.md). CI runs the service suite (`service (files)`), the browser suite (`files-browser`, screenshots uploaded as an artifact), the manifest check (`frontend (files)`) and the Registry unit tests (`unit (registry)`).
+Criteria are in [PRD 0047](prds/Done/0047-files-storage-and-administration.md). CI runs the service suite (`service (files)`), the browser suite (`files-browser`, screenshots uploaded as an artifact), the manifest check (`frontend (files)`) and the Registry unit tests (`unit (registry)`).
 
 | ID | Evidence |
 | --- | --- |
@@ -97,7 +97,7 @@ Criteria are in [PRD 0047](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/
 
 ## PRD 0047 R2 traceability (storage object consolidation)
 
-Criteria are in [PRD 0047](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/prds/Done/0047-files-storage-and-administration.md#r2--storage-object-consolidation). CI runs the service suite (`service (files)`). Migration `0005` adds the blob layout.
+Criteria are in [PRD 0047](prds/Done/0047-files-storage-and-administration.md#r2--storage-object-consolidation). CI runs the service suite (`service (files)`). Migration `0005` adds the blob layout.
 
 | ID | Evidence |
 | --- | --- |
@@ -115,7 +115,7 @@ Criteria are in [PRD 0047](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/
 
 ## PRD 0047 R4 traceability
 
-Criteria are in [PRD 0047](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/prds/Done/0047-files-storage-and-administration.md). CI runs the browser suite as `files-browser` (screenshots uploaded as an artifact).
+Criteria are in [PRD 0047](prds/Done/0047-files-storage-and-administration.md). CI runs the browser suite as `files-browser` (screenshots uploaded as an artifact).
 
 | Criterion | Verification |
 | --- | --- |
@@ -124,7 +124,7 @@ Criteria are in [PRD 0047](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/
 
 ## PRD 0048 traceability (WebDAV and desktop sync)
 
-Criteria are in [PRD 0048](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/prds/Done/0048-files-interoperability.md).
+Criteria are in [PRD 0048](prds/Done/0048-files-interoperability.md).
 
 | Criterion | Verification |
 | --- | --- |
@@ -137,7 +137,7 @@ Criteria are in [PRD 0048](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/
 
 ## PRD 0048 increment 2 traceability (external storage)
 
-Criteria are in [PRD 0048](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/prds/Done/0048-files-interoperability.md#increment-2--external-storage-providers). The service suite's test-only `fixture-external` destination is a second bucket on the disposable versitygw server; `denied` names a host Files' test network cannot reach.
+Criteria are in [PRD 0048](prds/Done/0048-files-interoperability.md#increment-2--external-storage-providers). The service suite's test-only `fixture-external` destination is a second bucket on the disposable versitygw server; `denied` names a host Files' test network cannot reach.
 
 | Criterion | Verification |
 | --- | --- |
