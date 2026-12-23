@@ -12,8 +12,7 @@ AGENTS.md, SPECIFICATION.md and docs/security.md before changing behavior. They 
 - Public contracts and data ownership do not change in this repository without the matching platform
   change. No platform source is copied in: the SDK and design system are pinned to the platform commit in
   `compat/suite.json`, and `tests/compat.sh` fetches that platform for the tests.
-- Until the platform's `components/files` is removed (PRD 0052 R-7), land every change here and there in
-  the same form.
+- This repository is the sole authoritative implementation under PRD 0052. All application changes and application-specific tests land here only; the former internal platform copy is frozen pending removal (R-7). Platform integration consumes signed standalone artifacts through the plugin ecosystem. Do not mirror changes into the platform.
 - PRDs for Files are in `prds/` ([index](prds/README.md)). PRDs for the platform or several applications, the shared numbering
   and the execution order are in the platform repository.
 - Migrations are forward-only and run with the migration role; the runtime role cannot change the schema.
