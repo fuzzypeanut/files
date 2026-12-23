@@ -544,7 +544,8 @@ pub async fn restore(State(app): State<Arc<App>>, headers: HeaderMap, bytes: Byt
     let mut restored = Vec::new();
     for id in &request.ids {
         let node = owned(&mut tx, &who, *id).await?;
-        let root: Option<Uuid> = sqlx::query_scalar("SELECT trash_root FROM node WHERE id=$1").bind(node.id).fetch_one(&mut *tx).await?;
+        let root: Option<Uuid> = sqlx::query_scalar("SELECT trash_root FROM node WHERE id=$1 FOR UPDATE")
+            .bind(node.id).fetch_optional(&mut *tx).await?.flatten();
         if root != Some(node.id) { return Err(MISSING) }
         let parent_live = match node.parent {
             Some(parent) => sqlx::query_scalar::<_, bool>("SELECT trashed_at IS NULL FROM node WHERE id=$1").bind(parent).fetch_one(&mut *tx).await?,
@@ -591,7 +592,7 @@ pub async fn delete(State(app): State<Arc<App>>, headers: HeaderMap, bytes: Byte
             purge(&mut tx, &who.organization, node.owner, node.id).await?;
             continue;
         }
-        let root: Option<Option<Uuid>> = sqlx::query_scalar("SELECT trash_root FROM node WHERE organization=$1 AND owner=$2 AND id=$3")
+        let root: Option<Option<Uuid>> = sqlx::query_scalar("SELECT trash_root FROM node WHERE organization=$1 AND owner=$2 AND id=$3 FOR UPDATE")
             .bind(&who.organization).bind(who.id).bind(id).fetch_optional(&mut *tx).await?;
         if root != Some(Some(*id)) {
             return Err(Fault(StatusCode::CONFLICT, "NOT_IN_TRASH", "Move items to the trash before deleting them permanently."));
@@ -606,7 +607,7 @@ pub async fn delete(State(app): State<Arc<App>>, headers: HeaderMap, bytes: Byte
 pub async fn empty_trash(State(app): State<Arc<App>>, headers: HeaderMap) -> Reply {
     let who = actor(&app, &headers).await?;
     let mut tx = app.db.begin().await?;
-    let roots: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM node WHERE organization=$1 AND owner=$2 AND id=trash_root")
+    let roots: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM node WHERE organization=$1 AND owner=$2 AND id=trash_root ORDER BY id FOR UPDATE")
         .bind(&who.organization).bind(who.id).fetch_all(&mut *tx).await?;
     for id in &roots { purge(&mut tx, &who.organization, who.id, *id).await?; }
     tx.commit().await?;
@@ -898,7 +899,18 @@ pub async fn apply_retention(app: &App) -> Result<(), Fault> {
         .fetch_all(&app.db).await?;
     for (organization, owner, id) in due {
         let mut tx = app.db.begin().await?;
-        purge(&mut tx, &organization, owner, id).await?;
+        // The scan is only a candidate list. A restore or retention change can commit
+        // while we wait for this root. Read the policy in a fresh statement after locking.
+        let locked: Option<Uuid> = sqlx::query_scalar("SELECT id FROM node
+            WHERE organization=$1 AND owner=$2 AND id=$3 AND trash_root=id FOR UPDATE")
+            .bind(&organization).bind(owner).bind(id).fetch_optional(&mut *tx).await?;
+        if locked.is_some() {
+            let expired: bool = sqlx::query_scalar("SELECT EXISTS (SELECT FROM node n
+                LEFT JOIN retention r ON r.organization=n.organization AND r.actor=n.owner
+                WHERE n.id=$1 AND n.trashed_at < clock_timestamp() - make_interval(days => coalesce(r.trash_days, 30)))")
+                .bind(id).fetch_one(&mut *tx).await?;
+            if expired { purge(&mut tx, &organization, owner, id).await?; }
+        }
         tx.commit().await?;
     }
     // Revisions beyond the newest N, or older than the optional age; the newest revision always stays.

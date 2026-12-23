@@ -138,8 +138,25 @@ run_phase groups_withdrawn
 run_phase capabilities_withdrawn
 run_phase revisions
 run_phase retention
+# The real worker must revalidate stale candidates after a concurrent restore
+# or policy extension. Hold both roots until its scan has finished.
+as_owner <tests/retention-race.sql >/dev/null
 echo "UPDATE node SET trashed_at = trashed_at - interval '2 days' WHERE trashed_at IS NOT NULL;" | as_owner >/dev/null
 run_phase retention_applied
+# Expiry of the control file above proves the worker made progress after the lock.
+as_owner <<'SQL'
+DO $$
+BEGIN
+    IF (SELECT count(*) FROM node WHERE organization='retention-race'
+        AND ((name='restored' AND trash_root IS NULL AND trashed_at IS NULL)
+          OR (name='extended' AND trash_root=id AND trashed_at IS NOT NULL))) <> 2 THEN
+        RAISE EXCEPTION 'cleanup deleted a restored or newly protected folder';
+    END IF;
+END $$;
+DELETE FROM node WHERE organization='retention-race';
+DELETE FROM retention WHERE organization='retention-race';
+SQL
+echo "PASS stale cleanup candidates survive restore and retention extension"
 quota() { docker run --rm --network "$network" -v "$root/client:/fixture:ro" -e FP_DATABASE_URL_FILE=/fixture/files-migration "$files" quota "$@"; }
 used=$(fixture used_bytes | tail -1)
 quota set org-first bffffa2f-48e8-4113-9d7c-d0c24c34b64e "$((used + 1000))" >/dev/null
