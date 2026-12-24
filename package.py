@@ -11,7 +11,7 @@ import subprocess
 import sys
 
 root, image, frontend, original_trust, *releases = sys.argv[1:]
-version = releases[0] if releases else "1.0.0-dev.1"
+version = releases[0] if releases else "1.0.0-dev.8"
 root = Path(root)
 operator = root / "operator"
 private = Path(os.environ.get("FP_PUBLISHER_KEY", root / "ca" / "publisher.key"))
