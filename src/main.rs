@@ -323,7 +323,10 @@ async fn main() -> Result<()> {
         // PRD 0048 increment 2: external folders on operator-approved destinations.
         .route(&route("/admin/external"), get(external::list).post(external::create).put(external::update).delete(external::remove))
         .route(&route("/admin/external/access"), put(external::grant).delete(external::revoke))
+        .route(&route("/retention"), get(retention::summary))
+        .route(&route("/retention/notice"), put(retention::acknowledge))
         .route(&route("/settings"), get(retention::settings).put(retention::save_settings))
+        .route(&route("/settings/{level}"), get(retention::managed::get_policy).put(retention::managed::put_policy))
         .route(&route("/settings/personal"), get(retention::personal).put(retention::write_personal))
         .route(&route("/settings/effective"), get(retention::effective))
         .route(&route("/shared"), get(nodes::shared))

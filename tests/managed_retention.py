@@ -1,0 +1,222 @@
+"""Settings v1 integration through Files, real Authorization, PostgreSQL and the object store."""
+import json
+from uuid import uuid4
+from files import QUOTA, alice, other, carol, api, ready, root, write, upload, sha, wait
+
+server = "/settings/server"
+org = "/settings/organization"
+own = "/settings/personal"
+effective = "/settings/effective"
+trash, count, age, quota = ["org.fuzzypeanut.files." + name for name in
+                            ("trash-days", "keep-revisions", "revision-days", "default-quota")]
+
+def get(path, **kwargs):
+    return api("GET", path, settings_admin=True, **kwargs)
+
+def put(path, change, **kwargs):
+    return api("PUT", path, change, settings_admin=True, **kwargs)
+
+def change(revision, values, **kwargs):
+    return dict(requestId=str(uuid4()), revision=revision, values=values, **kwargs)
+
+def managed_limits():
+    ready()
+    empty = dict(revision=0, values={})
+    for path in (server, org):
+        assert get(path) == empty
+        for wrong in (dict(), dict(admin=True), dict(settings_admin=True, admin=True), dict(who=other, settings_admin=True)):
+            api("GET", path, expected=403, **wrong)
+            api("PUT", path, change(0, {trash: {"min": 10}}), expected=403, **wrong)
+    for denied in (dict(who=carol), dict(org="org-second")):
+        get(server, expected=403, **denied)
+        assert get(org, **denied) == empty
+    print("PASS server and organization require separate administrative grants, issuer and organization scope")
+    for bad in ({}, {age: False}, {count: {"min": 4}}, {age: {"min": None}}, {trash: {}},
+                {quota: {"max": QUOTA+1}}, {quota: {"min": 1}}, {trash: {"min": 1, "extra": 10}},
+                {age: {"max": 3651}}, {count: {"max": 1.5}}, {trash: {"min": 0}}, {"unknown": None}):
+        put(server, change(0, bad), expected=400)
+    assert put(server, change(0, {trash: dict(min=11, max=10)}), expected=409) == dict(code="LIMIT_CONFLICT", min=None, max=None)
+    assert get(server) == empty
+    initial = change(0, {trash: dict(min=7), quota: dict(max=QUOTA//2)})
+    saved = dict(revision=1, values=initial["values"])
+    assert put(server, initial) == saved
+    assert put(server, initial) == saved
+    assert put(server, dict(initial, values={trash: None}), expected=409) == dict(code="REQUEST_ID_REUSED")
+    assert put(server, change(0, {trash: None}), expected=409) == dict(code="STALE_REVISION")
+    assert put(org, change(0, {trash: dict(min=3)}), expected=409) == dict(code="LIMIT_CONFLICT", min=7, max=None)
+    assert api("PUT", own, change(0, {trash: 4}), expected=409) == dict(code="LIMIT_CONFLICT", min=7, max=None)
+    assert api("PUT", "/settings", dict(trashDays=4, keepRevisions=9), expected=409)["code"] == "LIMIT_CONFLICT"
+    assert api("GET", own) == empty
+    assert get(org) == empty
+    assert api("GET", "/usage", org="org-second")["quota"] == QUOTA//2
+    api("PUT", "/admin/quota", dict(member=other, bytes=QUOTA), admin=True, expected=400)
+    local = change(0, {trash: dict(min=14), quota: dict(max=QUOTA//4)})
+    assert put(org, local, who=carol) == dict(revision=1, values=local["values"])
+    assert get(org, org="org-second") == empty and get(server) == saved
+    assert api("GET", "/usage")["quota"] == QUOTA//4
+    assert api("PUT", "/admin/quota", dict(member=other, bytes=QUOTA//2), admin=True)["quota"] == QUOTA//2
+    assert api("GET", "/usage", who=other)["quota"] == QUOTA//2
+    assert api("PUT", own, change(0, {trash: 7}), expected=409) == dict(code="LIMIT_CONFLICT", min=14, max=None)
+    assert api("GET", effective)["values"][trash] == dict(min=14, minSource="organization", max=None, maxSource=None, value=30)
+    write("server-replay.json", initial)
+    print("PASS inherited limits are checked atomically, custom quotas stay within the server cap, and exact retries are idempotent")
+
+def discarded(name, who):
+    folder = api("POST", "/folders", dict(parent="root", name=name), who=who, expected=201)
+    api("POST", "/nodes/trash", dict(ids=[folder["id"]]), who=who)
+    return folder["id"]
+
+def managed_impact():
+    choice = {trash: 45, count: 3, age: 90}
+    api("PUT", own, change(0, choice))
+    api("PUT", own, change(0, {trash: 20}), who=other)
+    folder = api("POST", "/folders", dict(parent="root", name="private parent"), expected=201)["id"]
+    api("POST", "/folders", dict(parent=folder, name="private child"), expected=201)
+    api("POST", "/nodes/trash", dict(ids=[folder]))
+    old_item = discarded("private other", other)
+    versioned = upload("private name", b"original")["id"]
+    for data in (b"second", b"third"):
+        begun = api("POST", "/uploads", dict(parent="root", name="ignored", size=len(data), replace=versioned), expected=201)
+        api("PUT", "/upload", raw=data, params=dict(id=begun["id"], offset=0, sha256=sha(data)))
+        api("POST", "/upload/complete", params=dict(id=begun["id"]), expected=201)
+    before = get(server)
+    limits = {trash: dict(max=10), count: dict(max=1), age: dict(max=10)}
+    proposed = change(1, limits)
+    warning = put(server, proposed, expected=409)
+    assert warning == dict(code="DELETION_CONFIRMATION_REQUIRED", confirmation=warning["confirmation"],
+                           organizations=["org-first"], members=2, items=5, graceDays=7), warning
+    assert put(server, proposed, expected=409) == warning
+    assert get(server) == before
+    same_id = dict(proposed, confirmation=warning["confirmation"])
+    assert put(server, same_id, expected=409) == dict(code="REQUEST_ID_REUSED")
+    confirm = change(1, limits, confirmation=warning["confirmation"])
+    assert put(server, change(1, {count: dict(max=2)}, confirmation=warning["confirmation"]), expected=409)["code"] == "STALE_REVISION"
+    put(server, confirm, who=carol, expected=403)
+    api("POST", "/nodes/restore", dict(ids=[old_item]), who=other)
+    discarded("same number different item", other)
+    assert put(server, confirm, expected=409) == dict(code="STALE_REVISION")
+    assert get(server) == before
+    fresh = put(server, change(1, limits), expected=409)
+    assert fresh == {**warning, "confirmation": fresh["confirmation"]} and fresh != warning
+    accepted = change(1, limits, confirmation=fresh["confirmation"])
+    confirmed = put(server, accepted)
+    assert put(server, accepted) == confirmed
+    assert confirmed == dict(revision=2, values={**before["values"], **limits})
+    assert api("GET", own) == dict(revision=1, values=choice)
+    assert api("GET", effective)["values"][trash] == dict(min=10, max=10, value=10, minSource="server", maxSource="server")
+    assert get(org)["values"][trash] == dict(min=14)
+    assert api("GET", effective, org="org-second")["values"][trash]["maxSource"] == "server"
+    print("PASS confirmation counts descendants and superseded versions, binds item identities, rejects stale consent and preserves saved choices")
+    stricter = {trash: dict(max=5)}
+    local = put(org, change(1, stricter), who=carol, expected=409)
+    assert local == dict(code="DELETION_CONFIRMATION_REQUIRED", confirmation=local["confirmation"], members=2, items=3, graceDays=7)
+    action = change(1, stricter, confirmation=local["confirmation"])
+    assert put(org, action, expected=409) == dict(code="STALE_REVISION")
+    assert put(org, action, who=carol)["revision"] == 2
+    assert api("GET", effective)["values"][trash]["value"] == 5
+    assert api("GET", effective, org="org-second")["values"][trash]["value"] == 10
+    discarded("control", carol)
+    write("impact.json", dict(versioned=versioned, choice=choice, accepted=accepted, warnings=[warning, local]))
+    write("policy-answers.json", dict(
+        Snapshot=[before, confirmed, get(org)], Write=[proposed, accepted, action],
+        Effective=[api("GET", effective)], RetentionSummary=[api("GET", "/retention")],
+        ServerPolicyConflict=[warning, fresh], OrganizationPolicyConflict=[local]))
+    print("PASS a second policy needs its own actor-bound confirmation and the organization sees only its own counts")
+
+def managed_protected():
+    state = json.loads((root / "impact.json").read_text())
+    wait(lambda: not api("GET", "/trash", who=carol)["items"], "unrelated expired trash")
+    for member, days in ((alice, 45), (other, 20)):
+        listing = api("GET", "/trash", who=member)
+        assert len(listing["items"]) == 1 and listing["retentionDays"] == days, listing
+    assert len(api("GET", "/revisions", params=dict(id=state["versioned"]))["items"]) == 3
+    first = api("GET", "/retention")
+    assert first["server"][trash] == dict(max=10) and first["organization"][trash] == dict(max=5)
+    assert first["quotaSource"] == "organization" and first["quota"] == QUOTA//4
+    assert api("GET", "/retention", org="org-second")["noticeUntil"] is None
+    assert api("GET", "/retention", who=carol)["noticeUntil"] is None
+    assert api("GET", "/retention", who=other)["noticeUntil"] == first["noticeUntil"]
+    for attempt in range(2):
+        api("PUT", "/retention/notice", dict(until=first["noticeUntil"]))
+        second = api("GET", "/retention")
+        assert second["noticeUntil"] and second["noticeUntil"] != first["noticeUntil"]
+    assert api("GET", "/retention", who=other)["noticeUntil"] == first["noticeUntil"]
+    print("PASS dismissal applies to one member, tenant and deadline even when a newer notice is waiting")
+    print("PASS overlapping organization and server changes leave protected trash and file versions intact while unrelated expiry proceeds")
+
+def managed_expired():
+    state = json.loads((root / "impact.json").read_text())
+    wait(lambda: all(not api("GET", "/trash", who=member)["items"] for member in (alice, other)), "trash after grace")
+    def versions():
+        return api("GET", "/revisions", params=dict(id=state["versioned"]))["items"]
+    wait(lambda: len(versions()) == 1, "version pruning after grace")
+    assert versions()[0]["number"] == 3 and versions()[0]["current"]
+    assert api("GET", "/content", params=dict(id=state["versioned"]), binary=True)[0] == b"third"
+    assert api("GET", own)["values"] == state["choice"]
+    print("PASS cleanup enforces the new limits after the grace period and preserves the newest content and original choices")
+
+def managed_choices():
+    # Relax both scopes. The original choices must become effective again.
+    assert put(org, change(2, {trash: None}))["revision"] == 3
+    assert put(server, change(2, {trash: None, count: None, age: None}))["revision"] == 3
+    api("PUT", own, change(0, {trash: 3}), who=carol)
+    for member, value in ((alice, 45), (other, 20), (carol, 3)):
+        assert api("GET", effective, who=member)["values"][trash]["value"] == value
+    bounds = {trash: dict(min=10, max=30)}
+    prompt = put(server, change(3, bounds), expected=409)
+    assert (prompt["code"], prompt["members"], prompt["items"]) == ("DELETION_CONFIRMATION_REQUIRED", 1, 0), prompt
+    assert put(server, change(3, bounds, confirmation=prompt["confirmation"]))["revision"] == 4
+    for member, name in ((alice, "above"), (other, "inside"), (carol, "below")):
+        discarded(name, member)
+
+def managed_range():
+    wait(lambda: not api("GET", "/trash")["items"], "upper retention bound")
+    for member, value, days in ((alice, 45, 30), (other, 20, 20), (carol, 3, 10)):
+        response = api("GET", "/trash", who=member)
+        assert response["retentionDays"] == days and len(response["items"]) == int(member != alice), response
+        assert api("GET", own, who=member)["values"][trash] == value
+        assert api("GET", effective, who=member)["values"][trash]["value"] == days
+
+def managed_range_expired():
+    wait(lambda: all(not api("GET", "/trash", who=member)["items"] for member in (other, carol)), "lower and personal deadlines")
+    print("PASS cleanup clamps above and below the inherited range, keeps an in-range deadline, and preserves each choice")
+
+    # The server cap also constrains explicit member overrides, even when
+    # already over quota. Existing bytes must remain readable.
+    limit = {quota: dict(max=1)}
+    prompt = put(server, change(4, limit), expected=409)
+    assert prompt == dict(code="LIMIT_CONFIRMATION_REQUIRED", confirmation=prompt["confirmation"], organizations=["org-first"])
+    assert put(server, change(4, limit, confirmation=prompt["confirmation"]))["revision"] == 5
+    assert get(org)["values"][quota] == dict(max=QUOTA//4)
+    assert api("GET", "/usage", who=other)["quota"] == 1
+    usage = api("GET", "/usage")
+    assert usage["quota"] == 1 and usage["used"] > 1
+    assert api("POST", "/uploads", dict(parent="root", name="over", size=1), expected=507)["code"] == "QUOTA_EXCEEDED"
+    state = json.loads((root / "impact.json").read_text())
+    assert api("GET", "/content", params=dict(id=state["versioned"]), binary=True)[0] == b"third"
+    assert put(server, change(5, {quota: None}))["revision"] == 6
+    assert api("GET", "/usage")["quota"] == QUOTA//4
+    assert api("GET", "/usage", who=other)["quota"] == QUOTA//2
+    print("PASS a confirmed quota cap takes effect without data loss and relaxing it restores both defaults and overrides")
+
+def managed_revoked():
+    state = json.loads((root / "impact.json").read_text())
+    for path in (server, org):
+        get(path, expected=403)
+    put(server, state["accepted"], expected=403)
+    assert api("GET", own)["values"] == state["choice"]
+    print("PASS withdrawal also denies replay of a confirmed administrative change without removing personal access")
+
+def managed_ui():
+    # Real administrative saves, then return to the original permissions and
+    # empty library before beginning the workspace verification.
+    item = discarded("browser setup", alice)
+    values = {trash: dict(min=4, max=80), count: dict(max=20)}
+    prompt = put(server, change(0, values), expected=409)
+    assert prompt["members"] == 1 and prompt["graceDays"] == 7
+    assert put(server, change(0, values, confirmation=prompt["confirmation"]))["revision"] == 1
+    assert put(org, change(0, {trash: dict(min=7), quota: dict(max=QUOTA//2)}))["revision"] == 1
+    api("POST", "/nodes/delete", dict(ids=[item]))
+
+phases = {fn.__name__: fn for fn in (managed_ui, managed_limits, managed_impact, managed_protected, managed_expired,
+                                          managed_choices, managed_range, managed_range_expired, managed_revoked)}

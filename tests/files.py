@@ -77,7 +77,21 @@ def prepare():
     write("identity-names.json", NAMES)
     write("sharing-admission.json", [dict(issuer=WORKLOAD, route=resource(org), action=action, resourceType="node", groupIds=["files-team"])
                                      for org in ("org-first", "org-second")])
-    write("ceiling", {"allow": [action, administer]})
+    server, organization, diagnose = ("platform.settings." + p for p in ("server.manage", "organization.manage", "diagnose"))
+    write("ceiling", {"allow": [action, administer, server, organization, diagnose]})
+    # Distinct interactive settings permissions. An ordinary workspace proof
+    # remains insufficient even for someone entitled to manage Files.
+    for org in ("org-first", "org-second"):
+        grants = {alice: [server, organization, diagnose]}
+        if org == "org-first":
+            grants.update({other: [diagnose], carol: [organization]})
+        managed = policy(org, list(grants), [alice])
+        managed["organization"]["allow"].extend([server, organization, diagnose])
+        for member, actions in grants.items():
+            managed["members"][member]["scopes"]["allow"].extend(actions)
+            place = dict(organizationId=org, owner="fp.authorization", type="platform.organization", id=org, capabilityVersion="1.0.0")
+            managed["entitlements"].extend(dict(actorId=member, action=a, effect="allow", resource=place) for a in actions)
+        write("managed-" + org, managed)
     # Scoped group membership: files-team is admitted for Files in org-first; carol is a member until withdrawn.
     for name, members, groups in (("policy-org-first", [alice, other, carol], ["files-team"]),
                                   ("policy-org-first-carol-out", [alice, other, carol], []),
@@ -105,7 +119,7 @@ def prepare():
 def encoded(value):
     return base64.urlsafe_b64encode(value).decode().rstrip("=")
 
-def token(org, who, admin=False, device=None, books=("personal",)):
+def token(org, who, admin=False, device=None, books=("personal",), settings_admin=False):
     """A synthetic Gateway delegation for the workspace route, or with ADMIN for the administration route. With DEVICE,
     a connected-device proof as Identity binds it (protocol DEVICE, scopes BOOKS)."""
     now = int(time.time())
@@ -114,6 +128,7 @@ def token(org, who, admin=False, device=None, books=("personal",)):
         iat=now, nbf=now, exp=now + 5, jti=str(uuid4()), organization_id=org, action=administer if admin else action,
         resource_owner="org.fuzzypeanut.files", resource_type="platform.route",
         resource_id="administration" if admin else "workspace", capability_version="1.0.0",
+        **(dict(delegated_by="admin-gateway") if settings_admin else {}),
         **(dict(device_protocol=device, device_books=list(books)) if device else {}))).encode())
     payload = f"{header}.{claims}"
     from tempfile import NamedTemporaryFile
@@ -128,8 +143,8 @@ def tls():
     context.load_cert_chain(root / "tls.crt", root / "tls.key")
     return context
 
-def request(method, path, body=None, who=alice, org="org-first", expected=200, headers=None, params=None, raw=None, binary=False, auth=True, admin=False):
-    all_headers = {"Authorization": "Bearer " + token(org, who, admin)} if auth else {}
+def request(method, path, body=None, who=alice, org="org-first", expected=200, headers=None, params=None, raw=None, binary=False, auth=True, admin=False, settings_admin=False):
+    all_headers = {"Authorization": "Bearer " + token(org, who, admin, settings_admin=settings_admin)} if auth else {}
     data = None
     if body is not None:
         all_headers["Content-Type"] = "application/json"
@@ -690,7 +705,10 @@ def personal_retention():
     empty = dict(revision=0, values={})
     assert api("GET", path) == empty
     initial = api("GET", effective)
-    assert initial == {"values": {trash: None, count: None, age: None}}
+    quota_id = "org.fuzzypeanut.files.default-quota"
+    def resolved(value):
+        return dict(value=value, min=None, minSource=None, max=None, maxSource=None)
+    assert initial == {"values": {trash: resolved(30), count: resolved(25), age: None, quota_id: resolved(QUOTA)}}
     for endpoint in (path, effective):
         api("GET", endpoint, auth=False, expected=401)
         api("GET", endpoint, admin=True, expected=403)
@@ -717,7 +735,7 @@ def personal_retention():
         assert list(pool.map(lambda _: api("PUT", path, first), range(2))) == [original, original]
     assert api("GET", "/settings") == dict(trashDays=30, keepRevisions=25, revisionDays=60)
     applied = api("GET", effective)
-    assert applied["values"] == {trash: dict(value=30, source="personal"), count: None, age: dict(value=60, source="personal")}
+    assert applied["values"] == {trash: resolved(30), count: resolved(25), age: resolved(60), quota_id: resolved(QUOTA)}
     reused = api("PUT", path, dict(first, values={count: 9}), expected=409)
     assert reused == {"code": "REQUEST_ID_REUSED"}
     for scope in (dict(who=other), dict(org="org-second")):
@@ -1461,4 +1479,8 @@ phases = dict(expired_receipt=expired_receipt, personal_retention=personal_reten
               outage=outage, recovered=recovered, withdrawn=withdrawn, webdav=webdav, webdav_quota=webdav_quota,
               webdav_withdrawn=webdav_withdrawn)
 if __name__ == "__main__":
-    phases[sys.argv[1]]()
+    if sys.argv[1].startswith("managed_"):
+        import managed_retention
+        managed_retention.phases[sys.argv[1]]()
+    else:
+        phases[sys.argv[1]]()

@@ -11,7 +11,7 @@ import subprocess
 import sys
 
 root, image, frontend, original_trust, *releases = sys.argv[1:]
-version = releases[0] if releases else "1.0.0-dev.10"
+version = releases[0] if releases else "1.0.0-dev.11"
 root = Path(root)
 operator = root / "operator"
 private = Path(os.environ.get("FP_PUBLISHER_KEY", root / "ca" / "publisher.key"))
@@ -63,15 +63,20 @@ manifest = {
     "platform": ">=1.0.0 <2.0.0",
     "sdks": {"rust": ">=0.1.0 <0.2.0", "typescript": ">=0.1.0 <0.2.0"},
     "dependencies": [],
-    # PRD 0068. Publish only the levels this build serves. Clearing a choice
-    # removes it from the snapshot and restores Files' built-in behavior.
+    # PRD 0068. Removing a local choice restores the inherited policy.
     "settings": [
-        {"id": plugin + ".trash-days", "title": "Days before trash is deleted", "type": "number", "levels": ["personal"],
-         "description": "Keep trash for 1 to 365 days. Clear to use 30 days."},
-        {"id": plugin + ".keep-revisions", "title": "Versions to keep for each file", "type": "number", "levels": ["personal"],
-         "description": "Keep the newest 1 to 100 versions. Clear to keep 25."},
-        {"id": plugin + ".revision-days", "title": "Days to keep older versions", "type": "number", "levels": ["personal"],
-         "description": "Remove older versions after 1 to 3650 days. Clear for no age limit. The latest version is always kept."},
+        {"id": plugin + ".trash-days", "title": "Days before trash is deleted", "type": "number",
+         "levels": ["server", "organization", "personal"], "rule": "limit",
+         "description": "Keep trash for 1 to 365 days. The default is 30 days, subject to both limits."},
+        {"id": plugin + ".keep-revisions", "title": "Versions to keep for each file", "type": "number",
+         "levels": ["server", "organization", "personal"], "rule": "limit",
+         "description": "Keep the newest 1 to 100 versions. The default is 25, subject to the maximum."},
+        {"id": plugin + ".revision-days", "title": "Days to keep older versions", "type": "number",
+         "levels": ["server", "organization", "personal"], "rule": "limit",
+         "description": "Remove older versions after 1 to 3650 days. An administrator can cap the age even with no personal choice. The latest version is always kept."},
+        {"id": plugin + ".default-quota", "title": "Default storage quota in bytes", "type": "number",
+         "levels": ["server", "organization"], "rule": "limit",
+         "description": "Maximum storage per member in bytes. Lowering it does not delete files."},
     ],
     # prds/files-capabilities.md: Files provides its resources; each Office application provides its own identifier
     # implementing the common Office interface (the Registry binds one provider per identifier). All are optional.
@@ -91,7 +96,7 @@ manifest = {
                     "requests": [{"id": action, "optional": False}, {"id": administer, "optional": True}]},
     "services": [{"id": "api", "image": {"repository": repository, "digest": digest}, "port": 8080,
                   "health": {"liveness": health, "readiness": health}, "resources": {"cpuMillis": 500, "memoryMiB": 256},
-                  "storage": {"database": True}, "migration": {"targetRevision": "0009", "mode": "expand"},
+                  "storage": {"database": True}, "migration": {"targetRevision": "0010", "mode": "expand"},
                   # Operator-provisioned: the object-storage credential and the approved storage destination, and (PRD 0048)
                   # the approved external destinations with their credentials, which may be empty.
                   "secretRefs": ["files-storage-credential", "files-external-storage-credential"],

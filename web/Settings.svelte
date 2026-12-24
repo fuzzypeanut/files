@@ -1,7 +1,7 @@
 <script lang="ts">
   import {onMount} from 'svelte'
   import {explain, failure, size, type Api} from './api'
-  import type {Usage} from './types'
+  import type {RetentionBounds, RetentionSummary, Usage} from './types'
 
   let {api, usage, onclose}: {api: Api; usage: Usage | undefined; onclose: () => void} = $props()
   const id = $props.id()
@@ -19,6 +19,19 @@
   type Write = {revision: number; requestId: string; values: Record<string, number | null>}
   let saved = $state<Snapshot>()
   let pending = $state<Write>()
+  let summary = $state<RetentionSummary>()
+  let applied = $state<Record<string, {value: number} | null>>({})
+
+  function bounds(value: RetentionBounds | undefined) {
+    if (!value) return 'no limit'
+    return [value.min !== undefined ? 'minimum ' + value.min : '', value.max !== undefined ? 'maximum ' + value.max : '']
+      .filter(Boolean).join(', ')
+  }
+
+  function limits(key: string) {
+    const current = applied[key]?.value ?? 'no age limit'
+    return `Server ${bounds(summary?.server[key])}. Organization ${bounds(summary?.organization[key])}. Effective setting ${current}.`
+  }
   let stale = $state(false)
   let error = $state('')
   let notice = $state('')
@@ -32,7 +45,12 @@
     working = true
     error = notice = ''
     try {
-      const current = await api.get<Snapshot>(path)
+      const [current, info, effective] = await Promise.all([
+        api.get<Snapshot>(path), api.get<RetentionSummary>('/retention'),
+        api.get<{values: typeof applied}>('/settings/effective'),
+      ])
+      summary = info
+      applied = effective.values
       trashDays = current.values[trash] ?? 30
       keepRevisions = current.values[count] ?? 25
       limitAge = current.values[age] !== undefined
@@ -64,7 +82,8 @@
     try {
       saved = await api.send<Snapshot>('PUT', path, pending)
       pending = undefined
-      notice = 'Settings saved.'
+      await reload()
+      if (!error) notice = 'Settings saved.'
     } catch (e) {
       const {status} = failure(e)
       if (status === 409) {
@@ -85,19 +104,24 @@
   <form onsubmit={submit}>
     <fieldset disabled={working || !saved || stale || !!pending} aria-busy={working}>
     <h2 id="{id}-title">Files settings</h2>
-    {#if usage}<p>Storage: {size(usage.used)} of {size(usage.quota)} used. Your administrator sets your storage limit.</p>{/if}
+    {#if summary}
+      <p>{#if usage}{size(usage.used)} of {/if}{size(summary.quota)} storage, set by your {summary.quotaSource}.</p>
+    {/if}
     <label class="files-field">Delete items in the trash after (days)
-      <input type="number" min="1" max="365" required bind:value={trashDays}/>
+      <input type="number" min="1" max="365" required aria-describedby="{id}-trash" bind:value={trashDays}/>
     </label>
+    <p id="{id}-trash" class="files-share-hint">{limits(trash)}</p>
     <label class="files-field">Versions to keep for each file
-      <input type="number" min="1" max="100" required bind:value={keepRevisions}/>
+      <input type="number" min="1" max="100" required aria-describedby="{id}-count" bind:value={keepRevisions}/>
     </label>
-    <label class="files-check"><input type="checkbox" bind:checked={limitAge}/> Also delete older versions after a number of days</label>
+    <p id="{id}-count" class="files-share-hint">{limits(count)}</p>
+    <label class="files-check"><input type="checkbox" aria-describedby="{id}-age" bind:checked={limitAge}/> Also delete older versions after a number of days</label>
     {#if limitAge}
       <label class="files-field">Delete older versions after (days)
-        <input type="number" min="1" max="3650" required bind:value={revisionDays}/>
+        <input type="number" min="1" max="3650" required aria-describedby="{id}-age" bind:value={revisionDays}/>
       </label>
     {/if}
+    <p id="{id}-age" class="files-share-hint">{limits(age)}</p>
     <p class="files-share-hint">The current version of a file is always kept.</p>
     </fieldset>
     {#if error}<p class="files-dialog-error" role="alert">{error}</p>{/if}

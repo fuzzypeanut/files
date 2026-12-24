@@ -1,5 +1,11 @@
 //! The Files form and the shared personal settings page edit the same retention row.
 //! The row lock covers the revision check, write, audit and idempotency record.
+pub(crate) mod limits;
+mod sweep;
+mod impact;
+pub(crate) mod managed;
+pub(crate) use sweep::{apply as apply_retention, trash_days};
+
 use std::{collections::BTreeMap, sync::Arc};
 use axum::{Json, body::Bytes, extract::State, http::{HeaderMap, StatusCode, header}, response::IntoResponse};
 use serde::{Deserialize, Serialize};
@@ -30,12 +36,6 @@ impl Personal {
         let values: Map<_, _> = self.fields().into_iter()
             .filter_map(|(id, value)| value.map(|v| (id.into(), json!(v)))).collect();
         json!({"revision": self.revision, "values": values})
-    }
-
-    fn effective(&self) -> Value {
-        let values: Map<_, _> = self.fields().into_iter().map(|(id, value)|
-            (id.into(), json!(value.map(|v| json!({"value": v, "source": "personal"}))))).collect();
-        json!({"values": values})
     }
 
     fn form(&self) -> Value {
@@ -71,6 +71,7 @@ async fn read(db: &mut PgConnection, who: &Actor) -> Result<Personal, Fault> {
 }
 
 async fn lock(db: &mut PgConnection, who: &Actor) -> Result<(), Fault> {
+    limits::share(db).await?;
     // A first writer also needs a row to lock. A refused request rolls the insert back.
     sqlx::query("INSERT INTO retention (organization,actor,revision,trash_selected,count_selected)
         VALUES ($1,$2,0,false,false) ON CONFLICT DO NOTHING")
@@ -96,7 +97,10 @@ pub async fn personal(State(app): State<Arc<App>>, headers: HeaderMap) -> Reply 
 
 pub async fn effective(State(app): State<Arc<App>>, headers: HeaderMap) -> Reply {
     let who = actor(&app, &headers).await?;
-    ok(read(&mut *app.db.acquire().await?, &who).await?.effective())
+    let mut tx = app.db.begin().await?;
+    limits::share(&mut tx).await?;
+    let own = read(&mut tx, &who).await?;
+    ok(limits::load(&mut tx, &who.organization).await?.response(&own, app.quota)?)
 }
 
 // A map must not silently choose the last of two changes to the same setting.
@@ -153,6 +157,13 @@ pub async fn write_personal(State(app): State<Arc<App>>, headers: HeaderMap, byt
     }
     let mut values = read(&mut tx, &who).await?;
     if change.revision != values.revision { return conflict("STALE_REVISION") }
+    let inherited = limits::load(&mut tx, &who.organization).await?;
+    for (setting, choice) in &change.values {
+        if !matches!(setting.as_str(), TRASH | COUNT | AGE) { return Err(INVALID) }
+        if let Some(error) = inherited.conflict(setting, *choice)? {
+            return Ok((StatusCode::CONFLICT, Json(error)).into_response())
+        }
+    }
     values.apply(change.values)?;
     save(&mut tx, &who, &mut values).await?;
     let snapshot = values.snapshot();
@@ -199,9 +210,52 @@ pub async fn save_settings(State(app): State<Arc<App>>, headers: HeaderMap, byte
     if let Some(revision) = expected {
         if revision != read(&mut tx, &who).await?.revision { return Err(crate::STALE) }
     }
+    let inherited = limits::load(&mut tx, &who.organization).await?;
+    for (setting, choice) in values.fields() {
+        if let Some(error) = inherited.conflict(setting, choice)? {
+            return Ok((StatusCode::CONFLICT, Json(error)).into_response())
+        }
+    }
     save(&mut tx, &who, &mut values).await?;
     tx.commit().await?;
     form_response(&values)
+}
+
+// The member needs both administrators' original limits, even when one
+// masks the other. Do not return administrative snapshots or other tenants.
+pub async fn summary(State(app): State<Arc<App>>, headers: HeaderMap) -> Reply {
+    let who = actor(&app, &headers).await?;
+    let mut tx = app.db.begin().await?;
+    limits::share(&mut tx).await?;
+    let policy = limits::load(&mut tx, &who.organization).await?;
+    let (custom, until): (Option<i64>, Option<chrono::DateTime<chrono::Utc>>) = sqlx::query_as(
+        "SELECT (SELECT bytes FROM quota WHERE organization=$1 AND owner=$2),
+            (SELECT min(until_at) FROM retention_notice WHERE organization=$1 AND actor=$2)")
+        .bind(&who.organization).bind(who.id).fetch_one(&mut *tx).await?;
+    let quota = policy.quota(app.quota, custom)?;
+    let source = match custom {
+        Some(bytes) if bytes == quota => "organization",
+        Some(_) => "server",
+        None if policy.organization.values.contains_key(limits::DEFAULT_QUOTA)
+            && policy.server.values.get(limits::DEFAULT_QUOTA).and_then(|v| v.max).is_none_or(|cap| quota < cap)
+            && quota < app.quota => "organization",
+        None => "server",
+    };
+    ok(json!({"server":policy.server.values, "organization":policy.organization.values,
+        "quota":quota, "quotaSource":source, "noticeUntil":until}))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Acknowledge { until: chrono::DateTime<chrono::Utc> }
+
+pub async fn acknowledge(State(app): State<Arc<App>>, headers: HeaderMap, bytes: Bytes) -> Reply {
+    let who = actor(&app, &headers).await?;
+    let notice: Acknowledge = body(&headers, &bytes)?;
+    // A second policy may have been confirmed while the first notice was open.
+    sqlx::query("DELETE FROM retention_notice WHERE organization=$1 AND actor=$2 AND until_at=$3")
+        .bind(&who.organization).bind(who.id).bind(notice.until).execute(&app.db).await?;
+    ok(json!({}))
 }
 
 #[cfg(test)]

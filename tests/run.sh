@@ -80,6 +80,7 @@ docker run -d --name "$project-identity" --network "$network" --network-alias id
 docker run -d --name "$project-authorization" --network "$network" --network-alias fp-client \
     --user 999:999 -v "$root/client:/run/fp:ro" -v "$root/client:/fixture:ro" -e FP_DATABASE_URL_FILE=/run/fp/authorization-runtime \
     -e FP_WORKLOAD_TRUST_FILE=/run/fp/trust -e FP_INSTALLATION_CEILING_FILE=/run/fp/ceiling \
+    -e FP_DELEGATION_ISSUER=fixture-issuer -e FP_SETTINGS_GATEWAY_ISSUER=admin-gateway -e FP_SETTINGS_ADMIN_ORGANIZATION=org-first \
     -e FP_GROUP_CHECK_POLICY_FILE=/fixture/group-admission.json \
     -e FP_SHARING_DIRECTORY_ADMISSION_FILE=/run/fp/sharing-admission.json -e FP_SHARING_IDENTITY_ORIGIN=https://identity:8443 \
     -e FP_SHARING_IDENTITY_CA_FILE=/run/fp/ca.crt -e FP_SHARING_IDENTITY_KEY_FILE=/run/fp/sharing-identity.key \
@@ -108,6 +109,7 @@ INSERT INTO retention_request VALUES ('one','153cf640-daf7-40d1-a7ce-419a42baf99
     'bc63fc22-7b6d-4b8a-bc75-5045fce93eaf','{}','{"revision":1}');
 SQL
         cat migrations/0009_retention_receipts.sql
+        cat migrations/0010_retention_policy.sql
         cat <<'SQL'
 DO $$
 BEGIN
@@ -116,6 +118,9 @@ BEGIN
     ) OR EXISTS (
         TABLE prior_choices EXCEPT SELECT organization,actor,trash_days,keep_revisions,revision_days FROM retention
     ) OR EXISTS (TABLE prior_quotas EXCEPT TABLE quota) OR EXISTS (TABLE quota EXCEPT TABLE prior_quotas)
+      OR (SELECT count(*) FROM retention_policy) <> 1
+      OR NOT EXISTS (SELECT FROM retention_policy WHERE scope='' AND revision=0 AND limits='{}')
+      OR EXISTS (SELECT FROM retention_protection) OR EXISTS (SELECT FROM retention_notice)
       OR (SELECT count(*) FROM retention_request WHERE response='{"revision":1}' AND created_at=now()) <> 1 THEN
         RAISE EXCEPTION 'retention upgrade changed choices, quotas or history';
     END IF;
@@ -139,8 +144,56 @@ start_files
 on_failure() { docker logs --tail 60 "$project-files" 2>&1 || true; docker logs --tail 20 "$project-storage" 2>&1 || true; docker logs --tail 30 "$project-authorization" 2>&1 || true; docker logs --tail 20 "$project-identity" 2>&1 || true; }
 run_phase() { fixture "$@" || { on_failure; exit 1; }; }
 
+check_contract() {
+    docker run --rm --network bridge -v "$PWD:/files:ro" -v "$platform/contracts:/contracts:ro" \
+        -v "$root/client/$1:/answers.json:ro" "$python" sh -ec '
+        pip install -q --disable-pip-version-check --no-cache-dir --require-hashes -r /files/tests/manifest-requirements.lock >/dev/null
+        python -B /files/tests/settings_contract.py'
+}
+
+if [ "${FP_TEST_SUITE:-api}" = policy ]; then
+    for org in org-first org-second; do run_authority install-policy files-test "$org" 1 "/fixture/managed-$org"; done
+    run_phase managed_limits
+    run_phase managed_impact
+    check_contract policy-answers.json
+    # Drive the real worker across both sides of the grace deadline. The
+    # control proves the worker ran even when the protected content survives.
+    as_owner <<'SQL'
+DO $$
+BEGIN
+    IF (SELECT count(*) FROM retention_notice WHERE until_at BETWEEN now()+interval '167 hours 59 minutes' AND now()+interval '168 hours') <> 4 THEN
+        RAISE EXCEPTION 'notices missing or shortened';
+    END IF;
+END $$;
+UPDATE node SET trashed_at=clock_timestamp()-interval '12 days' WHERE trash_root IS NOT NULL;
+UPDATE node SET trashed_at=clock_timestamp()-interval '40 days' WHERE name='control';
+UPDATE revision SET created_at=clock_timestamp()-interval '12 days';
+SQL
+    run_phase managed_protected
+    echo "UPDATE retention_protection SET until_at=now()-interval '1 minute';" | as_owner >/dev/null
+    run_phase managed_expired
+    run_phase managed_choices
+    as_owner <<'SQL'
+UPDATE retention_protection SET until_at=now()-interval '1 minute';
+UPDATE node SET trashed_at=clock_timestamp() - CASE name
+    WHEN 'above' THEN interval '31 days'
+    WHEN 'inside' THEN interval '19 days'
+    WHEN 'below' THEN interval '9 days'
+    END WHERE trash_root=id AND name IN ('above','inside','below');
+SQL
+    run_phase managed_range
+    echo "UPDATE node SET trashed_at=trashed_at-interval '2 days' WHERE trash_root=id;" | as_owner >/dev/null
+    run_phase managed_range_expired
+    run_authority install-policy files-test org-first 2 /fixture/policy-org-first
+    run_phase managed_revoked
+    exit 0
+fi
+
 if [ "${FP_TEST_SUITE:-api}" = ui ]; then
     run_phase ui_seed
+    run_authority install-policy files-test org-first 1 /fixture/managed-org-first
+    run_phase managed_ui
+    run_authority install-policy files-test org-first 2 /fixture/policy-org-first
     docker run -d --name "$project-host" --network "$network" --user 999:999 -v "$root/client:/fixture" -v "$tests:/tests:ro" \
         -v "${FP_TEST_DIST:?Set FP_TEST_DIST to the built module}:/dist:ro" -v "$platform/components/design-system/src:/design-system/src:ro" "$python" python -B /tests/ui/host.py >/dev/null
     evidence=${FP_FILES_SCREENSHOTS:-$root/evidence}
@@ -157,10 +210,7 @@ fi
 
 run_phase setup
 run_phase personal_retention
-docker run --rm --network bridge -v "$PWD:/files:ro" -v "$platform/contracts:/contracts:ro" \
-    -v "$root/client/settings-answers.json:/answers.json:ro" "$python" sh -ec '
-    pip install -q --disable-pip-version-check --no-cache-dir --require-hashes -r /files/tests/manifest-requirements.lock >/dev/null
-    python -B /files/tests/settings_contract.py'
+check_contract settings-answers.json
 [ "$(as_owner <<'SQL'
 SELECT (SELECT count(*) FROM retention_request WHERE organization='org-first' AND actor='bffffa2f-48e8-4113-9d7c-d0c24c34b64e'),
        (SELECT count(*) FROM files_audit WHERE organization='org-first' AND actor='bffffa2f-48e8-4113-9d7c-d0c24c34b64e'
