@@ -8,11 +8,11 @@ ARG FP_PLATFORM_COMMIT=0fc29724d05916240c402831aeb5febcc52110dc
 RUN git init -q /tmp/platform && \
     git -C /tmp/platform fetch -q --depth 1 https://github.com/fuzzypeanut/fuzzypeanut "$FP_PLATFORM_COMMIT" && \
     test "$(git -C /tmp/platform rev-parse FETCH_HEAD)" = "$FP_PLATFORM_COMMIT" && \
-    mkdir -p /src/components && git -C /tmp/platform archive FETCH_HEAD components/design-system/src | tar -x -C /src && \
+    mkdir -p /work/components && git -C /tmp/platform archive FETCH_HEAD components/design-system/src | tar -x -C /work && \
     rm -rf /tmp/platform
-# The module keeps the platform layout (components/files next to components/design-system), so its sources
-# stay identical to the platform copy until that copy is removed (PRD 0052 R-7).
-WORKDIR /src/components/files
+# Keep the path identical to the pinned notice collector. Svelte includes the
+# source path in scoped CSS identifiers, which are part of the signed module.
+WORKDIR /work/components/files
 COPY package.json package-lock.json ./
 RUN npm ci --ignore-scripts && ln -s files/node_modules ../node_modules
 COPY tsconfig.json ./
@@ -20,4 +20,4 @@ COPY web web
 RUN npm run check && npm run build
 
 FROM scratch
-COPY --from=build /src/components/files/dist /dist
+COPY --from=build /work/components/files/dist /dist
