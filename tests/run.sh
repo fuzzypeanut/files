@@ -89,6 +89,37 @@ docker run -d --name "$project-storage" --network "$network" --network-alias sto
     -v "$volume:/data" -v "$root/storage-tls:/tls:ro" \
     --entrypoint sh "$storage_image" -ec 'export ROOT_ACCESS_KEY="$(cat /tls/access)" ROOT_SECRET_KEY="$(cat /tls/secret)"
         exec versitygw --port :7070 --cert /tls/tls.crt --key /tls/tls.key --quiet posix /data' >/dev/null
+# Run the real forward migration on the previous schema with data before the clean install.
+if [ "${FP_TEST_SUITE:-api}" = api ]; then
+    {
+        echo 'BEGIN;'
+        cat migrations/000[1-7]_*.sql
+        cat <<'SQL'
+INSERT INTO retention VALUES
+    ('one','153cf640-daf7-40d1-a7ce-419a42baf990',31,7,64),
+    ('two','153cf640-daf7-40d1-a7ce-419a42baf990',30,25,NULL);
+INSERT INTO quota(organization,owner,bytes) VALUES ('one','153cf640-daf7-40d1-a7ce-419a42baf990',1234567);
+CREATE TEMP TABLE prior_choices AS TABLE retention;
+CREATE TEMP TABLE prior_quotas AS TABLE quota;
+SQL
+        cat migrations/0008_retention_settings.sql
+        cat <<'SQL'
+DO $$
+BEGIN
+    IF (SELECT count(*) FROM retention) <> 2 OR EXISTS (
+        SELECT FROM retention WHERE revision<>1 OR NOT trash_selected OR NOT count_selected
+    ) OR EXISTS (
+        TABLE prior_choices EXCEPT SELECT organization,actor,trash_days,keep_revisions,revision_days FROM retention
+    ) OR EXISTS (TABLE prior_quotas EXCEPT TABLE quota) OR EXISTS (TABLE quota EXCEPT TABLE prior_quotas)
+      OR EXISTS (SELECT FROM retention_request) THEN
+        RAISE EXCEPTION 'retention upgrade changed choices, quotas or history';
+    END IF;
+END $$;
+ROLLBACK;
+SQL
+    } | as_owner >/dev/null
+    echo 'PASS upgrading a populated database preserves personal choices (including defaults), quotas and tenant isolation'
+fi
 docker run --rm --network "$network" -v "$root/client:/fixture:ro" -e FP_DATABASE_URL_FILE=/fixture/files-migration "$files" migrate
 start_files() {
     docker run -d --name "$project-files" --network "$network" --network-alias client \
@@ -120,6 +151,18 @@ if [ "${FP_TEST_SUITE:-api}" = ui ]; then
 fi
 
 run_phase setup
+run_phase personal_retention
+docker run --rm --network bridge -v "$PWD:/files:ro" -v "$platform/contracts:/contracts:ro" \
+    -v "$root/client/settings-answers.json:/answers.json:ro" "$python" sh -ec '
+    pip install -q --disable-pip-version-check --no-cache-dir --require-hashes -r /files/tests/manifest-requirements.lock >/dev/null
+    python -B /files/tests/settings_contract.py'
+[ "$(as_owner <<'SQL'
+SELECT (SELECT count(*) FROM retention_request WHERE organization='org-first' AND actor='bffffa2f-48e8-4113-9d7c-d0c24c34b64e'),
+       (SELECT count(*) FROM files_audit WHERE organization='org-first' AND actor='bffffa2f-48e8-4113-9d7c-d0c24c34b64e'
+        AND action='settings.retention' AND outcome='success' AND target IS NULL);
+SQL
+)" = '4|5' ] || { echo 'FAIL retention replay, audit or rollback'; exit 1; }
+echo 'PASS four settings v1 changes and one Files form save produced five content-free audit records'
 run_phase transfer
 # PRD 0047 R2: consolidation into complete objects.
 run_phase consolidation
@@ -192,6 +235,7 @@ run_phase recovered
 # Permission withdrawal applies to the next request.
 run_authority install-policy files-test org-first 2 /fixture/policy-org-first-revoked
 run_phase withdrawn
+run_phase personal_withdrawn
 run_phase administration_withdrawn
 run_phase webdav_withdrawn
 if echo "DELETE FROM files_audit;" | as_runtime >/dev/null 2>&1; then echo "FAIL runtime role deleted audit records"; exit 1; fi

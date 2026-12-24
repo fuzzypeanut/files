@@ -2448,6 +2448,114 @@
           "description": "Percent-encoded names below My files, separated by /"
         }
       ]
+    },
+    "/api/v1/plugins/org.fuzzypeanut.files/settings/personal": {
+      "get": {
+        "operationId": "readPersonalRetention",
+        "summary": "Read this member's explicitly saved retention choices and revision.",
+        "security": [
+          {
+            "platformDelegation": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PersonalRetention"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      },
+      "put": {
+        "operationId": "changePersonalRetention",
+        "summary": "Change personal retention choices. Omitted settings stay unchanged. Null clears a choice. An exact authorized retry returns its original snapshot.",
+        "security": [
+          {
+            "platformDelegation": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PersonalRetention"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "description": "The revision changed or the request ID was already used with different input.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "code"
+                  ],
+                  "properties": {
+                    "code": {
+                      "enum": [
+                        "STALE_REVISION",
+                        "REQUEST_ID_REUSED"
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RetentionChange"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/plugins/org.fuzzypeanut.files/settings/effective": {
+      "get": {
+        "operationId": "readEffectiveRetention",
+        "summary": "Read personal choices with their source. Null indicates that Files uses its default.",
+        "security": [
+          {
+            "platformDelegation": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EffectiveRetention"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
     }
   },
   "components": {
@@ -2790,6 +2898,177 @@
             "type": "string",
             "contentEncoding": "base64",
             "description": "At most 4,128,768 bytes before encoding"
+          }
+        }
+      },
+      "PersonalRetention": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "revision",
+          "values"
+        ],
+        "properties": {
+          "revision": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "values": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "org.fuzzypeanut.files.trash-days": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 365
+              },
+              "org.fuzzypeanut.files.keep-revisions": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 100
+              },
+              "org.fuzzypeanut.files.revision-days": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 3650
+              }
+            }
+          }
+        }
+      },
+      "RetentionChange": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "revision",
+          "requestId",
+          "values"
+        ],
+        "properties": {
+          "revision": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "requestId": {
+            "type": "string",
+            "format": "uuid",
+            "pattern": "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$"
+          },
+          "values": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "org.fuzzypeanut.files.trash-days": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 1,
+                "maximum": 365
+              },
+              "org.fuzzypeanut.files.keep-revisions": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 1,
+                "maximum": 100
+              },
+              "org.fuzzypeanut.files.revision-days": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 1,
+                "maximum": 3650
+              }
+            },
+            "minProperties": 1
+          }
+        }
+      },
+      "EffectiveRetention": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "values"
+        ],
+        "properties": {
+          "values": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "org.fuzzypeanut.files.trash-days",
+              "org.fuzzypeanut.files.keep-revisions",
+              "org.fuzzypeanut.files.revision-days"
+            ],
+            "properties": {
+              "org.fuzzypeanut.files.trash-days": {
+                "type": [
+                  "object",
+                  "null"
+                ],
+                "additionalProperties": false,
+                "required": [
+                  "value",
+                  "source"
+                ],
+                "properties": {
+                  "value": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 365
+                  },
+                  "source": {
+                    "const": "personal"
+                  }
+                }
+              },
+              "org.fuzzypeanut.files.keep-revisions": {
+                "type": [
+                  "object",
+                  "null"
+                ],
+                "additionalProperties": false,
+                "required": [
+                  "value",
+                  "source"
+                ],
+                "properties": {
+                  "value": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 100
+                  },
+                  "source": {
+                    "const": "personal"
+                  }
+                }
+              },
+              "org.fuzzypeanut.files.revision-days": {
+                "type": [
+                  "object",
+                  "null"
+                ],
+                "additionalProperties": false,
+                "required": [
+                  "value",
+                  "source"
+                ],
+                "properties": {
+                  "value": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 3650
+                  },
+                  "source": {
+                    "const": "personal"
+                  }
+                }
+              }
+            }
           }
         }
       }

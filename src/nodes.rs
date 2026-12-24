@@ -868,29 +868,6 @@ pub async fn retention(db: &sqlx::PgPool, organization: &str, owner: Uuid) -> Re
         .bind(organization).bind(owner).fetch_optional(db).await?.unwrap_or((30, 25, None)))
 }
 
-pub async fn settings(State(app): State<Arc<App>>, headers: HeaderMap) -> Reply {
-    let who = actor(&app, &headers).await?;
-    let (trash_days, keep_revisions, revision_days) = retention(&app.db, &who.organization, who.id).await?;
-    ok(json!({"trashDays": trash_days, "keepRevisions": keep_revisions, "revisionDays": revision_days}))
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub struct Settings { trash_days: i32, keep_revisions: i32, revision_days: Option<i32> }
-
-pub async fn save_settings(State(app): State<Arc<App>>, headers: HeaderMap, bytes: Bytes) -> Reply {
-    let who = actor(&app, &headers).await?;
-    let request: Settings = body(&headers, &bytes)?;
-    if !(1..=365).contains(&request.trash_days) || !(1..=100).contains(&request.keep_revisions)
-        || request.revision_days.is_some_and(|d| !(1..=3650).contains(&d)) { return Err(INVALID) }
-    sqlx::query("INSERT INTO retention (organization,actor,trash_days,keep_revisions,revision_days) VALUES ($1,$2,$3,$4,$5)
-        ON CONFLICT (organization,actor) DO UPDATE SET trash_days=excluded.trash_days, keep_revisions=excluded.keep_revisions, revision_days=excluded.revision_days")
-        .bind(&who.organization).bind(who.id).bind(request.trash_days).bind(request.keep_revisions).bind(request.revision_days)
-        .execute(&app.db).await?;
-    audit(&app.db, &who, "settings.retention", None, "success").await?;
-    settings(State(app), headers).await
-}
-
 /// Background: remove trash past each owner's retention, and revisions beyond each owner's limits.
 pub async fn apply_retention(app: &App) -> Result<(), Fault> {
     let due: Vec<(String, Uuid, Uuid)> = sqlx::query_as("SELECT n.organization, n.owner, n.id FROM node n

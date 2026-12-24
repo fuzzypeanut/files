@@ -36,7 +36,6 @@ export type Task = {
 export type Revision = {number: number; size: number; contentType: string; createdAt: string; byMe: boolean; current: boolean}
 type ShareLabel = {displayName?: string; disambiguator?: string}
 export type Shares = {people: (ShareLabel & {actorId: string; role: 'viewer' | 'editor'})[]; groups: (ShareLabel & {groupId: string; role: 'viewer' | 'editor'})[]}
-export type Retention = {trashDays: number; keepRevisions: number; revisionDays: number | null}
 export type ExternalFolder = {
   id: string; name: string; destination: string; available: boolean; quota: number; used: number; reserved: number; createdAt: string
   people: {actorId: string; role: 'viewer' | 'editor'}[]; groups: {groupId: string; role: 'viewer' | 'editor'}[]
