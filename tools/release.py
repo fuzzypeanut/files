@@ -34,6 +34,7 @@ import argparse
 import base64
 from datetime import datetime, timedelta, timezone
 import hashlib
+import io
 import json
 from pathlib import Path
 import shutil
@@ -97,6 +98,30 @@ def blob(layout, descriptor):
     return content
 
 
+def verify_notices(layout, image, arch, sidecar):
+    """Only attach the notice files carried by this architecture's release image."""
+    prefix = "usr/share/licenses/fuzzypeanut/files/"
+    embedded = {}
+    for layer in json.loads(blob(layout, image))["layers"]:
+        with tarfile.open(fileobj=io.BytesIO(blob(layout, layer))) as fs:
+            for entry in fs:
+                path = entry.name.removeprefix("./")
+                if entry.isfile() and path.startswith(prefix):
+                    embedded[path.removeprefix(prefix)] = fs.extractfile(entry).read()
+    required = {"LICENSE", "NOTICE", "THIRD_PARTY_LICENSES.md", "THIRD-PARTY-NOTICES.txt", "components.cdx.json"}
+    if any(not embedded.get(name) for name in required):
+        fail(f"{arch}: incomplete release image notices")
+    with tarfile.open(sidecar) as bundle:
+        for entry in bundle:
+            if entry.isdir() and entry.name == ".":
+                continue
+            name = entry.name.removeprefix("./")
+            if not entry.isfile() or embedded.pop(name, None) != bundle.extractfile(entry).read():
+                fail(f"{arch}: notice referrer differs from the image at {name}")
+    if embedded:
+        fail(f"{arch}: notice referrer missing {sorted(embedded)}")
+
+
 def platform_children(layout, archive, arch):
     with tarfile.open(archive) as source:
         top = json.loads(source.extractfile("index.json").read())
@@ -124,6 +149,7 @@ def platform_children(layout, archive, arch):
         fail(f"{arch}: SBOM or provenance attestation missing")
     if len(children) != 2:
         fail(f"{arch}: expected one image and its attestation manifest")
+    verify_notices(layout, images[0], arch, Path(archive).with_name(f"{arch}.notices.tar"))
     return children
 
 
