@@ -72,7 +72,9 @@ Open **Files → Storage administration** to manage individual quotas and extern
 
 Upgrade the platform Registry, Gateway and Shell to support the application editor declaration before admitting this package.
 
-To let existing storage administrators manage Files limits for their organization, first upgrade every Authorization replica to a version supporting `organization_settings_grants`. Allow `platform.settings.organization.manage` in the server and organization ceilings. Use Authorization's `install-policy` to add the following entry to the organization's `organization_settings_grants` array, preserving existing members, groups, directory and entitlements.
+To let existing storage administrators manage Files limits for their organization, first upgrade every Authorization replica to a version supporting `organization_settings_grants`. Allow `platform.settings.organization.manage` in the server and organization ceilings. This makes the platform permission grantable in the organization. The ceilings alone grant it to nobody. Review existing grants first, since raising a ceiling can make an earlier grant effective.
+
+Use Authorization's `install-policy` to add the following entry to the organization's `organization_settings_grants` array, preserving existing members, groups, directory and entitlements.
 
 ```json
 {
