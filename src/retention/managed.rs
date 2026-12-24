@@ -52,7 +52,8 @@ pub async fn diagnose(State(app): State<Arc<App>>, headers: HeaderMap, Path(raw)
 const INCLUDE_INHERITED: &str = "x-fp-include-inherited";
 
 pub async fn get_policy(State(app): State<Arc<App>>, headers: HeaderMap, Path(level): Path<String>) -> Reply {
-    let who = authorize(&app, &headers, permission(&level)?, None).await?;
+    let grant = permission(&level)?;
+    let who = authorize(&app, &headers, grant, None).await?;
     let mut requested = headers.get_all(INCLUDE_INHERITED).iter();
     let include = match (requested.next(), requested.next()) {
         (None, None) => false,
@@ -66,8 +67,9 @@ pub async fn get_policy(State(app): State<Arc<App>>, headers: HeaderMap, Path(le
     if include {
         policy.server.values.retain(|key, _| matches!(key.as_str(), TRASH | AGE | COUNT | limits::DEFAULT_QUOTA));
         result["inherited"] = json!(policy.server.values);
-        authorize(&app, &headers, SettingsPermission::Organization, None).await?;
     }
+    // A blocked snapshot must not outlive the administrator's permission.
+    authorize(&app, &headers, grant, None).await?;
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(result)).into_response())
 }
 

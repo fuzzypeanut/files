@@ -98,6 +98,7 @@ if [[ "$suites" == all || "$suites" == service ]]; then
     bash tests/run.sh
     FP_TEST_SUITE=administration bash tests/run.sh
     FP_TEST_SUITE=policy bash tests/run.sh
+    FP_TEST_SUITE=policy-races bash tests/run.sh
 
     step "Mixed-version cleanup with the previous Files worker"
     previous=0239db606ced69afd68935dc3b5bd1fa9ccabae2 # dev.10, before inherited limits

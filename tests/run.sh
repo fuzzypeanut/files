@@ -214,6 +214,58 @@ SQL
     exit 0
 fi
 
+if [ "${FP_TEST_SUITE:-api}" = policy-races ]; then
+    run_authority install-policy files-test org-first 1 /fixture/managed-org-first
+    run_phase managed_tightenings
+    as_owner <<'SQL'
+UPDATE node SET trashed_at=clock_timestamp() - CASE name
+    WHEN 'grace-first'  THEN interval '25 days'
+    WHEN 'grace-second' THEN interval '18 days'
+    WHEN 'grace-control' THEN interval '40 days'
+    END WHERE trash_root=id;
+SQL
+    run_phase managed_overlap
+    echo "UPDATE retention_protection SET until_at=now()-interval '1 minute' WHERE scope='org-first' AND revision=0;" | as_owner
+    run_phase managed_partial_expiry
+
+    # Hold the candidate until a real cleanup scan has selected it. The
+    # administrators race to extend the deadline before cleanup resumes.
+    as_owner >/dev/null <<'SQL' &
+SET application_name='files-race-root';
+BEGIN;
+SELECT id FROM node WHERE name='grace-second' AND trash_root=id FOR UPDATE;
+DO $$
+DECLARE deadline timestamptz := clock_timestamp() + interval '120 seconds';
+BEGIN
+    WHILE (SELECT revision FROM retention_policy WHERE scope='org-first') = 3 LOOP
+        IF clock_timestamp() > deadline THEN RAISE EXCEPTION 'no administrator update'; END IF;
+        PERFORM pg_sleep(0.1);
+    END LOOP;
+END $$;
+COMMIT;
+SQL
+    holding=$!
+    as_owner <<'SQL'
+DO $$
+DECLARE deadline timestamptz := clock_timestamp() + interval '90 seconds';
+BEGIN
+    WHILE NOT EXISTS (SELECT FROM pg_stat_activity holder, pg_stat_activity worker
+                      WHERE holder.application_name='files-race-root'
+                        AND holder.pid=ANY(pg_blocking_pids(worker.pid))) LOOP
+        IF clock_timestamp() > deadline THEN RAISE EXCEPTION 'no waiting cleanup'; END IF;
+        PERFORM pg_sleep(0.1);
+        PERFORM pg_stat_clear_snapshot();
+    END LOOP;
+END $$;
+UPDATE retention_protection SET until_at=now()-interval '1 minute';
+SQL
+    run_phase managed_concurrent
+    wait "$holding"
+    echo "UPDATE node SET trashed_at=clock_timestamp()-interval '40 days' WHERE name='race-control';" | as_owner
+    run_phase managed_after_race
+    exit 0
+fi
+
 if [ "${FP_TEST_SUITE:-api}" = policy ]; then
     for org in org-first org-second; do run_authority install-policy files-test "$org" 1 "/fixture/managed-$org"; done
     run_phase managed_limits
@@ -270,7 +322,35 @@ SQL
     run_phase managed_range
     echo "UPDATE node SET trashed_at=trashed_at-interval '2 days' WHERE trash_root=id;" | as_owner >/dev/null
     run_phase managed_range_expired
+    # Block the snapshot query but leave Authorization and its policy live.
+    # Release the lock only after the grants change, even on a slow runner.
+    {
+        echo 'BEGIN; LOCK TABLE retention_policy IN ACCESS EXCLUSIVE MODE;'
+        for _ in {1..900}; do
+            if [[ -e "$root/withdrawn" ]]; then break; fi
+            sleep 0.1
+        done
+        echo 'ROLLBACK;'
+    } | as_owner >/dev/null &
+    holding=$!
+    wait_for_reads() {
+        for _ in {1..90}; do
+            observed=$(echo "SELECT count(*) FROM pg_locks WHERE relation='retention_policy'::regclass
+                AND mode='$1' AND granted=$2;" | as_owner)
+            if (( observed >= $3 )); then return 0; fi
+            sleep 0.2
+        done
+        echo "FAIL waiting for $3 $1 locks" >&2
+        return 1
+    }
+    wait_for_reads AccessExclusiveLock true 1
+    run_phase managed_pending &
+    reading=$!
+    wait_for_reads AccessShareLock false 3
     run_authority install-policy files-test org-first 2 /fixture/policy-org-first
+    touch "$root/withdrawn"
+    wait "$holding"
+    wait "$reading"
     run_phase managed_revoked
     # Only the four allowed responses were disclosed, two to the operator
     # for a member with a quota override, one to a diagnosis-only actor and
