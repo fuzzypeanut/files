@@ -701,6 +701,11 @@ def personal_retention():
                 {age: {"max": 7}}, {count: 6, trash: -10}):
         api("PUT", path, change(0, bad), expected=400)
     first = change(0, {trash: 30, age: 60})
+    # Decoded keys must also be unique when the first occurrence resets a choice.
+    duplicate = json.dumps(first).replace('"values": {', '"values": {"' + trash + '": null,')
+    api("PUT", path, raw=duplicate.encode(), headers={"Content-Type": "application/json"}, expected=400)
+    _, headers = api("GET", "/settings", binary=True)
+    assert headers["ETag"] == '"0"'
     for invalid in (dict(first, revision=-1), dict(first, revision=9007199254740992), dict(first, requestId="bad"),
                     dict(first, requestId="A0261A49-E566-4B5B-8735-56F1B298644F"), dict(first, actor=other),
                     dict(first, organization="org-second")):
@@ -723,7 +728,13 @@ def personal_retention():
     print("PASS personal retention validates scope and fields, isolates the same request ID and commits concurrent retries once")
 
     form = dict(trashDays=48, keepRevisions=9, revisionDays=123)
-    assert api("PUT", "/settings", form) == form
+    for invalid in ('*', '1', '"01"', 'W/"1"', '"1","2"', '"-1"'):
+        api("PUT", "/settings", form, headers={"If-Match": invalid}, expected=400)
+    assert api("PUT", "/settings", form, headers={"If-Match": headers["ETag"]}, expected=412)["code"] == "STALE_REVISION"
+    _, headers = api("GET", "/settings", binary=True)
+    assert headers["ETag"] == '"1"'
+    result, updated = api("PUT", "/settings", form, headers={"If-Match": headers["ETag"]}, binary=True)
+    assert json.loads(result) == form and updated["ETag"] == '"2"'
     assert api("GET", path) == dict(revision=2, values={trash: 48, count: 9, age: 123})
     stale = api("PUT", path, change(1, {trash: 1}), expected=409)
     assert stale == {"code": "STALE_REVISION"}
@@ -744,7 +755,25 @@ def personal_retention():
                                         Write=[first, reset], Conflict=[reused, stale]))
     assert api("GET", "/settings") == dict(trashDays=30, keepRevisions=25, revisionDays=None)
     write("personal-replay.json", first)
+    # Both clients start at revision zero. Either may win but they cannot both save.
+    with concurrent.futures.ThreadPoolExecutor(2) as pool:
+        legacy = pool.submit(api, "PUT", "/settings", form, who=carol, headers={"If-Match": '"0"'}, expected=(200,412))
+        modern = pool.submit(api, "PUT", path, change(0, {age: 99}), who=carol, expected=(200,409))
+        old, new = legacy.result(), modern.result()
+    assert sum(answer.get("code") == "STALE_REVISION" for answer in (old, new)) == 1
+    winner = {trash: 48, count: 9, age: 123} if old == form else {age: 99}
+    assert api("GET", path, who=carol) == dict(revision=1, values=winner)
+    print("PASS the Files form and settings v1 serialize conditional saves and refuse duplicate choice keys")
     print("PASS Files and settings v1 share one revision, preserve omitted choices, refuse stale writes and restore defaults on reset")
+
+def expired_receipt():
+    path = "/settings/personal"
+    first = json.loads((root / "personal-replay.json").read_text())
+    assert api("PUT", path, first) == dict(revision=1, values=first["values"])
+    prior = dict(first, values={"org.fuzzypeanut.files.keep-revisions": 16})
+    assert api("PUT", path, prior, org="org-second", expected=409) == {"code": "STALE_REVISION"}
+    assert api("GET", path, org="org-second") == dict(revision=1, values=prior["values"])
+    print("PASS cleanup expires week-old retries without accepting a stale write or expiring a recent receipt in another tenant")
 
 def personal_withdrawn():
     path = "/settings/personal"
@@ -1426,7 +1455,7 @@ def external():
     wait(lambda: not external_objects(), "removal of the deleted external folder's content", 120)
     print("PASS E-15 deleting an external folder removes its grants and items, and its content leaves the bucket")
 
-phases = dict(personal_retention=personal_retention, personal_withdrawn=personal_withdrawn, external=external, administration=administration, administration_withdrawn=administration_withdrawn, consolidation=consolidation, capabilities=capabilities, capabilities_withdrawn=capabilities_withdrawn, used_bytes=used_bytes, sharing=sharing, groups=groups, groups_withdrawn=groups_withdrawn, revisions=revisions, retention=retention,
+phases = dict(expired_receipt=expired_receipt, personal_retention=personal_retention, personal_withdrawn=personal_withdrawn, external=external, administration=administration, administration_withdrawn=administration_withdrawn, consolidation=consolidation, capabilities=capabilities, capabilities_withdrawn=capabilities_withdrawn, used_bytes=used_bytes, sharing=sharing, groups=groups, groups_withdrawn=groups_withdrawn, revisions=revisions, retention=retention,
               retention_applied=retention_applied, quota_override=quota_override, quota_default=quota_default, archives=archives, ui_seed=ui_seed, ui_verify=ui_verify, prepare=prepare, setup=setup, transfer=transfer, structure=structure, isolation=isolation, quota=quota,
               interrupted=interrupted, resumed=resumed, expiring=expiring, expired=expired, performance=performance,
               outage=outage, recovered=recovered, withdrawn=withdrawn, webdav=webdav, webdav_quota=webdav_quota,

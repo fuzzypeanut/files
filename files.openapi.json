@@ -1785,6 +1785,15 @@
                   }
                 }
               }
+            },
+            "headers": {
+              "ETag": {
+                "description": "Quoted personal settings revision.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^\"(0|[1-9][0-9]*)\"$"
+                }
+              }
             }
           },
           "default": {
@@ -1834,9 +1843,21 @@
                   }
                 }
               }
+            },
+            "headers": {
+              "ETag": {
+                "description": "Quoted personal settings revision.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^\"(0|[1-9][0-9]*)\"$"
+                }
+              }
             }
           },
           "default": {
+            "$ref": "#/components/responses/Error"
+          },
+          "412": {
             "$ref": "#/components/responses/Error"
           }
         },
@@ -1874,7 +1895,19 @@
               }
             }
           }
-        }
+        },
+        "parameters": [
+          {
+            "in": "header",
+            "name": "If-Match",
+            "required": false,
+            "description": "Save only if the revision still matches the last GET.",
+            "schema": {
+              "type": "string",
+              "pattern": "^\"(0|[1-9][0-9]*)\"$"
+            }
+          }
+        ]
       }
     },
     "/api/v1/plugins/org.fuzzypeanut.files/archives": {

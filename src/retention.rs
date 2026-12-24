@@ -1,7 +1,7 @@
 //! The Files form and the shared personal settings page edit the same retention row.
 //! The row lock covers the revision check, write, audit and idempotency record.
 use std::{collections::BTreeMap, sync::Arc};
-use axum::{Json, body::Bytes, extract::State, http::{HeaderMap, StatusCode}, response::IntoResponse};
+use axum::{Json, body::Bytes, extract::State, http::{HeaderMap, StatusCode, header}, response::IntoResponse};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sqlx::PgConnection;
@@ -99,11 +99,36 @@ pub async fn effective(State(app): State<Arc<App>>, headers: HeaderMap) -> Reply
     ok(read(&mut *app.db.acquire().await?, &who).await?.effective())
 }
 
+// A map must not silently choose the last of two changes to the same setting.
+fn unique_changes<'de, D, T>(input: D) -> Result<BTreeMap<String, T>, D::Error>
+where D: serde::Deserializer<'de>, T: Deserialize<'de> {
+    struct Changes<T>(std::marker::PhantomData<T>);
+    impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for Changes<T> {
+        type Value = BTreeMap<String, T>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("distinct setting identifiers")
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut values = BTreeMap::new();
+            while let Some((key, value)) = map.next_entry()? {
+                if values.insert(key, value).is_some() {
+                    return Err(serde::de::Error::custom("duplicate setting"));
+                }
+            }
+            Ok(values)
+        }
+    }
+    input.deserialize_map(Changes(std::marker::PhantomData))
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct Write {
     revision: i64,
     request_id: String,
+    #[serde(deserialize_with = "unique_changes")]
     values: BTreeMap<String, Option<i32>>,
 }
 
@@ -138,9 +163,24 @@ pub async fn write_personal(State(app): State<Arc<App>>, headers: HeaderMap, byt
     ok(snapshot)
 }
 
+fn form_response(values: &Personal) -> Reply {
+    Ok(([(header::ETAG, format!("\"{}\"", values.revision))], Json(values.form())).into_response())
+}
+
+// Older clients omit If-Match. If supplied, accept only the single strong
+// tag emitted by this route, including "0" before the first save.
+fn expected_revision(headers: &HeaderMap) -> Result<Option<i64>, Fault> {
+    if !headers.contains_key(header::IF_MATCH) { return Ok(None) }
+    let tag = crate::single(headers, "if-match").ok_or(INVALID)?;
+    let revision = tag.strip_prefix('"').and_then(|s| s.strip_suffix('"'))
+        .and_then(|s| s.parse::<i64>().ok()).ok_or(INVALID)?;
+    if !(0..=MAX_REVISION).contains(&revision) || tag != format!("\"{revision}\"") { return Err(INVALID) }
+    Ok(Some(revision))
+}
+
 pub async fn settings(State(app): State<Arc<App>>, headers: HeaderMap) -> Reply {
     let who = actor(&app, &headers).await?;
-    ok(read(&mut *app.db.acquire().await?, &who).await?.form())
+    form_response(&read(&mut *app.db.acquire().await?, &who).await?)
 }
 
 #[derive(Deserialize)]
@@ -149,15 +189,19 @@ struct Form { trash_days: i32, keep_revisions: i32, revision_days: Option<i32> }
 
 pub async fn save_settings(State(app): State<Arc<App>>, headers: HeaderMap, bytes: Bytes) -> Reply {
     let who = actor(&app, &headers).await?;
+    let expected = expected_revision(&headers)?;
     let form: Form = body(&headers, &bytes)?;
     let mut values = Personal { trash: Some(form.trash_days), count: Some(form.keep_revisions),
         age: form.revision_days, ..Default::default() };
     values.validate()?;
     let mut tx = app.db.begin().await?;
     lock(&mut tx, &who).await?;
+    if let Some(revision) = expected {
+        if revision != read(&mut tx, &who).await?.revision { return Err(crate::STALE) }
+    }
     save(&mut tx, &who, &mut values).await?;
     tx.commit().await?;
-    ok(values.form())
+    form_response(&values)
 }
 
 #[cfg(test)]

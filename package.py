@@ -11,7 +11,7 @@ import subprocess
 import sys
 
 root, image, frontend, original_trust, *releases = sys.argv[1:]
-version = releases[0] if releases else "1.0.0-dev.9"
+version = releases[0] if releases else "1.0.0-dev.10"
 root = Path(root)
 operator = root / "operator"
 private = Path(os.environ.get("FP_PUBLISHER_KEY", root / "ca" / "publisher.key"))
@@ -91,7 +91,7 @@ manifest = {
                     "requests": [{"id": action, "optional": False}, {"id": administer, "optional": True}]},
     "services": [{"id": "api", "image": {"repository": repository, "digest": digest}, "port": 8080,
                   "health": {"liveness": health, "readiness": health}, "resources": {"cpuMillis": 500, "memoryMiB": 256},
-                  "storage": {"database": True}, "migration": {"targetRevision": "0008", "mode": "expand"},
+                  "storage": {"database": True}, "migration": {"targetRevision": "0009", "mode": "expand"},
                   # Operator-provisioned: the object-storage credential and the approved storage destination, and (PRD 0048)
                   # the approved external destinations with their credentials, which may be empty.
                   "secretRefs": ["files-storage-credential", "files-external-storage-credential"],
