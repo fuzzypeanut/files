@@ -229,6 +229,75 @@ def managed_range_expired():
     assert api("GET", "/usage", who=other)["quota"] == QUOTA//2
     print("PASS a confirmed quota cap takes effect without data loss and relaxing it restores both defaults and overrides")
 
+def managed_tightenings():
+    # Two reductions at the same level followed by a partial relaxation.
+    # An unrelated change by an affected member must not force a new review.
+    ready()
+    for path in (server, org):
+        for bounds in (dict(min=10), dict(min=10, max=15)):
+            put(path, change(0, {count: bounds}), expected=400)
+        assert get(path) == dict(revision=0, values={})
+    print("PASS both administrative levels refuse a minimum version count even alongside a cap")
+    before = api("PUT", own, change(0, {trash: 30, count: 3}))
+    values = {trash: dict(max=20)}
+    stale = put(org, change(0, values), expected=409)
+    updated = api("PUT", own, change(before["revision"], {trash: 29}))
+    assert put(org, change(0, values, confirmation=stale["confirmation"]), expected=409) == dict(code="STALE_CONFIRMATION")
+    before = api("PUT", own, change(updated["revision"], {trash: 30}))
+    for rev, days in ((0, 20), (1, 10)):
+        values = {trash: dict(max=days)}
+        prompt = put(org, change(rev, values), expected=409)
+        assert prompt["code"] == "DELETION_CONFIRMATION_REQUIRED" and prompt["items"] == 0, prompt
+        if rev == 0:
+            changed = api("PUT", own, change(before["revision"], {count: 4}))
+        accepted = change(rev, values, confirmation=prompt["confirmation"])
+        assert put(org, accepted)["revision"] == rev+1
+    assert api("PUT", own, change(changed["revision"], {count: before["values"][count]}))["values"] == before["values"]
+    assert put(org, change(2, {trash: dict(max=15)}))["revision"] == 3
+    assert api("GET", effective)["values"][trash]["value"] == 15
+    for label in ("grace-first", "grace-second", "grace-control"):
+        discarded(label, alice)
+    print("PASS a change to the version count does not invalidate an unrelated trash review")
+
+def managed_overlap():
+    def names():
+        return {item["name"] for item in api("GET", "/trash")["items"]}
+    wait(lambda: "grace-control" not in names(), "unprotected control")
+    assert names() == {"grace-first", "grace-second"}, names()
+    assert api("GET", "/trash")["retentionDays"] == 30
+
+def managed_partial_expiry():
+    wait(lambda: len(api("GET", "/trash")["items"]) == 1, "first grace deadline")
+    listing = api("GET", "/trash")
+    assert listing["items"][0]["name"] == "grace-second" and listing["retentionDays"] == 20, listing
+    discarded("race-control", alice)
+    print("PASS two tightenings then a relaxation preserve each prior deadline independently")
+
+def managed_concurrent():
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    start = Barrier(2)
+    def save(user, days):
+        request = change(3, {trash: dict(max=days)})
+        start.wait(timeout=30)
+        return put(org, request, who=user, expected=(200, 409))
+
+    with ThreadPoolExecutor(2) as pool:
+        one, two = pool.submit(save, alice, 27), pool.submit(save, carol, 28)
+        answers = [one.result(), two.result()]
+    assert answers.count(dict(code="STALE_REVISION")) == 1, answers
+    current = get(org)
+    assert current in answers and current["revision"] == 4, answers
+    assert current["values"][trash]["max"] == (27 if current == answers[0] else 28)
+    print("PASS concurrent administrators at the same revision commit once and refuse the stale update")
+
+def managed_after_race():
+    wait(lambda: len(api("GET", "/trash")["items"]) == 1, "cleanup after concurrent changes")
+    listing = api("GET", "/trash")
+    assert listing["items"][0]["name"] == "grace-second", listing
+    assert listing["retentionDays"] == get(org)["values"][trash]["max"], listing
+    print("PASS a worker that selected a stale trash candidate honors the administrator's new policy")
+
 def managed_revoked():
     state = json.loads((root / "impact.json").read_text())
     for path in (server, org):
@@ -263,4 +332,6 @@ def managed_upgrade():
     print("PASS an existing member with seven-day deadlines inherited both 60-day minima")
 
 phases = {fn.__name__: fn for fn in (managed_upgrade, managed_ui, managed_limits, managed_read, managed_impact, managed_protected, managed_expired,
-                                          managed_choices, managed_range, managed_range_expired, managed_revoked)}
+                                          managed_choices, managed_range, managed_range_expired, managed_revoked,
+                                          managed_tightenings, managed_overlap, managed_partial_expiry, managed_concurrent,
+                                          managed_after_race)}

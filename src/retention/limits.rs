@@ -30,6 +30,8 @@ impl Range {
         let cap = match id {
             TRASH => 365,
             AGE => 3650,
+            // Counts are maximum-only at both levels. The dev.10 rollback
+            // guard in migration 0010 therefore protects only day-based minima.
             COUNT if self.min.is_none() => 100,
             DEFAULT_QUOTA if self.min.is_none() => quota.min(MAX_REVISION),
             _ => return Err(INVALID),
