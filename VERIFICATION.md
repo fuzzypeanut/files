@@ -2,15 +2,15 @@
 
 Acceptance rows are F1-01 to F1-17 (Increment 1) and F2-01 to F2-11 (Increment 2) in the [Files PRD](prds/Done/0013-files-native.md).
 
-- **Service:** `bash components/files/tests/run.sh` runs the Files image against:
+- **Service:** `bash tests/compat.sh pinned service` runs the Files image against:
   - disposable PostgreSQL over TLS;
   - the real Authorization service with synthetic proofs;
   - versitygw v1.11.0 (test-only, Apache-2.0) over TLS, with a POSIX backend on a disposable volume.
 
   Inputs are mounted at the controller's delivery paths. [Results](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/docs/evidence/files/service-suite.txt).
-- **Browser:** `FP_TEST_SUITE=ui bash components/files/tests/run.sh`. Chromium drives the built signed-entry bundle in a fixture host that serves the Shell's Content-Security-Policy and mount contract, including the remount on navigation. Requests reach the real service and storage. This is not the signed Shell. [Results](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/docs/evidence/files/browser-suite.txt) · [Screenshots](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/docs/evidence/files/increment-1/)
+- **Browser:** `bash tests/compat.sh pinned browser`. Chromium drives the built signed-entry bundle in a fixture host that serves the Shell's Content-Security-Policy and mount contract, including the remount on navigation. Requests reach the real service and storage. This is not the signed Shell. [Results](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/docs/evidence/files/browser-suite.txt) · [Screenshots](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/docs/evidence/files/increment-1/)
 - **Unit:** `cargo test` in the build image covers names, numbering, cursors, previews, sniffing, ranges and storage configuration.
-- **Signed:** `FP_FILES_QUAL_K3S=1 bash components/files/tests/signed/qualify.sh` uses an isolated Compose project `fp-files-qual` on loopback ports 38443 and 38444, plus a disposable Restricted K3s node, both built from this branch.
+- **Signed:** `FP_FILES_QUAL_K3S=1 bash tests/signed/qualify.sh` uses an isolated Compose project `fp-files-qual-<id>` on loopback ports 38443 and 38444, plus a disposable Restricted K3s node, using this checkout and the platform revision in `compat/suite.json`.
 
 ## Increment 1 traceability
 

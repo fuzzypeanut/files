@@ -128,6 +128,7 @@ try {
     await item('notes.txt').waitFor()
     await tab.getByRole('button', {name: 'Actions for notes.txt'}).click()
     await tab.getByRole('menuitem', {name: 'Move to trash'}).click()
+    await tab.getByText('Moved 1 item to the trash.', {exact: true}).waitFor()
     await tab.getByRole('navigation', {name: 'File views'}).getByRole('button', {name: 'Trash'}).click()
     await tab.getByRole('button', {name: 'Actions for notes.txt'}).click()
     await tab.getByRole('menuitem', {name: 'Restore'}).click()

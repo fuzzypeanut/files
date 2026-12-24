@@ -10,7 +10,9 @@ services:
     environment: {FP_BROWSER_ORIGIN: "https://fp-admin.localhost:38444"}
   authorization: {image: "fp-files-qual-authorization:${FP_QUAL_TAG}"}
   audit: {image: "fp-files-qual-audit:${FP_QUAL_TAG}"}
-  registry: {image: "fp-files-qual-registry:${FP_QUAL_TAG}"}
+  registry:
+    image: "fp-files-qual-registry:${FP_QUAL_TAG}"
+    environment: {FP_REGISTRY_PACKAGE_ARCH: "${FP_QUAL_ARCH:?}"}
   app:
     image: "fp-files-qual-shell:${FP_QUAL_TAG}"
     ports: !override ["127.0.0.1:38443:8443"]
@@ -46,8 +48,9 @@ networks:
   postgres: {ipam: {config: [{subnet: 198.18.124.0/24}]}}
   rabbitmq: {ipam: {config: [{subnet: 198.18.125.0/24}]}}
   redis: {ipam: {config: [{subnet: 198.18.126.0/24}]}}
+  sources: {ipam: {config: [{subnet: 198.18.129.0/24}]}}
 volumes:
   # Created and initialized by qualify.sh; removed at teardown.
   storage-data:
-    name: fp-files-qual-storage
+    name: "${COMPOSE_PROJECT_NAME}-storage"
     external: true
