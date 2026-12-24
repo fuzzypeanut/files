@@ -88,7 +88,7 @@
   let versionTarget: Node | undefined
   let loader: AbortController | undefined
   let searchTimer: ReturnType<typeof setTimeout> | undefined
-  // Optional Office capabilities: bound providers, their formats, and link targets resolved for display (never stored).
+  // Authorized editor contributions and link targets resolved for display (never stored).
   let bound: Provider[] = $state([])
   let formats: Record<string, Formats> = $state({})
   let resolved: Record<string, Resource | null> = $state({})
@@ -167,14 +167,16 @@
 
   /** Show each link's current title through its provider; an unbound or unreadable target shows as not available. */
   async function resolveLinks(nodes: Node[]) {
+    const providers = bound
     const links = nodes.filter(n => n.kind === 'link' && n.target)
     // Forget earlier answers first, so a title is never shown from before access was withdrawn.
     resolved = Object.fromEntries(Object.entries(resolved).filter(([id]) => !links.some(n => n.id === id)))
     for (const node of links) {
       const provider = providerOf(node.target!.provider)
       if (!provider) { resolved = {...resolved, [node.id]: null}; continue }
-      try { resolved = {...resolved, [node.id]: await new Office(context, provider).resolve(node.target!.id)} }
-      catch { resolved = {...resolved, [node.id]: null} }
+      const target = await new Office(context, provider).resolve(node.target!.id).catch(() => null)
+      if (providers !== bound || context.signal.aborted) return
+      resolved = {...resolved, [node.id]: target}
     }
   }
 
@@ -264,10 +266,17 @@
     window.addEventListener('focus', refreshRetention)
     void probeAdministration()
     void resumable()
-    const unsubscribe = context.subscribeOptionalCapabilities?.(bindings => {
-      bound = PROVIDERS.filter(p => p.capability in bindings)
-      for (const provider of bound) {
-        if (!formats[provider.plugin]) new Office(context, provider).formats().then(f => { formats = {...formats, [provider.plugin]: f} }).catch(() => {})
+    const unsubscribe = context.actions?.subscribeProviders?.('org.fuzzypeanut.files.office-editors', ids => {
+      bound = PROVIDERS.filter(p => ids.includes(p.plugin))
+      const providers = bound
+      // Forget titles and formats before any new requests. An earlier response must not restore them.
+      resolved = {}
+      formats = {}
+      if (dialog?.kind === 'office' && !providerOf(dialog.provider?.plugin)) close()
+      for (const provider of providers) {
+        new Office(context, provider).formats().then(f => {
+          if (providers === bound && !context.signal.aborted) formats = {...formats, [provider.plugin]: f}
+        }).catch(() => {})
       }
       if (view === 'office' && !bound.length) go('files', null)
       void resolveLinks(items)

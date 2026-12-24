@@ -553,11 +553,10 @@ try {
 
   // Cross-application capabilities (prds/files-capabilities.md, C-6) against the clearly identified in-memory Office
   // fixture in host.py: Documents bound and working, Spreadsheets bound but unavailable.
-  const bind = async bindings => {
-    await tab.evaluate(async b => { await fetch('/fixture/bindings', {method: 'POST', body: JSON.stringify(b)}) }, bindings)
-    await tab.goto(origin + '/')
-    await tab.locator('html[data-mounted=true]').waitFor()
-  }
+  const bind = ids => tab.evaluate(async ids => {
+    await fetch('/fixture/providers', {method: 'POST', body: JSON.stringify(ids)})
+    window.__editors(ids)
+  }, ids)
   const back = async () => { await tab.goto(origin + '/'); await tab.locator('html[data-mounted=true]').waitFor(); await settled() }
   const filesApi = (method, path, body) => tab.evaluate(async ([method, path, body]) => {
     const response = await fetch('/api/v1/plugins/org.fuzzypeanut.files' + path, {method, headers: {'X-FP-Organization': 'org-first', 'Content-Type': 'application/json'},
@@ -567,7 +566,7 @@ try {
   const fixture = () => tab.evaluate(async () => (await fetch('/fixture/office')).json())
   const opened = path => tab.waitForURL(url => url.pathname === '/apps/org-first/org.fuzzypeanut.documents' + path)
   assert.equal(await tab.getByRole('navigation', {name: 'File views'}).getByRole('button', {name: 'Office'}).count(), 0, 'no Office view while unbound')
-  await bind({'org.fuzzypeanut.documents.resources': '1.0.0', 'org.fuzzypeanut.spreadsheets.resources': '1.0.0'})
+  await bind(['org.fuzzypeanut.documents', 'org.fuzzypeanut.spreadsheets'])
   await view('Office')
   const documents = tab.getByRole('region', {name: 'Documents'})
   await documents.getByRole('button', {name: 'Budget notes', exact: true}).waitFor()
@@ -631,7 +630,7 @@ try {
   await item('Linked document').getByText('Not available').waitFor()
   await item('Plan').waitFor()
   assert.equal(await tab.getByText('Budget notes').count(), 0, 'a target the provider no longer authorizes discloses no title')
-  await bind({})
+  await bind([])
   assert.equal(await tab.getByRole('navigation', {name: 'File views'}).getByRole('button', {name: 'Office'}).count(), 0)
   await item('Linked document (1)').getByText('Not available').waitFor()
   assert.equal(await items().getByText('Plan').count(), 0, 'an unbound provider leaves only the neutral alias')

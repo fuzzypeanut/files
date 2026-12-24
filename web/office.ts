@@ -1,13 +1,13 @@
 // Consumer of the common Office resources interface (contracts/capabilities/office-resources.openapi.json).
-// Each Office application provides it under its own capability identifier; Files never stores Office state.
+// Only authorized contributors implementing this interface appear. Files never stores Office state.
 import {Api, CHUNK, sha256} from './api'
 import type {Context, Node} from './types'
 
-export type Provider = {plugin: string; capability: string; label: string; noun: string}
+export type Provider = {plugin: string; label: string; noun: string}
 export const PROVIDERS: Provider[] = [
-  {plugin: 'org.fuzzypeanut.documents', capability: 'org.fuzzypeanut.documents.resources', label: 'Documents', noun: 'Document'},
-  {plugin: 'org.fuzzypeanut.spreadsheets', capability: 'org.fuzzypeanut.spreadsheets.resources', label: 'Spreadsheets', noun: 'Spreadsheet'},
-  {plugin: 'org.fuzzypeanut.presentations', capability: 'org.fuzzypeanut.presentations.resources', label: 'Presentations', noun: 'Presentation'},
+  {plugin: 'org.fuzzypeanut.documents', label: 'Documents', noun: 'Document'},
+  {plugin: 'org.fuzzypeanut.spreadsheets', label: 'Spreadsheets', noun: 'Spreadsheet'},
+  {plugin: 'org.fuzzypeanut.presentations', label: 'Presentations', noun: 'Presentation'},
 ]
 
 export type Reference = {provider: string; organization: string; id: string; revision: number | null}

@@ -40,11 +40,16 @@ async function open(location) {
     organization, route, location, user: Object.freeze({actorId: 'bffffa2f-48e8-4113-9d7c-d0c24c34b64e'}), signal: controller.signal,
     navigate: path => { if (controller.signal.aborted) return false; window.__navigations = (window.__navigations ?? 0) + 1; queueMicrotask(() => open(path)); return true },
     request: requester(controller.signal),
-    // Optional capability bindings as the fixture is configured (the Shell derives them from the Registry).
-    subscribeOptionalCapabilities: listener => {
-      fetch('/bindings.json', {cache: 'no-store'}).then(r => r.json()).then(b => { if (!controller.signal.aborted) listener(Object.freeze(b)) })
-      return () => {}
-    },
+    // Test-only projection of the signed editor point. Apply changes without remounting Files.
+    actions: {subscribeProviders(point, listener) {
+      if (point !== 'org.fuzzypeanut.files.office-editors') throw new Error('Unknown editor point')
+      const update = ids => listener(Object.freeze(ids))
+      window.__editors = update
+      fetch('/providers.json', {cache: 'no-store'}).then(r => r.json()).then(ids => {
+        if (window.__editors === update) update(ids)
+      })
+      return () => { if (window.__editors === update) delete window.__editors }
+    }},
   })
   document.documentElement.dataset.mounted = 'true'
 }
