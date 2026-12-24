@@ -104,19 +104,31 @@ async fn snapshot(db: &mut PgConnection) -> Result<(), Fault> {
 
 pub async fn effective(State(app): State<Arc<App>>, headers: HeaderMap) -> Reply {
     let who = actor(&app, &headers).await?;
-    ok(member_settings(&app, &who).await?)
+    ok(member_settings(&app, &who, View::Personal).await?)
 }
 
-// The projection reads aggregate usage and personal settings only. It never
-// loads node names, object identifiers, paths, ACLs or storage destinations.
-async fn member_settings(app: &App, who: &Actor) -> Result<Value, Fault> {
+enum View { Personal, Diagnosis }
+
+// Read one consistent snapshot without loading names, paths, record IDs,
+// access lists or storage destinations.
+async fn member_settings(app: &App, who: &Actor, view: View) -> Result<Value, Fault> {
     let mut tx = app.db.begin().await?;
     snapshot(&mut tx).await?;
     let own = read(&mut tx, who).await?;
     let (used, _, member, external) = crate::transfer::totals(&mut tx, &who.organization, who.id).await?;
     if external.is_some() { return Err(crate::DENIED) }
     let policy = limits::load(&mut tx, &who.organization).await?;
-    policy.response(&own, app.quota, member, used)
+    let mut response = policy.response(&own, app.quota, member, used)?;
+    if let View::Diagnosis = view {
+        // The quota may be capped. Report whether the stored override exists
+        // independently of the source of the member's effective quota.
+        let folders: bool = sqlx::query_scalar("SELECT EXISTS (SELECT FROM external_folder WHERE organization=$1)")
+            .bind(&who.organization).fetch_one(&mut *tx).await?;
+        let values = &mut response["values"];
+        values["org.fuzzypeanut.files.member-quota"] = json!({"private":true, "set":member.is_some()});
+        values["org.fuzzypeanut.files.external-folders"] = json!({"private":true, "set":folders});
+    }
+    Ok(response)
 }
 
 // A map must not silently choose the last of two changes to the same setting.

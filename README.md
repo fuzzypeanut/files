@@ -68,6 +68,10 @@ docker run … quota show <organization>
 
 ## Storage administration (PRD 0047)
 
+Open **Files → Storage administration** to manage individual quotas and external folders. Both appear in the organization's settings, or under Server settings for a single workspace. The editor retains its own access check. A settings grant alone cannot open storage records. Diagnosis shows the effective quota and whether a member has an override, even if a server cap applies. It shows only whether the organization has any external folders.
+
+Upgrade the platform Registry, Gateway and Shell to support the application editor declaration before admitting this package.
+
 To let existing storage administrators manage Files limits for their organization, first upgrade every Authorization replica to a version supporting `organization_settings_grants`. Allow `platform.settings.organization.manage` in the server and organization ceilings. Use Authorization's `install-policy` to add the following entry to the organization's `organization_settings_grants` array, preserving existing members, groups, directory and entitlements.
 
 ```json
