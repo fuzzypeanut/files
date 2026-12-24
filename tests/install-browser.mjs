@@ -66,6 +66,11 @@ async function exerciseSettings(shell, call) {
     await dialog.getByRole('button', {name, exact: true}).click()
     const result = await response
     assert.equal(result.status(), status, level + ' settings save')
+    if (status === 409) {
+      const {code, members, items, graceDays} = await result.json()
+      assert.deepEqual({code, members, items, graceDays},
+        {code: 'DELETION_CONFIRMATION_REQUIRED', members: 1, items: 1, graceDays: 7})
+    }
     if (status === 200) await dialog.getByText('Application setting saved.', {exact: true}).waitFor()
   }
 
@@ -80,7 +85,10 @@ async function exerciseSettings(shell, call) {
   await local.getByText('Minimum from Server · 4', {exact: true}).waitFor()
   await local.getByLabel('Maximum').fill('7')
   await submit(local, 'organization', 409)
-  await local.getByRole('alert').filter({hasText: /1 member\. It affects 1 item\. The new limit cannot delete content for 7 days\./}).waitFor()
+  const warning = local.getByRole('alert')
+  await warning.waitFor()
+  assert.equal((await warning.innerText()).replace(/\s+/gu, ' ').trim(),
+    'This change could delete content sooner for 1 member. It affects 1 item. The new limit cannot delete content for 7 days.')
   assert.equal((await call('GET', '/settings/effective')).values[trash].value, 30)
   await submit(local, 'organization', 200, 'Confirm earlier deletion')
   await local.getByRole('button', {name: 'Close', exact: true}).click()
