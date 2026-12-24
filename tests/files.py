@@ -657,11 +657,13 @@ def revisions():
     state = load_state()
     notes = state["notes"]
     first = download(notes)
+    before = blobs()
     begun = api("POST", "/uploads", dict(parent="root", name="ignored", size=13, replace=notes), expected=201)
     api("PUT", "/upload", raw=b"second edition", params=dict(id=begun["id"], offset=0, sha256=sha(b"second edition")), expected=400)
     api("PUT", "/upload", raw=b"second editio", params=dict(id=begun["id"], offset=0, sha256=sha(b"second editio")))
     revised = api("POST", "/upload/complete", params=dict(id=begun["id"]), expected=201)
     assert revised["id"] == notes and revised["name"] == "notes.txt" and revised["size"] == 13
+    second_blob, = blobs() - before
     history = api("GET", "/revisions", params=dict(id=notes))["items"]
     assert [(r["number"], r["current"]) for r in history] == [(2, True), (1, False)] and all(r["byMe"] for r in history)
     assert download(notes) == b"second editio"
@@ -679,7 +681,7 @@ def revisions():
     assert len(api("GET", "/revisions", params=dict(id=notes), who=other)["items"]) == 3
     api("POST", "/revision/restore", params=dict(id=notes, number=2), headers={"If-Match": f'"{restored["revision"]}"'}, expected=403, who=other)
     api("DELETE", "/shares", params=dict(id=notes, actor=other))
-    save_state(notes_first=base64.b64encode(first).decode())
+    save_state(notes_first=base64.b64encode(first).decode(), notes_second_blob=second_blob)
     print("PASS new versions upload resumably as revisions; earlier revisions download and restore without new storage; viewers cannot restore")
 
 def personal_retention():
@@ -787,15 +789,18 @@ def retention():
     for bad in (dict(trashDays=0, keepRevisions=5), dict(trashDays=30, keepRevisions=0), dict(trashDays=366, keepRevisions=5),
                 dict(trashDays=30, keepRevisions=5, revisionDays=0)):
         api("PUT", "/settings", bad, expected=400)
-    # The second revision's content is one stored object holding exactly its bytes.
-    pruned = lambda: [f for f in namespace("org-first").rglob("*") if f.is_file() and f.stat().st_size == 13 and f.read_bytes() == b"second editio"]
-    assert len(pruned()) == 1
+    # The chunk and its complete object can briefly coexist during consolidation.
+    state = load_state()
+    second_blob = state["notes_second_blob"]
+    wait(lambda: stored(second_blob) == ["object"], "consolidation of the second revision", 60)
+    assert (namespace("org-first") / second_blob / "object").read_bytes() == b"second editio"
+    assert api("GET", "/content", params=dict(id=state["notes"], revision=2), binary=True)[0] == b"second editio"
     used = api("GET", "/usage")["used"]
     assert api("PUT", "/settings", dict(trashDays=1, keepRevisions=1)) == {"trashDays": 1, "keepRevisions": 1, "revisionDays": None}
-    state = load_state()
     wait(lambda: len(api("GET", "/revisions", params=dict(id=state["notes"]))["items"]) == 1, "revision retention", 120)
     assert base64.b64encode(download(state["notes"])).decode() == state["notes_first"]
-    wait(lambda: not pruned(), "pruned revision content removal", 120)
+    api("GET", "/content", params=dict(id=state["notes"], revision=2), expected=404)
+    wait(lambda: second_blob not in blobs(), "pruned revision content removal", 120)
     assert api("GET", "/usage")["used"] == used - 13
     doomed = upload("expiring.txt", b"trash me")
     api("POST", "/nodes/trash", dict(ids=[doomed["id"]]))
