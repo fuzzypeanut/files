@@ -601,7 +601,7 @@ dependencies = [
 [[package]]
 name = "fuzzypeanut-sdk"
 version = "0.1.1"
-source = "git+https://github.com/fuzzypeanut/fuzzypeanut?rev=7a544f2fa257a064e6289658fcb2cdf419e712e7#7a544f2fa257a064e6289658fcb2cdf419e712e7"
+source = "git+https://github.com/fuzzypeanut/fuzzypeanut?rev=bff733fc82631bf0ae3983746fee5c2d8b3423ab#bff733fc82631bf0ae3983746fee5c2d8b3423ab"
 dependencies = [
  "reqwest",
  "serde",

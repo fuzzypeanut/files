@@ -24,7 +24,7 @@ for error in errors: print("SCHEMA", list(error.path), error.message[:200])
 assert not errors
 assert manifest["publisher"] == "org.fuzzypeanut" and manifest["id"].startswith("org.fuzzypeanut.") \
     and "org.example" not in json.dumps(manifest), (manifest["publisher"], manifest["id"])  # PRD 0040 R-12
-assert manifest["version"] == "1.0.0-dev.10", manifest["version"]
+assert manifest["version"] == "1.0.0-dev.11", manifest["version"]
 print("PASS signed Files manifest validates against the platform manifest schema")
 caps = manifest["capabilities"]
 office = open("/contracts/capabilities/office-resources.openapi.json", "rb").read()
@@ -44,9 +44,11 @@ print("PASS storage administration is a separate, optional permission on its own
 from pathlib import Path
 assert service["migration"] == {"targetRevision": max(p.name[:4] for p in Path("/files/migrations").glob("*.sql")), "mode": "expand"}
 declared = manifest["settings"]
-assert len(declared) == 3 and {s["id"] for s in declared} == {"org.fuzzypeanut.files." + suffix for suffix in ("trash-days", "keep-revisions", "revision-days")}
-assert all(s["levels"] == ["personal"] and s["type"] == "number" and "rule" not in s for s in declared)
-print("PASS the signed package declares the supported personal settings and targets the newest Files migration")
+assert len(declared) == 4 and {s["id"] for s in declared} == {"org.fuzzypeanut.files." + suffix for suffix in ("trash-days", "keep-revisions", "revision-days", "default-quota")}
+for field in declared:
+    expected = ["server", "organization"] + ([] if field["id"].endswith(".default-quota") else ["personal"])
+    assert field["levels"] == expected and field["type"] == "number" and field["rule"] == "limit"
+print("PASS the signed package declares retention limits and storage defaults at their own levels and targets the newest migration")
 assert service["secretRefs"] == ["files-storage-credential", "files-external-storage-credential"], service["secretRefs"]
 assert service["egressProfiles"] == ["files-object-storage", "files-external-storage"], service["egressProfiles"]
 assert routes["administration"]["methods"] == ["GET", "POST", "PUT", "DELETE"]

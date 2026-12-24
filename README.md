@@ -49,9 +49,14 @@ Official publication waits for the beta (PRD 0052 D-3). Local qualification uses
 - The optional `org.fuzzypeanut.files.resources` capability ([contract](files-resources.openapi.json)) for Mail: attaching stored files and saving received attachments, under the member's current access.
 - A Shared with me view.
 - Version history with new-version uploads, downloads of earlier versions, and restore.
-- Each member's retention for the trash and for versions. Files keeps settings v1 retry records for seven days.
+- Members see their own trash and version choices, the limits set by each administrator and which level set their quota.
+  Tightening a deletion deadline requires confirmation of the affected members and items. Files shows affected members a notice and preserves the earlier protection for seven days.
+  Quota reductions limit new uploads and leave stored content intact. Files keeps settings v1 retry records for seven days.
   Once a record expires, the original revision still prevents applying the same change again.
   Clients of the older `/settings` form can send the returned `ETag` as `If-Match` to avoid overwriting concurrent edits.
+  During an upgrade or rollback, the database rejects a dev.10 deletion that could violate a current or still-protected
+  minimum. The old worker reports `FILES_UNAVAILABLE` and stops that cleanup pass. Manual deletion of protected trash
+  can also fail on the old build. Use the current build to resume policy-aware cleanup.
 - Folder downloads as bounded ZIP archives.
 - Operator quota overrides, set with the Files command:
 

@@ -634,7 +634,7 @@ pub async fn trash_list(State(app): State<Arc<App>>, headers: HeaderMap, Query(p
         items.truncate(limit as usize);
         items.last().map(|n| encode(&Cursor { r: 0, v: n.trashed_at.unwrap_or_default().to_rfc3339(), id: n.id }))
     }).flatten();
-    let days = retention(&app.db, &who.organization, who.id).await?.0;
+    let days = crate::retention::trash_days(&mut *app.db.acquire().await?, &who).await?;
     ok(json!({"items": items.iter().map(|n| n.json(Level::Owner)).collect::<Vec<_>>(), "nextCursor": next, "retentionDays": days}))
 }
 
@@ -857,53 +857,6 @@ pub async fn add_revision(conn: &mut PgConnection, node: Uuid, blob: Uuid, size:
         .bind(node).bind(blob).bind(size).bind(content_type).bind(by).execute(&mut *conn).await?;
     sqlx::query("UPDATE node SET blob=$2, size=$3, content_type=$4, revision=revision+1, updated_at=clock_timestamp() WHERE id=$1")
         .bind(node).bind(blob).bind(size).bind(content_type).execute(&mut *conn).await?;
-    Ok(())
-}
-
-// ---- Retention ----
-
-/// (trash days, revisions kept, optional revision age in days) for an owner.
-pub async fn retention(db: &sqlx::PgPool, organization: &str, owner: Uuid) -> Result<(i32, i32, Option<i32>), Fault> {
-    Ok(sqlx::query_as("SELECT trash_days, keep_revisions, revision_days FROM retention WHERE organization=$1 AND actor=$2")
-        .bind(organization).bind(owner).fetch_optional(db).await?.unwrap_or((30, 25, None)))
-}
-
-/// Background: remove trash past each owner's retention, and revisions beyond each owner's limits.
-pub async fn apply_retention(app: &App) -> Result<(), Fault> {
-    let due: Vec<(String, Uuid, Uuid)> = sqlx::query_as("SELECT n.organization, n.owner, n.id FROM node n
-        LEFT JOIN retention r ON r.organization=n.organization AND r.actor=n.owner
-        WHERE n.id=n.trash_root AND n.trashed_at < clock_timestamp() - make_interval(days => coalesce(r.trash_days, 30)) LIMIT 200")
-        .fetch_all(&app.db).await?;
-    for (organization, owner, id) in due {
-        let mut tx = app.db.begin().await?;
-        // The scan is only a candidate list. A restore or retention change can commit
-        // while we wait for this root. Read the policy in a fresh statement after locking.
-        let locked: Option<Uuid> = sqlx::query_scalar("SELECT id FROM node
-            WHERE organization=$1 AND owner=$2 AND id=$3 AND trash_root=id FOR UPDATE")
-            .bind(&organization).bind(owner).bind(id).fetch_optional(&mut *tx).await?;
-        if locked.is_some() {
-            let expired: bool = sqlx::query_scalar("SELECT EXISTS (SELECT FROM node n
-                LEFT JOIN retention r ON r.organization=n.organization AND r.actor=n.owner
-                WHERE n.id=$1 AND n.trashed_at < clock_timestamp() - make_interval(days => coalesce(r.trash_days, 30)))")
-                .bind(id).fetch_one(&mut *tx).await?;
-            if expired { purge(&mut tx, &organization, owner, id).await?; }
-        }
-        tx.commit().await?;
-    }
-    // Revisions beyond the newest N, or older than the optional age; the newest revision always stays.
-    let mut tx = app.db.begin().await?;
-    let expired: Vec<Uuid> = sqlx::query_scalar("WITH ranked AS (
-            SELECT r.node, r.number, row_number() OVER (PARTITION BY r.node ORDER BY r.number DESC) AS position, r.created_at,
-                coalesce(p.keep_revisions, 25) AS keep, p.revision_days
-            FROM revision r JOIN node n ON n.id = r.node LEFT JOIN retention p ON p.organization=n.organization AND p.actor=n.owner)
-        DELETE FROM revision r USING ranked x WHERE r.node=x.node AND r.number=x.number AND x.position > 1
-            AND (x.position > x.keep OR (x.revision_days IS NOT NULL AND x.created_at < clock_timestamp() - make_interval(days => x.revision_days)))
-        RETURNING r.blob").fetch_all(&mut *tx).await?;
-    // Content no remaining revision or file uses is queued for removal.
-    sqlx::query("UPDATE blob b SET state='deleting' WHERE b.id = ANY($1) AND b.state='ready'
-        AND NOT EXISTS (SELECT FROM revision r WHERE r.blob=b.id) AND NOT EXISTS (SELECT FROM node n WHERE n.blob=b.id)")
-        .bind(&expired).execute(&mut *tx).await?;
-    tx.commit().await?;
     Ok(())
 }
 

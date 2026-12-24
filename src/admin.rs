@@ -43,7 +43,8 @@ pub async fn quotas(State(app): State<Arc<App>>, headers: HeaderMap, Query(listi
         items.push(json!({"member": member, "used": used, "reserved": reserved, "quota": quota, "override": custom}));
     }
     let next = more.then(|| items.last().map(|item| item["member"].clone())).flatten();
-    ok(json!({"defaultQuota": app.quota, "items": items, "nextCursor": next}))
+    let default = crate::retention::limits::load(&mut conn, &who.organization).await?.quota(app.quota, None)?;
+    ok(json!({"defaultQuota": default, "items": items, "nextCursor": next}))
 }
 
 #[derive(Deserialize)]
@@ -57,6 +58,12 @@ pub async fn set_quota(State(app): State<Arc<App>>, headers: HeaderMap, bytes: B
     let change: Change = body(&headers, &bytes)?;
     if change.member.is_nil() || change.bytes.is_some_and(|value| !(1..=MAX_QUOTA).contains(&value)) { return Err(INVALID) }
     let mut tx = app.db.begin().await?;
+    crate::retention::limits::share(&mut tx).await?;
+    let limits = crate::retention::limits::load(&mut tx, &who.organization).await?;
+    if change.bytes.is_some_and(|bytes| limits.server.values.get(crate::retention::limits::DEFAULT_QUOTA)
+        .and_then(|v| v.max).is_some_and(|cap| bytes > cap.min(app.quota))) {
+        return Err(INVALID)
+    }
     match change.bytes {
         Some(value) => sqlx::query("INSERT INTO quota (organization,owner,bytes) VALUES ($1,$2,$3)
                 ON CONFLICT (organization,owner) DO UPDATE SET bytes=excluded.bytes")

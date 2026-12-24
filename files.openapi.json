@@ -1859,6 +1859,16 @@
           },
           "412": {
             "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "description": "The revision, retry or inherited range conflicts with this change.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChoiceConflict"
+                }
+              }
+            }
           }
         },
         "requestBody": {
@@ -2530,23 +2540,11 @@
             "$ref": "#/components/responses/Error"
           },
           "409": {
-            "description": "The revision changed or the request ID was already used with different input.",
+            "description": "The revision, retry or inherited range conflicts with this change.",
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object",
-                  "additionalProperties": false,
-                  "required": [
-                    "code"
-                  ],
-                  "properties": {
-                    "code": {
-                      "enum": [
-                        "STALE_REVISION",
-                        "REQUEST_ID_REUSED"
-                      ]
-                    }
-                  }
+                  "$ref": "#/components/schemas/ChoiceConflict"
                 }
               }
             }
@@ -2567,7 +2565,7 @@
     "/api/v1/plugins/org.fuzzypeanut.files/settings/effective": {
       "get": {
         "operationId": "readEffectiveRetention",
-        "summary": "Read personal choices with their source. Null indicates that Files uses its default.",
+        "summary": "Read the applied values and bounds with their source levels. A null age leaves older versions without an age deadline.",
         "security": [
           {
             "platformDelegation": []
@@ -2586,6 +2584,208 @@
           },
           "default": {
             "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/api/v1/plugins/org.fuzzypeanut.files/settings/server": {
+      "get": {
+        "operationId": "readServerLimits",
+        "summary": "Read explicit server limits with the administrative delegation.",
+        "security": [
+          {
+            "platformDelegation": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PolicySnapshot"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      },
+      "put": {
+        "operationId": "changeServerLimits",
+        "summary": "Change server limits. Confirm the reported impact using a fresh request ID. Null clears a limit.",
+        "security": [
+          {
+            "platformDelegation": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PolicySnapshot"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "description": "Review the conflict or confirm the affected population before saving.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerPolicyConflict"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PolicyWrite"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/plugins/org.fuzzypeanut.files/settings/organization": {
+      "get": {
+        "operationId": "readOrganizationLimits",
+        "summary": "Read explicit organization limits with the administrative delegation.",
+        "security": [
+          {
+            "platformDelegation": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PolicySnapshot"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      },
+      "put": {
+        "operationId": "changeOrganizationLimits",
+        "summary": "Change organization limits. Confirm the reported impact using a fresh request ID. Null clears a limit.",
+        "security": [
+          {
+            "platformDelegation": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PolicySnapshot"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "description": "Review the conflict or confirm the affected population before saving.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OrganizationPolicyConflict"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PolicyWrite"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/plugins/org.fuzzypeanut.files/retention": {
+      "get": {
+        "operationId": "retentionSummary",
+        "summary": "Read the two levels of limits, quota source and earliest unread retention deadline.",
+        "security": [
+          {
+            "platformDelegation": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RetentionSummary"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/api/v1/plugins/org.fuzzypeanut.files/retention/notice": {
+      "put": {
+        "operationId": "acknowledgeRetention",
+        "summary": "Acknowledge only the signed-in member's notice for the indicated deadline.",
+        "security": [
+          {
+            "platformDelegation": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NoticeAcknowledged"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RetentionNotice"
+              }
+            }
           }
         }
       }
@@ -3035,75 +3235,508 @@
             "required": [
               "org.fuzzypeanut.files.trash-days",
               "org.fuzzypeanut.files.keep-revisions",
-              "org.fuzzypeanut.files.revision-days"
+              "org.fuzzypeanut.files.revision-days",
+              "org.fuzzypeanut.files.default-quota"
             ],
             "properties": {
               "org.fuzzypeanut.files.trash-days": {
-                "type": [
-                  "object",
-                  "null"
-                ],
-                "additionalProperties": false,
-                "required": [
-                  "value",
-                  "source"
-                ],
-                "properties": {
-                  "value": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "maximum": 365
-                  },
-                  "source": {
-                    "const": "personal"
-                  }
-                }
+                "$ref": "#/components/schemas/EffectiveLimit"
               },
               "org.fuzzypeanut.files.keep-revisions": {
-                "type": [
-                  "object",
-                  "null"
-                ],
-                "additionalProperties": false,
-                "required": [
-                  "value",
-                  "source"
-                ],
-                "properties": {
-                  "value": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "maximum": 100
-                  },
-                  "source": {
-                    "const": "personal"
-                  }
-                }
+                "$ref": "#/components/schemas/EffectiveLimit"
               },
               "org.fuzzypeanut.files.revision-days": {
-                "type": [
-                  "object",
-                  "null"
-                ],
-                "additionalProperties": false,
-                "required": [
-                  "value",
-                  "source"
-                ],
-                "properties": {
-                  "value": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "maximum": 3650
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/EffectiveLimit"
                   },
-                  "source": {
-                    "const": "personal"
+                  {
+                    "type": "null"
                   }
-                }
+                ]
+              },
+              "org.fuzzypeanut.files.default-quota": {
+                "$ref": "#/components/schemas/EffectiveLimit"
               }
             }
           }
         }
+      },
+      "RevisionConflict": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "code"
+        ],
+        "properties": {
+          "code": {
+            "enum": [
+              "STALE_REVISION",
+              "REQUEST_ID_REUSED"
+            ]
+          }
+        }
+      },
+      "LimitConflict": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "code",
+          "min",
+          "max"
+        ],
+        "properties": {
+          "code": {
+            "const": "LIMIT_CONFLICT"
+          },
+          "min": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "max": {
+            "type": [
+              "number",
+              "null"
+            ]
+          }
+        }
+      },
+      "ChoiceConflict": {
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/RevisionConflict"
+          },
+          {
+            "$ref": "#/components/schemas/LimitConflict"
+          }
+        ]
+      },
+      "LimitConfirmation": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "code",
+          "confirmation",
+          "organizations"
+        ],
+        "properties": {
+          "code": {
+            "const": "LIMIT_CONFIRMATION_REQUIRED"
+          },
+          "confirmation": {
+            "type": "string",
+            "format": "uuid",
+            "pattern": "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$"
+          },
+          "organizations": {
+            "type": "array",
+            "minItems": 1,
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        }
+      },
+      "DeletionConfirmation": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "code",
+          "confirmation",
+          "members",
+          "items",
+          "graceDays"
+        ],
+        "properties": {
+          "code": {
+            "const": "DELETION_CONFIRMATION_REQUIRED"
+          },
+          "confirmation": {
+            "type": "string",
+            "format": "uuid",
+            "pattern": "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$"
+          },
+          "members": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "items": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "graceDays": {
+            "const": 7
+          }
+        }
+      },
+      "ServerDeletionConfirmation": {
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/DeletionConfirmation"
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "code",
+              "confirmation",
+              "members",
+              "items",
+              "graceDays",
+              "organizations"
+            ],
+            "properties": {
+              "code": {
+                "const": "DELETION_CONFIRMATION_REQUIRED"
+              },
+              "confirmation": {
+                "type": "string",
+                "format": "uuid",
+                "pattern": "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$"
+              },
+              "members": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              "items": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              "graceDays": {
+                "const": 7
+              },
+              "organizations": {
+                "type": "array",
+                "minItems": 1,
+                "uniqueItems": true,
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              }
+            }
+          }
+        ]
+      },
+      "EffectiveLimit": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "min",
+          "max",
+          "minSource",
+          "maxSource",
+          "value"
+        ],
+        "properties": {
+          "min": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "max": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "minSource": {
+            "enum": [
+              "server",
+              "organization",
+              null
+            ]
+          },
+          "maxSource": {
+            "enum": [
+              "server",
+              "organization",
+              null
+            ]
+          },
+          "value": {
+            "type": "integer",
+            "minimum": 1
+          }
+        }
+      },
+      "TrashLimits": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [],
+        "properties": {
+          "max": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 365
+          },
+          "min": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 365
+          }
+        },
+        "minProperties": 1
+      },
+      "VersionsLimits": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [],
+        "properties": {
+          "max": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100
+          }
+        },
+        "minProperties": 1
+      },
+      "VersionAgeLimits": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [],
+        "properties": {
+          "max": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 3650
+          },
+          "min": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 3650
+          }
+        },
+        "minProperties": 1
+      },
+      "StorageLimits": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [],
+        "properties": {
+          "max": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991
+          }
+        },
+        "minProperties": 1
+      },
+      "RetentionLimits": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [],
+        "properties": {
+          "org.fuzzypeanut.files.trash-days": {
+            "$ref": "#/components/schemas/TrashLimits"
+          },
+          "org.fuzzypeanut.files.keep-revisions": {
+            "$ref": "#/components/schemas/VersionsLimits"
+          },
+          "org.fuzzypeanut.files.revision-days": {
+            "$ref": "#/components/schemas/VersionAgeLimits"
+          },
+          "org.fuzzypeanut.files.default-quota": {
+            "$ref": "#/components/schemas/StorageLimits"
+          }
+        }
+      },
+      "PolicySnapshot": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "revision",
+          "values"
+        ],
+        "properties": {
+          "revision": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "values": {
+            "$ref": "#/components/schemas/RetentionLimits"
+          }
+        }
+      },
+      "PolicyWrite": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "revision",
+          "requestId",
+          "values"
+        ],
+        "properties": {
+          "revision": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "requestId": {
+            "type": "string",
+            "format": "uuid",
+            "pattern": "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$"
+          },
+          "confirmation": {
+            "type": "string",
+            "format": "uuid",
+            "pattern": "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$"
+          },
+          "values": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [],
+            "properties": {
+              "org.fuzzypeanut.files.trash-days": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/TrashLimits"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "org.fuzzypeanut.files.keep-revisions": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/VersionsLimits"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "org.fuzzypeanut.files.revision-days": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/VersionAgeLimits"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "org.fuzzypeanut.files.default-quota": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/StorageLimits"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            },
+            "minProperties": 1
+          }
+        }
+      },
+      "StaleConfirmation": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "code"
+        ],
+        "properties": {
+          "code": {
+            "const": "STALE_CONFIRMATION"
+          }
+        }
+      },
+      "ServerPolicyConflict": {
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/StaleConfirmation"
+          },
+          {
+            "$ref": "#/components/schemas/ChoiceConflict"
+          },
+          {
+            "$ref": "#/components/schemas/ServerDeletionConfirmation"
+          },
+          {
+            "$ref": "#/components/schemas/LimitConfirmation"
+          }
+        ]
+      },
+      "OrganizationPolicyConflict": {
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/StaleConfirmation"
+          },
+          {
+            "$ref": "#/components/schemas/ChoiceConflict"
+          },
+          {
+            "$ref": "#/components/schemas/DeletionConfirmation"
+          }
+        ]
+      },
+      "RetentionSummary": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "server",
+          "organization",
+          "quota",
+          "quotaSource",
+          "noticeUntil"
+        ],
+        "properties": {
+          "server": {
+            "$ref": "#/components/schemas/RetentionLimits"
+          },
+          "organization": {
+            "$ref": "#/components/schemas/RetentionLimits"
+          },
+          "quota": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "quotaSource": {
+            "enum": [
+              "server",
+              "organization"
+            ]
+          },
+          "noticeUntil": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          }
+        }
+      },
+      "RetentionNotice": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "until"
+        ],
+        "properties": {
+          "until": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "NoticeAcknowledged": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [],
+        "properties": {}
       }
     },
     "responses": {

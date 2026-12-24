@@ -96,6 +96,18 @@ if [[ "$suites" == all || "$suites" == service ]]; then
 
     step "Service suite against Authorization and the PostgreSQL deployment at $commit"
     bash tests/run.sh
+    FP_TEST_SUITE=policy bash tests/run.sh
+    FP_TEST_SUITE=policy-races bash tests/run.sh
+
+    step "Mixed-version cleanup with the previous Files worker"
+    previous=0239db606ced69afd68935dc3b5bd1fa9ccabae2 # dev.10, before inherited limits
+    git init -q "$work/previous"
+    git -C "$work/previous" -c transfer.fsckObjects=true fetch -q --depth 1 https://github.com/fuzzypeanut/files.git "$previous"
+    [[ $(git -C "$work/previous" rev-parse FETCH_HEAD) == "$previous" ]]
+    git -C "$work/previous" -c advice.detachedHead=false checkout -q FETCH_HEAD
+    docker build -q -t "$tag-previous" "$work/previous" >/dev/null
+    built+=("$tag-previous")
+    FP_TEST_SUITE=mixed FP_TEST_PREVIOUS_IMAGE="$tag-previous" bash tests/run.sh
 fi
 
 if [[ "$suites" == all || "$suites" == browser ]]; then
