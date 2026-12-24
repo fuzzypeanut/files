@@ -7,7 +7,7 @@ files = json.load(open("/files/files.openapi.json"))
 records = json.load(open("/answers.json"))
 managed = "ServerPolicyConflict" in records
 if managed:
-    assert set(records) == {"Snapshot", "Effective", "Write", "ServerPolicyConflict", "OrganizationPolicyConflict", "RetentionSummary"}
+    assert set(records) == {"Snapshot", "Effective", "Diagnosis", "Write", "ServerPolicyConflict", "OrganizationPolicyConflict", "RetentionSummary"}
 else:
     assert set(records) == {"Snapshot", "Effective", "Write", "Conflict"}
     assert {error["code"] for error in records["Conflict"]} == {"REQUEST_ID_REUSED", "STALE_REVISION"}
@@ -29,6 +29,9 @@ if managed:
     operations["Write"] = [schema(route["put"]["requestBody"]) for route in settings]
     operations["ServerPolicyConflict"], operations["OrganizationPolicyConflict"] = [
         [schema(route["put"]["responses"]["409"])] for route in settings]
+    report = routes["/api/v1/plugins/org.fuzzypeanut.files/settings/diagnosis/{member}"]
+    assert set(report) == {"get"}
+    operations["Diagnosis"] = [schema(report["get"]["responses"]["200"])]
     operations["RetentionSummary"] = [schema(routes["/api/v1/plugins/org.fuzzypeanut.files/retention"]["get"]["responses"]["200"])]
 for name, examples in records.items():
     assert examples, name

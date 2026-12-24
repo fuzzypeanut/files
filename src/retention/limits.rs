@@ -1,7 +1,7 @@
 //! Files settings v1 policy. All consumers, including cleanup, use the same
 //! combining rules. A stored choice remains available when a limit is relaxed.
 use super::*;
-use fuzzypeanut_sdk::settings::{Bounds, Layers, LimitProposal, LimitResult, limit_conflict, resolve_limit};
+use fuzzypeanut_sdk::settings::{Bounds, Layers, Level, LimitProposal, LimitResult, limit_conflict, resolve_limit};
 
 pub(crate) const DEFAULT_QUOTA: &str = "org.fuzzypeanut.files.default-quota";
 pub(super) type Rules = BTreeMap<String, Range>;
@@ -124,9 +124,45 @@ impl Inherited {
         Ok(Effective { trash: trash.value as i32, count: count.value as i32, age: age.map(|v| v.value as i32) })
     }
 
-    pub(super) fn response(&self, own: &Personal, quota: i64) -> Result<Value, Fault> {
+    pub(super) fn response(&self, own: &Personal, default: i64, member: Option<i64>, used: i64) -> Result<Value, Fault> {
+        // An explicit choice equal to a bound still comes from the member.
+        // A missing age means unlimited, even when the cap is 3650 days.
+        fn sourced(result: LimitResult, choice: Option<i32>, fallback: i32) -> Value {
+            let requested = f64::from(choice.unwrap_or(fallback));
+            let source = if result.value < requested { result.max_source }
+                else if result.value > requested { result.min_source }
+                else { choice.map(|_| Level::Personal) };
+            let mut response = json!(result);
+            response["valueSource"] = json!(source);
+            response
+        }
         let (trash, count, age) = self.results(own)?;
-        Ok(json!({"values": {TRASH: trash, COUNT: count, AGE: age, DEFAULT_QUOTA: self.resolve(DEFAULT_QUOTA, quota)?}}))
+        let (quota, source) = self.quota_with_source(default, member)?;
+        // A per-member override replaces the organization default. Do not
+        // report that default as a bound on this member's actual quota.
+        let mut policy = self.clone();
+        if member.is_some() { policy.organization.values.remove(DEFAULT_QUOTA); }
+        let mut applied = json!(policy.resolve(DEFAULT_QUOTA, quota)?);
+        applied["value"] = json!(quota);
+        applied["valueSource"] = json!(source);
+        Ok(json!({"values": {
+            TRASH: sourced(trash, own.trash, 30), COUNT: sourced(count, own.count, 25),
+            AGE: age.map(|result| sourced(result, own.age, i32::MAX)), DEFAULT_QUOTA: applied,
+            "org.fuzzypeanut.files.storage-used": {"value":used,"source":"personal"}
+        }}))
+    }
+
+    pub(super) fn quota_with_source(&self, default: i64, member: Option<i64>) -> Result<(i64, Level), Fault> {
+        let quota = self.quota(default, member)?;
+        let source = match member {
+            Some(bytes) if bytes == quota => Level::Organization,
+            Some(_) => Level::Server,
+            None if self.organization.values.contains_key(DEFAULT_QUOTA)
+                && self.server.values.get(DEFAULT_QUOTA).and_then(|v| v.max).is_none_or(|cap| quota < cap)
+                && quota < default => Level::Organization,
+            None => Level::Server,
+        };
+        Ok((quota, source))
     }
 
     pub fn quota(&self, default: i64, member: Option<i64>) -> Result<i64, Fault> {

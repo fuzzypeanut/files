@@ -11,7 +11,7 @@ import subprocess
 import sys
 
 root, image, frontend, original_trust, *releases = sys.argv[1:]
-version = releases[0] if releases else "1.0.0-dev.11"
+version = releases[0] if releases else "1.0.0-dev.12"
 root = Path(root)
 operator = root / "operator"
 private = Path(os.environ.get("FP_PUBLISHER_KEY", root / "ca" / "publisher.key"))
@@ -74,9 +74,12 @@ manifest = {
         {"id": plugin + ".revision-days", "title": "Days to keep older versions", "type": "number",
          "levels": ["server", "organization", "personal"], "rule": "limit",
          "description": "Remove older versions after 1 to 3650 days. An administrator can cap the age even with no personal choice. The latest version is always kept."},
-        {"id": plugin + ".default-quota", "title": "Default storage quota in bytes", "type": "number",
+        {"id": plugin + ".storage-used", "title": "Storage used in bytes", "type": "number",
+         "levels": ["personal"], "readOnly": True,
+         "description": "Stored file content including retained versions. Pending uploads are excluded."},
+        {"id": plugin + ".default-quota", "title": "Storage quota in bytes", "type": "number",
          "levels": ["server", "organization"], "rule": "limit",
-         "description": "Maximum storage per member in bytes. Lowering it does not delete files."},
+         "description": "The member's quota includes their organization's override and follows the server cap. Lowering it does not delete files."},
     ],
     # prds/files-capabilities.md: Files provides its resources; each Office application provides its own identifier
     # implementing the common Office interface (the Registry binds one provider per identifier). All are optional.

@@ -7,6 +7,8 @@ server = "/settings/server"
 org = "/settings/organization"
 own = "/settings/personal"
 effective = "/settings/effective"
+diagnosis = "/settings/diagnosis/"
+used = "org.fuzzypeanut.files.storage-used"
 trash, count, age, quota = ["org.fuzzypeanut.files." + name for name in
                             ("trash-days", "keep-revisions", "revision-days", "default-quota")]
 
@@ -37,6 +39,10 @@ def managed_limits():
         put(server, change(0, bad), expected=400)
     assert put(server, change(0, {trash: dict(min=11, max=10)}), expected=409) == dict(code="LIMIT_CONFLICT", min=None, max=None)
     assert get(server) == empty
+    for level in (server, org):
+        for measurement in (None, {"max": 1}):
+            put(level, change(0, {trash: dict(min=7), used: measurement}), expected=400)
+            assert get(level) == empty
     initial = change(0, {trash: dict(min=7), quota: dict(max=QUOTA//2)})
     saved = dict(revision=1, values=initial["values"])
     assert put(server, initial) == saved
@@ -57,7 +63,7 @@ def managed_limits():
     assert api("PUT", "/admin/quota", dict(member=other, bytes=QUOTA//2), admin=True)["quota"] == QUOTA//2
     assert api("GET", "/usage", who=other)["quota"] == QUOTA//2
     assert api("PUT", own, change(0, {trash: 7}), expected=409) == dict(code="LIMIT_CONFLICT", min=14, max=None)
-    assert api("GET", effective)["values"][trash] == dict(min=14, minSource="organization", max=None, maxSource=None, value=30)
+    assert api("GET", effective)["values"][trash] == dict(min=14, minSource="organization", max=None, maxSource=None, value=30, valueSource=None)
     change_set = {count: dict(max=5)}
     prompt = put(server, change(1, change_set), expected=409)
     write("expired-review.json", change(1, change_set, confirmation=prompt["confirmation"]))
@@ -72,6 +78,55 @@ def discarded(name, who):
 def managed_read():
     assert api("GET", "/retention")["organization"][trash] == dict(min=14)
     assert api("GET", effective)["values"][trash]["min"] == 14
+
+def managed_diagnosis():
+    path = diagnosis + alice
+    # A user of the workspace, storage administrator, or settings manager
+    # alone cannot diagnose anyone. The separate grant suffices on its own.
+    api("GET", path, auth=False, expected=401)
+    api("GET", path, expected=403)
+    api("GET", path, settings_admin=True, admin=True, expected=403)
+    get(path, who=carol, expected=403)
+    get(path, params=dict(member=other), expected=400)
+    get(path, body=dict(organization="org-second"), expected=400)
+    get(diagnosis + alice.upper(), expected=400)
+    get(diagnosis + "invalid", expected=400)
+    api("PUT", path, change(1, {trash: 18}), settings_admin=True, expected=405, binary=True)
+    foreign = get(diagnosis + other, org="org-second", expected=403)
+    unknown = get(diagnosis + str(uuid4()), org="org-second", expected=403)
+    assert foreign.pop("requestId") != unknown.pop("requestId")
+    assert foreign == unknown == {"code": "ACCESS_DENIED", "message": "Files access was denied."}
+    print("PASS diagnosis requires its own grant, administrative issuer, current target membership and one canonical target")
+
+    # Read the complete body, including when a sensitive filename is present.
+    raw, headers = get(path, who=other, binary=True)
+    assert headers["Cache-Control"] == "no-store"
+    for value in ("private", "original", "second", "third", alice, other, carol):
+        assert value.encode() not in raw, raw
+    result = json.loads(raw)
+    assert result == api("GET", effective)
+    assert set(result) == {"values"}
+    selected = result["values"]
+    assert set(selected) == {trash, count, age, quota, used}
+    assert selected[used] == dict(source="personal", value=len(b"originalsecondthird"))
+    assert selected[used]["value"] == api("GET", "/usage")["used"]
+    assert selected[quota]["valueSource"] == "organization" and selected[quota]["value"] == QUOTA//4
+    assert selected[trash]["valueSource"] == "organization" and selected[trash]["value"] == 5
+    assert selected[count]["valueSource"] == selected[age]["valueSource"] == "server"
+    assert selected[count]["value"] == 1 and selected[age]["value"] == 10
+    assert api("GET", own)["values"] == {trash: 45, count: 3, age: 90}
+    override = get(diagnosis + other)
+    # This member's explicit quota replaces the organization default.
+    assert override["values"][quota] == dict(min=None, minSource=None, max=QUOTA//2, maxSource="server",
+                                            value=QUOTA//2, valueSource="organization")
+    assert override["values"][used]["value"] == 0
+    second = get(path, org="org-second")
+    assert second["values"][used]["value"] == 0
+    assert second["values"][trash]["value"] == 10
+    assert second["values"][age]["valueSource"] == "server"
+    assert second["values"][quota]["valueSource"] == "server"
+    print("PASS raw diagnostics match member usage, quota and retention, disclose no content and isolate two organizations")
+    return [result, override, second]
 
 def managed_impact():
     expired = json.loads((root / "expired-review.json").read_text())
@@ -120,7 +175,7 @@ def managed_impact():
     assert put(server, accepted) == confirmed
     assert confirmed == dict(revision=2, values={**before["values"], **limits})
     assert api("GET", own) == dict(revision=1, values=choice)
-    assert api("GET", effective)["values"][trash] == dict(min=10, max=10, value=10, minSource="server", maxSource="server")
+    assert api("GET", effective)["values"][trash] == dict(min=10, max=10, value=10, minSource="server", maxSource="server", valueSource="server")
     assert get(org)["values"][trash] == dict(min=14)
     assert api("GET", effective, org="org-second")["values"][trash]["maxSource"] == "server"
     print("PASS confirmation counts descendants and superseded versions, binds item identities, rejects stale consent and preserves saved choices")
@@ -137,7 +192,7 @@ def managed_impact():
     write("impact.json", dict(versioned=versioned, choice=choice, accepted=accepted, warnings=[warning, local]))
     write("policy-answers.json", dict(
         Snapshot=[before, confirmed, get(org)], Write=[proposed, accepted, action],
-        Effective=[api("GET", effective)], RetentionSummary=[api("GET", "/retention")],
+        Effective=[api("GET", effective)], Diagnosis=managed_diagnosis(), RetentionSummary=[api("GET", "/retention")],
         ServerPolicyConflict=[warning, fresh, changed_items], OrganizationPolicyConflict=[local, wrong_actor]))
     print("PASS a second policy needs its own actor-bound confirmation and the organization sees only its own counts")
 
@@ -219,6 +274,9 @@ def managed_range_expired():
     assert put(server, change(4, limit, confirmation=prompt["confirmation"]))["revision"] == 5
     assert get(org)["values"][quota] == dict(max=QUOTA//4)
     assert api("GET", "/usage", who=other)["quota"] == 1
+    capped = get(diagnosis + other)["values"]
+    assert (capped[quota]["value"], capped[quota]["valueSource"]) == (1, "server")
+    assert (capped[trash]["value"], capped[trash]["valueSource"]) == (20, "personal")
     usage = api("GET", "/usage")
     assert usage["quota"] == 1 and usage["used"] > 1
     assert api("POST", "/uploads", dict(parent="root", name="over", size=1), expected=507)["code"] == "QUOTA_EXCEEDED"
@@ -234,6 +292,8 @@ def managed_revoked():
     for path in (server, org):
         get(path, expected=403)
     put(server, state["accepted"], expected=403)
+    get(diagnosis + alice, who=other, expected=403)
+    get(diagnosis + other, expected=403)
     assert api("GET", own)["values"] == state["choice"]
     print("PASS withdrawal also denies replay of a confirmed administrative change without removing personal access")
 

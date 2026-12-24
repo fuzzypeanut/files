@@ -263,6 +263,21 @@ SQL
     run_phase managed_range_expired
     run_authority install-policy files-test org-first 2 /fixture/policy-org-first
     run_phase managed_revoked
+    # Only the four allowed responses were disclosed, two to the operator
+    # for a member with a quota override, one to a diagnosis-only actor and
+    # one in the second organization. No setting payload is an audit column.
+    as_owner <<'SQL'
+DO $$
+BEGIN
+    IF (SELECT count(*) FROM files_audit WHERE action='settings.diagnose') <> 4
+       OR NOT EXISTS (SELECT FROM files_audit WHERE organization='org-first' AND action='settings.diagnose'
+           AND actor='46de3c9a-04d8-41ce-a54e-dde67e4dcbac' AND target='bffffa2f-48e8-4113-9d7c-d0c24c34b64e'
+           AND outcome='success' AND at IS NOT NULL)
+       OR (SELECT count(*) FROM files_audit WHERE organization='org-second' AND action='settings.diagnose') <> 1
+    THEN RAISE EXCEPTION 'unexpected diagnostic audit records'; END IF;
+END $$;
+SQL
+    echo 'PASS withdrawing diagnosis denies the next read and only authorized reports produced audit records'
     exit 0
 fi
 
