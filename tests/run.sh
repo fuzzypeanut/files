@@ -151,6 +151,17 @@ check_contract() {
         python -B /files/tests/settings_contract.py'
 }
 
+if [ "${FP_TEST_SUITE:-api}" = administration ]; then
+    run_phase managed_existing
+    run_authority install-policy files-test org-first 1 /fixture/administration-ceilings
+    run_phase managed_ceilings
+    run_authority install-policy files-test org-first 2 /fixture/administration-bound
+    run_phase managed_bound
+    run_authority install-policy files-test org-first 3 /fixture/administration-withdrawn
+    run_phase managed_unbound
+    exit 0
+fi
+
 if [ "${FP_TEST_SUITE:-api}" = mixed ]; then
     run_authority install-policy files-test org-first 1 /fixture/managed-org-first
     run_phase managed_upgrade

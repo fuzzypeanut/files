@@ -102,6 +102,21 @@ def prepare():
         grouped["sharing_directory"] = {"visibleAccounts": [alice, other, carol], "visibleGroups": {"files-team": "Files team", "other-team": "Other team"}}
         write(name, grouped)
     write("group-admission.json", [dict(organizationId="org-first", action=action, resource=resource("org-first"), groupIds=["files-team"])])
+    # Upgrade only the operator policy. Neither individual nor group
+    # entitlements are copied to a platform-wide permission.
+    for name in ("bound", "withdrawn"):
+        upgrade = json.loads((root / "policy-org-first").read_text())
+        if name == "withdrawn":
+            upgrade["members"][alice]["scopes"]["allow"].remove(administer)
+            upgrade["entitlements"] = [item for item in upgrade["entitlements"] if item["action"] != administer]
+        upgrade["organization"]["allow"].append(organization)
+        if name == "bound":
+            write("administration-ceilings", upgrade)
+        upgrade["organization_settings_grants"] = [dict(
+            plugin="org.fuzzypeanut.files",
+            settings=dict(routeId="workspace", action=action),
+            administration=dict(routeId="administration", action=administer))]
+        write("administration-" + name, upgrade)
     write("policy-org-second", dict(policy("org-second", [alice]), sharing_directory={"visibleAccounts": [alice]}))
     write("gateway-ca.crt", (root / "ca.crt").read_text())
     write("application.json", dict(databaseUrl=(root / "files-runtime").read_text(), authorizationOrigin="https://fp-client:8443",

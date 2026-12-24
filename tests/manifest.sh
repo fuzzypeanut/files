@@ -24,7 +24,7 @@ for error in errors: print("SCHEMA", list(error.path), error.message[:200])
 assert not errors
 assert manifest["publisher"] == "org.fuzzypeanut" and manifest["id"].startswith("org.fuzzypeanut.") \
     and "org.example" not in json.dumps(manifest), (manifest["publisher"], manifest["id"])  # PRD 0040 R-12
-assert manifest["version"] == "1.0.0-dev.13", manifest["version"]
+assert manifest["version"] == "1.0.0-dev.14", manifest["version"]
 print("PASS signed Files manifest validates against the platform manifest schema")
 caps = manifest["capabilities"]
 office = open("/contracts/capabilities/office-resources.openapi.json", "rb").read()

@@ -22,6 +22,60 @@ def put(path, change, **kwargs):
 def change(revision, values, **kwargs):
     return dict(requestId=str(uuid4()), revision=revision, values=values, **kwargs)
 
+def check_team_share():
+    items = api("GET", "/shared", who=carol)["items"]
+    assert [(i["name"], i["access"]) for i in items] == [("Team", "viewer")]
+    assert api("GET", "/shared", who=other)["items"] == []
+
+def managed_existing():
+    ready()
+    folder = api("POST", "/folders", dict(parent="root", name="Team"), expected=201)
+    api("POST", "/shares", dict(groupId="files-team", role="viewer"), params=dict(id=folder["id"]))
+    check_team_share()
+    api("PUT", "/admin/quota", dict(member=other, bytes=QUOTA//2), admin=True)
+    assert api("GET", "/usage", who=other)["quota"] == QUOTA//2
+    get(org, expected=403)
+    print("PASS the existing Files administrator set a member quota before adopting organization settings")
+
+def managed_ceilings():
+    check_team_share()
+    api("GET", "/admin/quotas", admin=True)
+    for member in (alice, other, carol):
+        get(org, expected=403, who=member)
+        put(org, change(0, {trash: dict(min=7)}), expected=403, who=member)
+    print("PASS the two ceilings alone grant no organization settings access, even to the storage administrator")
+
+def managed_bound():
+    check_team_share()
+    # No settings grant on the platform organization. Only the existing
+    # Files administration entitlement can authorize this change.
+    for path in (server, diagnosis + other):
+        get(path, expected=403)
+    for denied in (dict(who=other), dict(who=carol), dict(org="org-second")):
+        get(org, expected=403, **denied)
+        put(org, change(0, {trash: dict(min=7)}), expected=403, **denied)
+    api("GET", org, expected=403)
+    api("GET", org, admin=True, expected=403)
+    assert get(org, headers=include) == dict(revision=0, values={}, inherited={})
+    request = change(0, {trash: dict(min=7)})
+    assert put(org, request) == dict(revision=1, values=request["values"])
+    assert api("GET", effective, who=other)["values"][trash]["minSource"] == "organization"
+    assert api("GET", "/usage", who=other)["quota"] == QUOTA//2
+    assert api("GET", "/admin/quotas", admin=True)["defaultQuota"] == QUOTA
+    api("GET", "/admin/external", admin=True)
+    write("administration-applied.json", request)
+    print("PASS existing storage administrators manage Files settings only in their organization and keep their existing quotas")
+
+def managed_unbound():
+    check_team_share()
+    get(org, headers=include, expected=403)
+    put(org, json.loads((root / "administration-applied.json").read_text()), expected=403)
+    for path in ("/admin/quotas", "/admin/external"):
+        api("GET", path, admin=True, expected=403)
+    assert api("GET", effective)["values"][trash]["min"] == 7
+    assert api("GET", "/usage", who=other)["quota"] == QUOTA//2
+    print("PASS withdrawal immediately refuses organization reads and replay, preserving usage, quotas and applied choices")
+
 def managed_limits():
     ready()
     empty = dict(revision=0, values={})
@@ -419,7 +473,8 @@ def managed_upgrade():
     assert api("GET", effective)["values"][age]["value"] == 60
     print("PASS an existing member with seven-day deadlines inherited both 60-day minima")
 
-phases = {fn.__name__: fn for fn in (managed_upgrade, managed_ui, managed_limits, managed_read, managed_impact, managed_protected, managed_expired,
+phases = {fn.__name__: fn for fn in (managed_upgrade, managed_ui, managed_existing, managed_ceilings, managed_bound, managed_unbound,
+                                          managed_limits, managed_read, managed_impact, managed_protected, managed_expired,
                                           managed_choices, managed_range, managed_range_expired, managed_pending, managed_revoked,
                                           managed_tightenings, managed_overlap, managed_partial_expiry, managed_concurrent,
                                           managed_after_race)}

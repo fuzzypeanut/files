@@ -68,6 +68,20 @@ docker run … quota show <organization>
 
 ## Storage administration (PRD 0047)
 
+To let existing storage administrators manage Files limits for their organization, first upgrade every Authorization replica to a version supporting `organization_settings_grants`. Allow `platform.settings.organization.manage` in the server and organization ceilings. This makes the platform permission grantable in the organization. The ceilings alone grant it to nobody. Review existing grants first, since raising a ceiling can make an earlier grant effective.
+
+Use Authorization's `install-policy` to add the following entry to the organization's `organization_settings_grants` array, preserving existing members, groups, directory and entitlements.
+
+```json
+{
+  "plugin": "org.fuzzypeanut.files",
+  "settings": { "routeId": "workspace", "action": "org.fuzzypeanut.files.workspace" },
+  "administration": { "routeId": "administration", "action": "org.fuzzypeanut.files.administer" }
+}
+```
+
+The binding checks the existing administration route on each request. It grants no server settings or member diagnosis access. Removing the route grant withdraws that administrator's delegated access. Removing the binding leaves existing quotas and stored limits intact. Remove the binding before downgrading Authorization because earlier releases reject this policy field.
+
 Members who hold `org.fuzzypeanut.files.administer` on the separately permissioned `administration` route see **Storage administration**. There they list members' usage and limits, find a member by account ID, and set a limit or return it to the default. They also create **external folders** on the operator's approved destinations, set each folder's limit, give accounts or admitted groups viewer or editor access, and delete folders (PRD 0048 increment 2). Members see an external folder in Shared with me; it has no trash. The service checks that permission with Authorization on every request and refuses workspace access. At installation, the administrator chooses which group, if any, receives the route. The suite installer grants it to the installing administrator. The `quota` command below remains available to operators.
 
 ## Operator inputs
