@@ -7,7 +7,7 @@ files = json.load(open("/files/files.openapi.json"))
 records = json.load(open("/answers.json"))
 managed = "ServerPolicyConflict" in records
 if managed:
-    assert set(records) == {"Snapshot", "Effective", "Diagnosis", "Write", "ServerPolicyConflict", "OrganizationPolicyConflict", "RetentionSummary"}
+    assert set(records) == {"Snapshot", "OrganizationSnapshot", "Effective", "Diagnosis", "Write", "ServerPolicyConflict", "OrganizationPolicyConflict", "RetentionSummary"}
 else:
     assert set(records) == {"Snapshot", "Effective", "Write", "Conflict"}
     assert {error["code"] for error in records["Conflict"]} == {"REQUEST_ID_REUSED", "STALE_REVISION"}
@@ -26,6 +26,7 @@ operations = {
 if managed:
     settings = [routes["/api/v1/plugins/org.fuzzypeanut.files/settings/" + level] for level in ("server", "organization")]
     operations["Snapshot"] = [schema(route[verb]["responses"]["200"]) for route in settings for verb in ("get", "put")]
+    operations["OrganizationSnapshot"] = [schema(settings[1]["get"]["responses"]["200"])]
     operations["Write"] = [schema(route["put"]["requestBody"]) for route in settings]
     operations["ServerPolicyConflict"], operations["OrganizationPolicyConflict"] = [
         [schema(route["put"]["responses"]["409"])] for route in settings]
@@ -47,6 +48,14 @@ for name, examples in records.items():
         for validator in validators:
             validator.validate(example)
 if managed:
+    projected = records["OrganizationSnapshot"][0]
+    assert projected["inherited"]
+    for route in [settings[0]["get"], settings[0]["put"], settings[1]["put"]]:
+        assert not Draft202012Validator({**files, **schema(route["responses"]["200"])}).is_valid(projected)
+    read = Draft202012Validator({**files, **operations["OrganizationSnapshot"][0]})
+    assert not read.is_valid(dict(projected, inherited={"revision": 5}))
+    assert not read.is_valid(dict(projected, inherited={"org.fuzzypeanut.files.storage-used": {"max": 1}}))
+    print("PASS only the organization GET admits the public inherited limits and rejects unrelated data")
     local = Draft202012Validator({**files, **operations["OrganizationPolicyConflict"][0]})
     assert not local.is_valid(dict(records["OrganizationPolicyConflict"][0], organizations=["another"]))
     assert not local.is_valid(dict(records["OrganizationPolicyConflict"][0], members=-1))

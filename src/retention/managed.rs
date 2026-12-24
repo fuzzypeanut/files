@@ -49,10 +49,26 @@ pub async fn diagnose(State(app): State<Arc<App>>, headers: HeaderMap, Path(raw)
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(values)).into_response())
 }
 
+const INCLUDE_INHERITED: &str = "x-fp-include-inherited";
+
 pub async fn get_policy(State(app): State<Arc<App>>, headers: HeaderMap, Path(level): Path<String>) -> Reply {
     let who = authorize(&app, &headers, permission(&level)?, None).await?;
-    let policy = limits::load(&mut *app.db.acquire().await?, &who.organization).await?;
-    ok(if level == "server" { policy.server } else { policy.organization }.snapshot())
+    let mut requested = headers.get_all(INCLUDE_INHERITED).iter();
+    let include = match (requested.next(), requested.next()) {
+        (None, None) => false,
+        (Some(value), None) if level == "organization" && value == "server" => true,
+        _ => return Err(INVALID),
+    };
+    // One statement reads both layers. Only the four public shared bounds
+    // belong to this projection, never the server revision or member data.
+    let mut policy = limits::load(&mut *app.db.acquire().await?, &who.organization).await?;
+    let mut result = if level == "server" { policy.server.snapshot() } else { policy.organization.snapshot() };
+    if include {
+        policy.server.values.retain(|key, _| matches!(key.as_str(), TRASH | AGE | COUNT | limits::DEFAULT_QUOTA));
+        result["inherited"] = json!(policy.server.values);
+        authorize(&app, &headers, SettingsPermission::Organization, None).await?;
+    }
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(result)).into_response())
 }
 
 #[derive(Deserialize, Serialize)]
@@ -79,6 +95,7 @@ fn challenge(reply: Value) -> Reply {
 pub async fn put_policy(State(app): State<Arc<App>>, headers: HeaderMap, Path(level): Path<String>, bytes: Bytes) -> Reply {
     let grant = permission(&level)?;
     let who = authorize(&app, &headers, grant, None).await?;
+    if headers.contains_key(INCLUDE_INHERITED) { return Err(INVALID) }
     let scope = if level == "server" { "" } else { who.organization.as_str() };
     let change: Change = body(&headers, &bytes)?;
     let request = Uuid::parse_str(&change.request_id).map_err(|_| INVALID)?;

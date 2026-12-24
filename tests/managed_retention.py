@@ -8,6 +8,7 @@ org = "/settings/organization"
 own = "/settings/personal"
 effective = "/settings/effective"
 diagnosis = "/settings/diagnosis/"
+include = {"X-FP-Include-Inherited": "server"}
 used = "org.fuzzypeanut.files.storage-used"
 trash, count, age, quota = ["org.fuzzypeanut.files." + name for name in
                             ("trash-days", "keep-revisions", "revision-days", "default-quota")]
@@ -32,6 +33,14 @@ def managed_limits():
     for denied in (dict(who=carol), dict(org="org-second")):
         get(server, expected=403, **denied)
         assert get(org, **denied) == empty
+    assert get(org, headers=include, who=carol) == dict(empty, inherited={})
+    api("GET", org, headers=include, expected=403)
+    get(org, headers=include, who=other, expected=403)
+    get(server, headers=include, expected=400)
+    for bad in ("personal", "server, server", "true", ""):
+        get(org, headers={"X-FP-Include-Inherited": bad}, expected=400)
+    put(org, change(0, {trash: dict(min=7)}), headers=include, expected=400)
+    assert get(org) == empty
     print("PASS server and organization require separate administrative grants, issuer and organization scope")
     for bad in ({}, {age: False}, {count: {"min": 4}}, {age: {"min": None}}, {trash: {}},
                 {quota: {"max": QUOTA+1}}, {quota: {"min": 1}}, {trash: {"min": 1, "extra": 10}},
@@ -59,6 +68,12 @@ def managed_limits():
     local = change(0, {trash: dict(min=14), quota: dict(max=QUOTA//4)})
     assert put(org, local, who=carol) == dict(revision=1, values=local["values"])
     assert get(org, org="org-second") == empty and get(server) == saved
+    observed, headers = get(org, headers=include, who=carol, binary=True)
+    assert headers["Cache-Control"] == "no-store"
+    assert json.loads(observed) == dict(revision=1, values=local["values"], inherited=saved["values"])
+    assert get(org, org="org-second", headers=include) == dict(empty, inherited=saved["values"])
+    assert get(org, who=carol) == dict(revision=1, values=local["values"])
+    print("PASS an organization-only reader sees just public server bounds beside this organization's own values")
     assert api("GET", "/usage")["quota"] == QUOTA//4
     assert api("PUT", "/admin/quota", dict(member=other, bytes=QUOTA//2), admin=True)["quota"] == QUOTA//2
     assert api("GET", "/usage", who=other)["quota"] == QUOTA//2
@@ -192,6 +207,7 @@ def managed_impact():
     write("impact.json", dict(versioned=versioned, choice=choice, accepted=accepted, warnings=[warning, local]))
     write("policy-answers.json", dict(
         Snapshot=[before, confirmed, get(org)], Write=[proposed, accepted, action],
+        OrganizationSnapshot=[get(org, who=carol, headers=include)],
         Effective=[api("GET", effective)], Diagnosis=managed_diagnosis(), RetentionSummary=[api("GET", "/retention")],
         ServerPolicyConflict=[warning, fresh, changed_items], OrganizationPolicyConflict=[local, wrong_actor]))
     print("PASS a second policy needs its own actor-bound confirmation and the organization sees only its own counts")
@@ -291,6 +307,7 @@ def managed_revoked():
     state = json.loads((root / "impact.json").read_text())
     for path in (server, org):
         get(path, expected=403)
+    get(org, headers=include, expected=403)
     put(server, state["accepted"], expected=403)
     get(diagnosis + alice, who=other, expected=403)
     get(diagnosis + other, expected=403)
