@@ -2819,7 +2819,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/EffectiveRetention"
+                  "$ref": "#/components/schemas/RetentionDiagnosis"
                 }
               }
             },
@@ -2850,7 +2850,8 @@
               "pattern": "^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}(?![\\s\\S])"
             }
           }
-        ]
+        ],
+        "description": "The member quota marker says whether the member has a stored override. The external folder marker says whether the organization has any external folders. Neither marker contains record data."
       }
     }
   },
@@ -3293,53 +3294,8 @@
         ],
         "properties": {
           "values": {
-            "type": "object",
-            "additionalProperties": false,
-            "required": [
-              "org.fuzzypeanut.files.trash-days",
-              "org.fuzzypeanut.files.keep-revisions",
-              "org.fuzzypeanut.files.revision-days",
-              "org.fuzzypeanut.files.default-quota",
-              "org.fuzzypeanut.files.storage-used"
-            ],
-            "properties": {
-              "org.fuzzypeanut.files.trash-days": {
-                "$ref": "#/components/schemas/EffectiveLimit"
-              },
-              "org.fuzzypeanut.files.keep-revisions": {
-                "$ref": "#/components/schemas/EffectiveLimit"
-              },
-              "org.fuzzypeanut.files.revision-days": {
-                "oneOf": [
-                  {
-                    "$ref": "#/components/schemas/EffectiveLimit"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              },
-              "org.fuzzypeanut.files.default-quota": {
-                "$ref": "#/components/schemas/EffectiveLimit"
-              },
-              "org.fuzzypeanut.files.storage-used": {
-                "type": "object",
-                "additionalProperties": false,
-                "required": [
-                  "value",
-                  "source"
-                ],
-                "properties": {
-                  "value": {
-                    "type": "integer",
-                    "minimum": 0
-                  },
-                  "source": {
-                    "const": "personal"
-                  }
-                }
-              }
-            }
+            "$ref": "#/components/schemas/RetentionValues",
+            "unevaluatedProperties": false
           }
         }
       },
@@ -3848,6 +3804,95 @@
         "additionalProperties": false,
         "required": [],
         "properties": {}
+      },
+      "RetentionValues": {
+        "type": "object",
+        "required": [
+          "org.fuzzypeanut.files.trash-days",
+          "org.fuzzypeanut.files.keep-revisions",
+          "org.fuzzypeanut.files.revision-days",
+          "org.fuzzypeanut.files.default-quota",
+          "org.fuzzypeanut.files.storage-used"
+        ],
+        "properties": {
+          "org.fuzzypeanut.files.trash-days": {
+            "$ref": "#/components/schemas/EffectiveLimit"
+          },
+          "org.fuzzypeanut.files.keep-revisions": {
+            "$ref": "#/components/schemas/EffectiveLimit"
+          },
+          "org.fuzzypeanut.files.revision-days": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/EffectiveLimit"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "org.fuzzypeanut.files.default-quota": {
+            "$ref": "#/components/schemas/EffectiveLimit"
+          },
+          "org.fuzzypeanut.files.storage-used": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "value",
+              "source"
+            ],
+            "properties": {
+              "value": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "source": {
+                "const": "personal"
+              }
+            }
+          }
+        }
+      },
+      "PrivateSetting": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "private",
+          "set"
+        ],
+        "properties": {
+          "private": {
+            "const": true
+          },
+          "set": {
+            "type": "boolean"
+          }
+        }
+      },
+      "RetentionDiagnosis": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "values"
+        ],
+        "properties": {
+          "values": {
+            "$ref": "#/components/schemas/RetentionValues",
+            "unevaluatedProperties": false,
+            "required": [
+              "org.fuzzypeanut.files.member-quota",
+              "org.fuzzypeanut.files.external-folders"
+            ],
+            "properties": {
+              "org.fuzzypeanut.files.member-quota": {
+                "$ref": "#/components/schemas/PrivateSetting"
+              },
+              "org.fuzzypeanut.files.external-folders": {
+                "$ref": "#/components/schemas/PrivateSetting"
+              }
+            }
+          }
+        }
       }
     },
     "responses": {

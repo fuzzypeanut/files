@@ -48,6 +48,16 @@ for name, examples in records.items():
         for validator in validators:
             validator.validate(example)
 if managed:
+    report = Draft202012Validator({**files, **operations["Diagnosis"][0]})
+    own = Draft202012Validator({**files, **operations["Effective"][0]})
+    values = records["Diagnosis"][0]["values"]
+    for key in ("org.fuzzypeanut.files.member-quota", "org.fuzzypeanut.files.external-folders"):
+        assert not report.is_valid({"values": {k:v for k,v in values.items() if k != key}})
+        for item in (["name"], 1000, {"private":True,"set":True,"id":"leak"}, {"private":False,"set":True}):
+            assert not report.is_valid({"values": {**values, key:item}})
+    assert not own.is_valid(records["Diagnosis"][0])
+    assert not report.is_valid(records["Effective"][0])
+    print("PASS the Files contract rejects extra record data and distinguishes member and diagnostic views")
     projected = records["OrganizationSnapshot"][0]
     assert projected["inherited"]
     for route in [settings[0]["get"], settings[0]["put"], settings[1]["put"]]:

@@ -41,7 +41,7 @@ pub async fn diagnose(State(app): State<Arc<App>>, headers: HeaderMap, Path(raw)
     let check = || authorize(&app, &headers, SettingsPermission::Diagnose, Some(member));
     let who = check().await?;
     let target = Actor { organization: who.organization.clone(), id: member, groups: Vec::new() };
-    let values = member_settings(&app, &target).await?;
+    let values = member_settings(&app, &target, View::Diagnosis).await?;
     // Check the current grant and membership again after the data read.
     // Require the content-free audit record to commit before returning data.
     check().await?;

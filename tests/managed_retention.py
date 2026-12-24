@@ -10,6 +10,8 @@ effective = "/settings/effective"
 diagnosis = "/settings/diagnosis/"
 include = {"X-FP-Include-Inherited": "server"}
 used = "org.fuzzypeanut.files.storage-used"
+member_quota = "org.fuzzypeanut.files.member-quota"
+external_folders = "org.fuzzypeanut.files.external-folders"
 trash, count, age, quota = ["org.fuzzypeanut.files." + name for name in
                             ("trash-days", "keep-revisions", "revision-days", "default-quota")]
 
@@ -103,6 +105,10 @@ def managed_limits():
     assert put(server, change(0, {trash: dict(min=11, max=10)}), expected=409) == dict(code="LIMIT_CONFLICT", min=None, max=None)
     assert get(server) == empty
     for level in (server, org):
+        for key, value in ((member_quota, 42), (external_folders, ["folder"])):
+            for proposal in (value, None):
+                put(level, change(0, {trash: dict(min=7), key: proposal}), expected=400)
+                assert get(level) == empty
         for measurement in (None, {"max": 1}):
             put(level, change(0, {trash: dict(min=7), used: measurement}), expected=400)
             assert get(level) == empty
@@ -167,16 +173,23 @@ def managed_diagnosis():
     assert foreign == unknown == {"code": "ACCESS_DENIED", "message": "Files access was denied."}
     print("PASS diagnosis requires its own grant, administrative issuer, current target membership and one canonical target")
 
+    # The member has no access to this external folder. Neither its identity
+    # nor its approved destination may appear in a diagnosis.
+    folder = api("POST", "/admin/external", dict(name="Archive cabinet", destination="fixture-external",
+                 quotaBytes=2048), admin=True, expected=201)
     # Read the complete body, including when a sensitive filename is present.
     raw, headers = get(path, who=other, binary=True)
     assert headers["Cache-Control"] == "no-store"
-    for value in ("private", "original", "second", "third", alice, other, carol):
+    for value in ("private ", "original", "second", "third", alice, other, carol,
+                  "Archive cabinet", "fixture-external", folder["id"]):
         assert value.encode() not in raw, raw
     result = json.loads(raw)
-    assert result == api("GET", effective)
     assert set(result) == {"values"}
     selected = result["values"]
-    assert set(selected) == {trash, count, age, quota, used}
+    personal = api("GET", effective)
+    assert set(personal["values"]) == {trash, count, age, quota, used}
+    assert selected == {**personal["values"], member_quota: dict(private=True, set=False),
+                        external_folders: dict(private=True, set=True)}
     assert selected[used] == dict(source="personal", value=len(b"originalsecondthird"))
     assert selected[used]["value"] == api("GET", "/usage")["used"]
     assert selected[quota]["valueSource"] == "organization" and selected[quota]["value"] == QUOTA//4
@@ -189,7 +202,12 @@ def managed_diagnosis():
     assert override["values"][quota] == dict(min=None, minSource=None, max=QUOTA//2, maxSource="server",
                                             value=QUOTA//2, valueSource="organization")
     assert override["values"][used]["value"] == 0
+    assert override["values"][member_quota] == dict(private=True, set=True)
+    assert override["values"][external_folders] == dict(private=True, set=True)
     second = get(path, org="org-second")
+    assert second["values"][member_quota] == second["values"][external_folders] == dict(private=True, set=False)
+    api("DELETE", "/admin/external", params=dict(id=folder["id"]), admin=True)
+    print("PASS private quota and external folder markers withhold IDs, names, destinations and records from other organizations")
     assert second["values"][used]["value"] == 0
     assert second["values"][trash]["value"] == 10
     assert second["values"][age]["valueSource"] == "server"
@@ -346,6 +364,8 @@ def managed_range_expired():
     assert api("GET", "/usage", who=other)["quota"] == 1
     capped = get(diagnosis + other)["values"]
     assert (capped[quota]["value"], capped[quota]["valueSource"]) == (1, "server")
+    assert capped[member_quota] == dict(private=True, set=True)
+    assert capped[external_folders] == dict(private=True, set=False)
     assert (capped[trash]["value"], capped[trash]["valueSource"]) == (20, "personal")
     usage = api("GET", "/usage")
     assert usage["quota"] == 1 and usage["used"] > 1

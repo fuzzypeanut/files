@@ -11,7 +11,7 @@ import subprocess
 import sys
 
 root, image, frontend, original_trust, *releases = sys.argv[1:]
-version = releases[0] if releases else "1.0.0-dev.14"
+version = releases[0] if releases else "1.0.0-dev.15"
 root = Path(root)
 operator = root / "operator"
 private = Path(os.environ.get("FP_PUBLISHER_KEY", root / "ca" / "publisher.key"))
@@ -77,6 +77,12 @@ manifest = {
         {"id": plugin + ".storage-used", "title": "Storage used in bytes", "type": "number",
          "levels": ["personal"], "readOnly": True,
          "description": "Stored file content including retained versions. Pending uploads are excluded."},
+        {"id": plugin + ".member-quota", "title": "Individual storage quotas", "type": "number",
+         "levels": ["organization"], "perResource": plugin + ".member", "private": True, "editor": "application",
+         "description": "Set a member's quota or restore the default in Files under Storage administration."},
+        {"id": plugin + ".external-folders", "title": "External folders for this organization", "type": "list",
+         "levels": ["organization"], "referenceType": plugin + ".external-folder", "private": True, "editor": "application",
+         "description": "Manage approved folders in Files under Storage administration. A folder can be set up without being shared with this member."},
         {"id": plugin + ".default-quota", "title": "Storage quota in bytes", "type": "number",
          "levels": ["server", "organization"], "rule": "limit",
          "description": "The member's quota includes their organization's override and follows the server cap. Lowering it does not delete files."},

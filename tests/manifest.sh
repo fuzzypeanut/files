@@ -24,7 +24,7 @@ for error in errors: print("SCHEMA", list(error.path), error.message[:200])
 assert not errors
 assert manifest["publisher"] == "org.fuzzypeanut" and manifest["id"].startswith("org.fuzzypeanut.") \
     and "org.example" not in json.dumps(manifest), (manifest["publisher"], manifest["id"])  # PRD 0040 R-12
-assert manifest["version"] == "1.0.0-dev.14", manifest["version"]
+assert manifest["version"] == "1.0.0-dev.15", manifest["version"]
 print("PASS signed Files manifest validates against the platform manifest schema")
 caps = manifest["capabilities"]
 office = open("/contracts/capabilities/office-resources.openapi.json", "rb").read()
@@ -44,9 +44,18 @@ print("PASS storage administration is a separate, optional permission on its own
 from pathlib import Path
 assert service["migration"] == {"targetRevision": max(p.name[:4] for p in Path("/files/migrations").glob("*.sql")), "mode": "expand"}
 declared = manifest["settings"]
-assert len(declared) == 5 and {s["id"] for s in declared} == {"org.fuzzypeanut.files." + suffix for suffix in
-    ("trash-days", "keep-revisions", "revision-days", "default-quota", "storage-used")}
+assert len(declared) == 7 and {s["id"] for s in declared} == {"org.fuzzypeanut.files." + suffix for suffix in
+    ("trash-days", "keep-revisions", "revision-days", "default-quota", "storage-used", "member-quota", "external-folders")}
 for field in declared:
+    if field["id"].endswith((".member-quota", ".external-folders")):
+        assert field["levels"] == ["organization"] and field["editor"] == "application" and field["private"] is True
+        assert "rule" not in field and "readOnly" not in field
+        if field["id"].endswith(".member-quota"):
+            assert field["type"] == "number" and field["perResource"] == "org.fuzzypeanut.files.member"
+        else:
+            assert field["type"] == "list" and field["referenceType"] == "org.fuzzypeanut.files.external-folder"
+            assert "organization" in field["title"].lower()
+        continue
     if field["id"].endswith(".storage-used"):
         assert field["levels"] == ["personal"] and field["type"] == "number" and field["readOnly"] is True
         assert "rule" not in field
