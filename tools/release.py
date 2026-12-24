@@ -222,9 +222,42 @@ def package(args):
     print(f"PASS packaged {manifest['id']} {manifest['version']}: the manifest and {len(paths)} files")
 
 
+FRONTEND_NOTICES = ("LICENSE", "NOTICE", "THIRD-PARTY-NOTICES.txt", "components.cdx.json", "components.spdx.json")
+
+
+def verify_frontend(directory):
+    """Require the same licensed npm versions in the Vite inventory and the published SPDX document."""
+    root = Path(directory)
+    for name in FRONTEND_NOTICES:
+        path = root / name
+        if path.is_symlink() or not path.is_file() or not path.stat().st_size:
+            fail(f"missing frontend notice file {name}")
+    for name in ("LICENSE", "NOTICE"):
+        if (root / name).read_bytes() != (Path(__file__).resolve().parents[1] / name).read_bytes():
+            fail(f"frontend {name} differs from this release")
+    inventory = json.loads((root / "components.cdx.json").read_bytes())["components"]
+    spdx = json.loads((root / "components.spdx.json").read_bytes())["packages"]
+    expected = sorted((p["purl"], p["name"], p["version"], p["licenses"][0]["expression"]) for p in inventory)
+    actual = sorted((ref["referenceLocator"], p["name"], p["versionInfo"], p["licenseDeclared"])
+                    for p in spdx for ref in p["externalRefs"] if ref["referenceType"] == "purl")
+    if not expected or len(spdx) != len(expected) or actual != expected:
+        fail("frontend SPDX differs from the Vite inventory")
+    notices = (root / "THIRD-PARTY-NOTICES.txt").read_text(encoding="utf-8")
+    # The pinned generator groups identical license texts under one list of users.
+    covered = {item for line in notices.splitlines() if line.startswith("Used by: ")
+               for item in line.removeprefix("Used by: ").split(", ")}
+    for _, name, version, license_id in expected:
+        if f"{name} {version}" not in covered or f"  {name} {version}  {license_id}" not in notices:
+            fail(f"missing notice for {name} {version}")
+
+
 def verify(args):
     out = Path(args.package)
     manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+    assets = {a["path"] for a in manifest["frontend"]["assets"]}
+    if not all("/" + name in assets for name in FRONTEND_NOTICES):
+        fail("release manifest omits frontend notices")
+    verify_frontend(out)
     items = named(manifest)
     for item in items:
         target = out / item["path"].lstrip("/")
