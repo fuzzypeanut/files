@@ -1,4 +1,4 @@
-# Container builds on AMD64 and ARM64 hosted runners (the backend workload and the frontend module, each a
+# Container builds on AMD64 hosted runners (the backend workload and the frontend module, each a
 # scratch image with an image-contents check), plus the license policy and inventory. Unit, service and
 # browser tests run in the Compatibility workflow against the pinned platform.
 name: CI
@@ -13,7 +13,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+        runner: [ubuntu-24.04]  # fuzzypeanut/fuzzypeanut#246, until stable 1.0
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     steps:

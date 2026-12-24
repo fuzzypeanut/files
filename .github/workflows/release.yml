@@ -1,9 +1,9 @@
 # Signed releases and their dry run (README, "Releasing"). All steps live in tools/release.sh, so the dry run and the
 # real release run the same logic.
 #
-# Pull requests and main: build both architectures, then a dry run with test-only keys and a throwaway local registry
+# Pull requests and main: build Linux AMD64, then a dry run with test-only keys and a throwaway local registry
 # (two releases, the second carrying the first forward), then install the result on the platform pinned in
-# compat/suite.json with that platform's own installer, through its signed-source path, on AMD64 and ARM64
+# compat/suite.json with that platform's own installer, through its signed-source path, on AMD64
 # (tests/install.sh: the installer's own Files is uninstalled with its data kept, then this release is installed in the
 # Administrative Shell). Nothing is published and no secret is used. Copied from the Rust plugin template.
 #
@@ -26,6 +26,7 @@ concurrency:
   group: ${{ startsWith(github.ref, 'refs/tags/') && 'release' || format('release-{0}', github.ref) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 env:
+  FP_RELEASE_ARCHITECTURES: amd64  # fuzzypeanut/fuzzypeanut#246
   # Where the source tree is served (tools/release.sh source-url): this repository's GitHub Pages, unless the
   # repository variable FP_SOURCE_URL names another HTTPS location.
   FP_SOURCE_URL: ${{ vars.FP_SOURCE_URL }}
@@ -36,7 +37,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+        runner: [ubuntu-24.04]  # fuzzypeanut/fuzzypeanut#246, until stable 1.0
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     permissions:
@@ -89,7 +90,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+        runner: [ubuntu-24.04]  # fuzzypeanut/fuzzypeanut#246, until stable 1.0
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 180
     permissions:
