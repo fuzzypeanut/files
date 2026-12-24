@@ -1,5 +1,6 @@
 """Settings v1 integration through Files, real Authorization, PostgreSQL and the object store."""
 import json
+import time
 from uuid import uuid4
 from files import QUOTA, alice, other, carol, api, ready, root, write, upload, sha, wait
 
@@ -429,33 +430,51 @@ def managed_partial_expiry():
     wait(lambda: len(api("GET", "/trash")["items"]) == 1, "first grace deadline")
     listing = api("GET", "/trash")
     assert listing["items"][0]["name"] == "grace-second" and listing["retentionDays"] == 20, listing
+    discarded("race-next", alice)
     discarded("race-control", alice)
     print("PASS two tightenings then a relaxation preserve each prior deadline independently")
 
 def managed_concurrent():
     from concurrent.futures import ThreadPoolExecutor
     from threading import Barrier
+    # The worker is blocked on its first candidate. Only the last of
+    # these three IDs will be old enough after either successful write.
+    candidates = sorted(item["id"] for item in api("GET", "/trash")["items"])
+    assert len(candidates) == 3, candidates
     start = Barrier(2)
     def save(user, days):
         request = change(3, {trash: dict(max=days)})
         start.wait(timeout=30)
-        return put(org, request, who=user, expected=(200, 409))
+        return time.monotonic(), put(org, request, who=user, expected=(200, 409))
 
     with ThreadPoolExecutor(2) as pool:
         one, two = pool.submit(save, alice, 27), pool.submit(save, carol, 28)
-        answers = [one.result(), two.result()]
+        starts, answers = zip(one.result(), two.result())
     assert answers.count(dict(code="STALE_REVISION")) == 1, answers
     current = get(org)
     assert current in answers and current["revision"] == 4, answers
     assert current["values"][trash]["max"] == (27 if current == answers[0] else 28)
     print("PASS concurrent administrators at the same revision commit once and refuse the stale update")
 
-def managed_after_race():
-    wait(lambda: len(api("GET", "/trash")["items"]) == 1, "cleanup after concurrent changes")
-    listing = api("GET", "/trash")
-    assert listing["items"][0]["name"] == "grace-second", listing
-    assert listing["retentionDays"] == get(org)["values"][trash]["max"], listing
-    print("PASS a worker that selected a stale trash candidate honors the administrator's new policy")
+    # S-10 concerns new work, not the interval between scheduled scans.
+    # Include the winning request itself in the five-second budget.
+    started = starts[answers.index(current)]
+    limit = current["values"][trash]["max"]
+    assert api("GET", effective)["values"][trash]["value"] == limit
+    while True:
+        listing = api("GET", "/trash")
+        remaining = sorted(item["id"] for item in listing["items"])
+        elapsed = time.monotonic() - started
+        assert elapsed <= 5, (
+            f"policy save, member reads and the already-running cleanup pass took {elapsed:.3f}s "
+            "(5s maximum, excludes the 30s scheduling interval)", remaining, candidates
+        )
+        assert listing["retentionDays"] == limit, listing
+        if remaining == candidates[:-1]:
+            break
+        assert remaining == candidates, listing
+        time.sleep(0.05)
+    print(f"PASS requests and the active cleanup worker use the winning policy within five seconds ({elapsed:.3f}s)")
 
 def managed_revoked():
     state = json.loads((root / "impact.json").read_text())
@@ -496,5 +515,4 @@ def managed_upgrade():
 phases = {fn.__name__: fn for fn in (managed_upgrade, managed_ui, managed_existing, managed_ceilings, managed_bound, managed_unbound,
                                           managed_limits, managed_read, managed_impact, managed_protected, managed_expired,
                                           managed_choices, managed_range, managed_range_expired, managed_pending, managed_revoked,
-                                          managed_tightenings, managed_overlap, managed_partial_expiry, managed_concurrent,
-                                          managed_after_race)}
+                                          managed_tightenings, managed_overlap, managed_partial_expiry, managed_concurrent)}
