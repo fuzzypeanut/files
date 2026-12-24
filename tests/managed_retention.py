@@ -465,7 +465,10 @@ def managed_concurrent():
         listing = api("GET", "/trash")
         remaining = sorted(item["id"] for item in listing["items"])
         elapsed = time.monotonic() - started
-        assert elapsed <= 5, (elapsed, listing)
+        assert elapsed <= 5, (
+            f"policy save, member reads and the already-running cleanup pass took {elapsed:.3f}s "
+            "(5s maximum, excludes the 30s scheduling interval)", remaining, candidates
+        )
         assert listing["retentionDays"] == limit, listing
         if remaining == candidates[:-1]:
             break
