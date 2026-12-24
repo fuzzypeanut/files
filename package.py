@@ -11,7 +11,7 @@ import subprocess
 import sys
 
 root, image, frontend, original_trust, *releases = sys.argv[1:]
-version = releases[0] if releases else "1.0.0-dev.8"
+version = releases[0] if releases else "1.0.0-dev.9"
 root = Path(root)
 operator = root / "operator"
 private = Path(os.environ.get("FP_PUBLISHER_KEY", root / "ca" / "publisher.key"))
@@ -63,6 +63,16 @@ manifest = {
     "platform": ">=1.0.0 <2.0.0",
     "sdks": {"rust": ">=0.1.0 <0.2.0", "typescript": ">=0.1.0 <0.2.0"},
     "dependencies": [],
+    # PRD 0068. Publish only the levels this build serves. Clearing a choice
+    # removes it from the snapshot and restores Files' built-in behavior.
+    "settings": [
+        {"id": plugin + ".trash-days", "title": "Days before trash is deleted", "type": "number", "levels": ["personal"],
+         "description": "Keep trash for 1 to 365 days. Clear to use 30 days."},
+        {"id": plugin + ".keep-revisions", "title": "Versions to keep for each file", "type": "number", "levels": ["personal"],
+         "description": "Keep the newest 1 to 100 versions. Clear to keep 25."},
+        {"id": plugin + ".revision-days", "title": "Days to keep older versions", "type": "number", "levels": ["personal"],
+         "description": "Remove older versions after 1 to 3650 days. Clear for no age limit. The latest version is always kept."},
+    ],
     # prds/files-capabilities.md: Files provides its resources; each Office application provides its own identifier
     # implementing the common Office interface (the Registry binds one provider per identifier). All are optional.
     # PRD 0048: Files serves WebDAV for connected devices; the Gateway resolves it as the `webdav` DAV capability
@@ -81,7 +91,7 @@ manifest = {
                     "requests": [{"id": action, "optional": False}, {"id": administer, "optional": True}]},
     "services": [{"id": "api", "image": {"repository": repository, "digest": digest}, "port": 8080,
                   "health": {"liveness": health, "readiness": health}, "resources": {"cpuMillis": 500, "memoryMiB": 256},
-                  "storage": {"database": True}, "migration": {"targetRevision": "0007", "mode": "expand"},
+                  "storage": {"database": True}, "migration": {"targetRevision": "0008", "mode": "expand"},
                   # Operator-provisioned: the object-storage credential and the approved storage destination, and (PRD 0048)
                   # the approved external destinations with their credentials, which may be empty.
                   "secretRefs": ["files-storage-credential", "files-external-storage-credential"],

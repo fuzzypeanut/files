@@ -377,11 +377,46 @@ try {
   await tab.getByRole('button', {name: 'Settings'}).click()
   const settings = tab.getByRole('dialog', {name: 'Files settings'})
   await settings.locator('fieldset:not([disabled])').waitFor()
-  await settings.getByLabel('Versions to keep for each file').fill('10')
-  await settings.getByRole('button', {name: 'Save settings'}).click()
+  // Emulate a change in another tab after the dialog read its snapshot.
+  const keep = settings.getByLabel('Versions to keep for each file')
+  const save = settings.getByRole('button', {name: 'Save settings'})
+  await keep.fill('8')
+  const personalPath = origin + '/api/v1/plugins/org.fuzzypeanut.files/settings/personal'
+  assert.equal(await tab.evaluate(async path => {
+    const headers = {'X-FP-Organization': 'org-first', 'Content-Type': 'application/json'}
+    const current = await (await fetch(path, {headers})).json()
+    const response = await fetch(path, {method: 'PUT', headers, body: JSON.stringify({
+      revision: current.revision, requestId: crypto.randomUUID(), values: {'org.fuzzypeanut.files.trash-days': 42}
+    })})
+    return response.status
+  }, personalPath), 200)
+  await save.click()
+  await settings.getByText(/Retention settings changed elsewhere/).waitFor()
+  assert.ok(await save.isDisabled())
+  await settings.getByRole('button', {name: 'Reload settings'}).click()
+  await settings.locator('fieldset:not([disabled])').waitFor()
+  assert.equal(await settings.getByLabel('Delete items in the trash').inputValue(), '42')
+  assert.equal(await keep.inputValue(), '25')
+  // Drop a real successful reply. The retry must reuse the exact request ID,
+  // revision and partial update, leaving the concurrent choice in place.
+  let committed
+  await tab.route(personalPath, async route => {
+    committed = route.request().postDataJSON()
+    assert.deepEqual(committed.values, {'org.fuzzypeanut.files.keep-revisions': 10})
+    assert.equal((await route.fetch()).status(), 200)
+    await route.abort()
+  }, {times: 1})
+  await keep.fill('10')
+  await save.click()
+  const retry = settings.getByRole('button', {name: 'Retry save'})
+  await retry.waitFor()
+  assert.ok(await keep.isDisabled())
+  const replay = tab.waitForRequest(r => r.url() === personalPath && r.method() === 'PUT')
+  await retry.click()
+  assert.deepEqual((await replay).postDataJSON(), committed)
   await settings.getByText('Settings saved.').waitFor()
   await settings.getByRole('button', {name: 'Close'}).click()
-  pass('retention settings saved from the settings dialog')
+  pass('the Files form refused a stale edit, reloaded the newer value and retried the same partial write after a lost reply')
 
   // Act as the member the folder was shared with.
   const as = async actor => {

@@ -16,7 +16,7 @@ chrono = { version = "=0.4.44", default-features = false, features = ["clock", "
 futures = "=0.3.34"
 # The FuzzyPeanut Rust SDK is not yet on crates.io (PRD 0052 D-3). Pin an exact commit of the public
 # platform repository; it must equal the platform commit in compat/suite.json.
-fuzzypeanut-sdk = { git = "https://github.com/fuzzypeanut/fuzzypeanut", rev = "0fc29724d05916240c402831aeb5febcc52110dc" }
+fuzzypeanut-sdk = { git = "https://github.com/fuzzypeanut/fuzzypeanut", rev = "7a544f2fa257a064e6289658fcb2cdf419e712e7" }
 infer = { version = "0.19", default-features = false, features = ["std"] }
 object_store = { version = "0.12", default-features = false, features = ["aws"] }
 percent-encoding = "2"
