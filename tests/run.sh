@@ -151,9 +151,86 @@ check_contract() {
         python -B /files/tests/settings_contract.py'
 }
 
+if [ "${FP_TEST_SUITE:-api}" = mixed ]; then
+    run_authority install-policy files-test org-first 1 /fixture/managed-org-first
+    run_phase managed_upgrade
+    docker rm -f "$project-files" >/dev/null
+    files=${FP_TEST_PREVIOUS_IMAGE:?Build the previous Files release first}
+    counts() {
+        as_owner <<'SQL'
+SELECT (SELECT count(*) FROM node WHERE trash_root=id),
+       (SELECT count(*) FROM revision WHERE number=1),
+       (SELECT count(*) FROM blob WHERE state='ready' AND purpose='content');
+SQL
+    }
+    previous_sweep() {
+        local expected=$1
+        start_files
+        for _ in {1..60}; do
+            if [[ $expected == '0|0|1' ]]; then
+                if [[ $(counts) == "$expected" ]]; then break; fi
+            elif docker logs "$project-files" 2>&1 | grep -q 'files reconciliation: FILES_UNAVAILABLE'; then
+                break
+            fi
+            sleep 0.5
+        done
+        if [[ $expected != '0|0|1' ]]; then
+            docker logs "$project-files" 2>&1 | grep -q 'files reconciliation: FILES_UNAVAILABLE'
+        fi
+        docker rm -f "$project-files" >/dev/null
+        echo "Legacy sweep retained trash, prior revisions and ready blobs $(counts)"
+        [[ $(counts) == "$expected" ]]
+    }
+    # Verify the two deletion paths separately. A rejected trash purge
+    # interrupts the old worker before it begins version pruning.
+    echo "UPDATE node SET trashed_at=now()-interval '8 days' WHERE trash_root=id;" | as_owner
+    previous_sweep '1|1|2'
+    as_owner <<'SQL'
+UPDATE node SET trashed_at=now() WHERE trash_root=id;
+UPDATE revision SET created_at=now()-interval '8 days' WHERE number=1;
+SQL
+    previous_sweep '1|1|2'
+    echo 'PASS rolling back to dev.10 cannot purge protected trash or prune protected versions'
+    as_owner <<'SQL'
+INSERT INTO retention_protection SELECT scope,revision,limits,now()+interval '168 hours' FROM retention_policy WHERE scope='';
+UPDATE retention_policy SET revision=revision+1, limits='{}' WHERE scope='';
+SQL
+    previous_sweep '1|1|2'
+    echo "UPDATE node SET trashed_at=now()-interval '8 days' WHERE trash_root=id;" | as_owner
+    previous_sweep '1|1|2'
+    # Positive control on the very same database and old image.
+    echo "UPDATE retention_protection SET until_at=now()-interval '1 minute';" | as_owner
+    previous_sweep '0|0|1'
+    echo 'PASS the old worker respects the grace interval and deletes expired data once protection ends'
+    exit 0
+fi
+
 if [ "${FP_TEST_SUITE:-api}" = policy ]; then
     for org in org-first org-second; do run_authority install-policy files-test "$org" 1 "/fixture/managed-$org"; done
     run_phase managed_limits
+    echo "UPDATE retention_policy_request SET created_at=now()-interval '16 minutes' WHERE confirmation IS NOT NULL;" | as_owner
+    # Hold the same lock as pruning, then prove both member reads finish
+    # before it is released. Observe the holder to avoid timing assumptions.
+    as_owner >/dev/null <<'SQL' &
+SET application_name = 'files-prune-lock';
+BEGIN;
+SELECT scope FROM retention_policy WHERE scope='' FOR UPDATE;
+SELECT pg_sleep(15);
+ROLLBACK;
+SQL
+    holding=$!
+    locked() {
+        echo "SELECT EXISTS(SELECT FROM pg_stat_activity WHERE application_name='files-prune-lock' AND wait_event='PgSleep');" | as_owner
+    }
+    for _ in {1..60}; do
+        if [[ $(locked) == t ]]; then break; fi
+        sleep 0.1
+    done
+    [[ $(locked) == t ]]
+    run_phase managed_read
+    [[ $(locked) == t ]]
+    echo 'PASS member retention and effective settings reads complete during exclusive cleanup'
+    wait "$holding"
     run_phase managed_impact
     check_contract policy-answers.json
     # Drive the real worker across both sides of the grace deadline. The

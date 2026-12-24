@@ -26,7 +26,7 @@ pub async fn standing(conn: &mut sqlx::PgConnection, organization: &str, owner: 
             (SELECT quota_bytes FROM external_folder WHERE organization=$1 AND id=$2)")
         .bind(organization).bind(owner).fetch_one(&mut *conn).await?;
     let quota = match external {
-        Some(bytes) => bytes,
+        Some(bytes) => member.unwrap_or(bytes),
         None => crate::retention::limits::load(conn, organization).await?.quota(default, member)?,
     };
     Ok((used, reserved, quota))

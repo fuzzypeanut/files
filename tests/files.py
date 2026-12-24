@@ -1066,7 +1066,10 @@ def ui_verify():
     assert [r["number"] for r in api("GET", "/revisions", params=dict(id=dropped["id"]))["items"]] == [3, 2, 1]
     assert download(dropped["id"]) == b"dropped content"
     assert api("GET", "/settings") == dict(trashDays=42, keepRevisions=10, revisionDays=None)
-    assert api("GET", "/settings/personal")["revision"] == 2
+    # Initial one-field edit, concurrent edit, then one successful save even
+    # after retry. The rejected limit and stale writes advance no revision.
+    assert api("GET", "/settings/personal") == dict(revision=3, values={
+        "org.fuzzypeanut.files.trash-days": 42, "org.fuzzypeanut.files.keep-revisions": 10})
     assert api("GET", "/shares", params=dict(id=root_items[0]["id"])) == {"people": [], "groups": []}
     usage = api("GET", "/usage")
     # Stored bytes include the retained second version of dropped.txt.

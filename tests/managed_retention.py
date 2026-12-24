@@ -58,6 +58,9 @@ def managed_limits():
     assert api("GET", "/usage", who=other)["quota"] == QUOTA//2
     assert api("PUT", own, change(0, {trash: 7}), expected=409) == dict(code="LIMIT_CONFLICT", min=14, max=None)
     assert api("GET", effective)["values"][trash] == dict(min=14, minSource="organization", max=None, maxSource=None, value=30)
+    change_set = {count: dict(max=5)}
+    prompt = put(server, change(1, change_set), expected=409)
+    write("expired-review.json", change(1, change_set, confirmation=prompt["confirmation"]))
     write("server-replay.json", initial)
     print("PASS inherited limits are checked atomically, custom quotas stay within the server cap, and exact retries are idempotent")
 
@@ -66,7 +69,15 @@ def discarded(name, who):
     api("POST", "/nodes/trash", dict(ids=[folder["id"]]), who=who)
     return folder["id"]
 
+def managed_read():
+    assert api("GET", "/retention")["organization"][trash] == dict(min=14)
+    assert api("GET", effective)["values"][trash]["min"] == 14
+
 def managed_impact():
+    expired = json.loads((root / "expired-review.json").read_text())
+    assert put(server, expired, expected=409) == dict(code="STALE_CONFIRMATION")
+    assert get(server)["revision"] == 1
+    print("PASS an expired confirmation is distinct from an outdated revision and changes nothing")
     choice = {trash: 45, count: 3, age: 90}
     api("PUT", own, change(0, choice))
     api("PUT", own, change(0, {trash: 20}), who=other)
@@ -90,14 +101,20 @@ def managed_impact():
     same_id = dict(proposed, confirmation=warning["confirmation"])
     assert put(server, same_id, expected=409) == dict(code="REQUEST_ID_REUSED")
     confirm = change(1, limits, confirmation=warning["confirmation"])
-    assert put(server, change(1, {count: dict(max=2)}, confirmation=warning["confirmation"]), expected=409)["code"] == "STALE_REVISION"
+    assert put(server, change(1, {count: dict(max=2)}, confirmation=warning["confirmation"]), expected=409)["code"] == "STALE_CONFIRMATION"
     put(server, confirm, who=carol, expected=403)
     api("POST", "/nodes/restore", dict(ids=[old_item]), who=other)
     discarded("same number different item", other)
-    assert put(server, confirm, expected=409) == dict(code="STALE_REVISION")
+    changed_items = put(server, confirm, expected=409)
+    assert changed_items == dict(code="STALE_CONFIRMATION")
     assert get(server) == before
     fresh = put(server, change(1, limits), expected=409)
     assert fresh == {**warning, "confirmation": fresh["confirmation"]} and fresh != warning
+    # A preview in an unrelated organization creates a placeholder row,
+    # not a saved policy. Keep the server review valid.
+    preview = put(org, change(0, {count: dict(max=1)}), org="org-second", expected=409)
+    assert preview["code"] == "DELETION_CONFIRMATION_REQUIRED"
+    assert get(org, org="org-second") == dict(revision=0, values={})
     accepted = change(1, limits, confirmation=fresh["confirmation"])
     confirmed = put(server, accepted)
     assert put(server, accepted) == confirmed
@@ -111,7 +128,8 @@ def managed_impact():
     local = put(org, change(1, stricter), who=carol, expected=409)
     assert local == dict(code="DELETION_CONFIRMATION_REQUIRED", confirmation=local["confirmation"], members=2, items=3, graceDays=7)
     action = change(1, stricter, confirmation=local["confirmation"])
-    assert put(org, action, expected=409) == dict(code="STALE_REVISION")
+    wrong_actor = put(org, action, expected=409)
+    assert wrong_actor == dict(code="STALE_CONFIRMATION")
     assert put(org, action, who=carol)["revision"] == 2
     assert api("GET", effective)["values"][trash]["value"] == 5
     assert api("GET", effective, org="org-second")["values"][trash]["value"] == 10
@@ -120,7 +138,7 @@ def managed_impact():
     write("policy-answers.json", dict(
         Snapshot=[before, confirmed, get(org)], Write=[proposed, accepted, action],
         Effective=[api("GET", effective)], RetentionSummary=[api("GET", "/retention")],
-        ServerPolicyConflict=[warning, fresh], OrganizationPolicyConflict=[local]))
+        ServerPolicyConflict=[warning, fresh, changed_items], OrganizationPolicyConflict=[local, wrong_actor]))
     print("PASS a second policy needs its own actor-bound confirmation and the organization sees only its own counts")
 
 def managed_protected():
@@ -177,6 +195,18 @@ def managed_range():
         assert api("GET", own, who=member)["values"][trash] == value
         assert api("GET", effective, who=member)["values"][trash]["value"] == days
 
+    original, headers = api("GET", "/settings", binary=True)
+    assert json.loads(original) == dict(trashDays=45, keepRevisions=3, revisionDays=90)
+    form = dict(trashDays=45, keepRevisions=4, revisionDays=90)
+    tag = {"If-Match": headers["ETag"]}
+    assert api("PUT", "/settings", form, headers=tag) == form
+    assert api("PUT", "/settings", form, headers=tag, expected=412)["code"] == "STALE_REVISION"
+    assert api("PUT", "/settings", dict(form, trashDays=46), expected=409)["code"] == "LIMIT_CONFLICT"
+    assert api("GET", "/settings") == form
+    assert api("PUT", "/settings", json.loads(original)) == json.loads(original)
+    assert api("GET", effective)["values"][trash]["value"] == 30
+    print("PASS the old form preserves clamped choices on other edits and refuses stale or out-of-range changes")
+
 def managed_range_expired():
     wait(lambda: all(not api("GET", "/trash", who=member)["items"] for member in (other, carol)), "lower and personal deadlines")
     print("PASS cleanup clamps above and below the inherited range, keeps an in-range deadline, and preserves each choice")
@@ -218,5 +248,19 @@ def managed_ui():
     assert put(org, change(0, {trash: dict(min=7), quota: dict(max=QUOTA//2)}))["revision"] == 1
     api("POST", "/nodes/delete", dict(ids=[item]))
 
-phases = {fn.__name__: fn for fn in (managed_ui, managed_limits, managed_impact, managed_protected, managed_expired,
+def managed_upgrade():
+    ready()
+    api("PUT", own, change(0, {trash: 7, age: 7}))
+    discarded("legacy trash", alice)
+    node = upload("legacy versions", b"original")["id"]
+    data = b"updated"
+    begun = api("POST", "/uploads", dict(parent="root", name="ignored", size=len(data), replace=node), expected=201)
+    api("PUT", "/upload", raw=data, params=dict(id=begun["id"], offset=0, sha256=sha(data)))
+    api("POST", "/upload/complete", params=dict(id=begun["id"]), expected=201)
+    assert put(server, change(0, {trash: dict(min=60), age: dict(min=60)}))["revision"] == 1
+    assert api("GET", effective)["values"][trash]["value"] == 60
+    assert api("GET", effective)["values"][age]["value"] == 60
+    print("PASS an existing member with seven-day deadlines inherited both 60-day minima")
+
+phases = {fn.__name__: fn for fn in (managed_upgrade, managed_ui, managed_limits, managed_read, managed_impact, managed_protected, managed_expired,
                                           managed_choices, managed_range, managed_range_expired, managed_revoked)}

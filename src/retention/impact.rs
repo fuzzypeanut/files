@@ -39,11 +39,13 @@ pub(super) async fn preview(db: &mut PgConnection, scope: &str, old: &Inherited,
     let mut policies = BTreeMap::new();
     if scope.is_empty() {
         let rows: Vec<(String, i64, String)> = sqlx::query_as(
-            "SELECT scope,revision,limits::text FROM retention_policy WHERE scope<>'' ORDER BY scope")
+            "SELECT scope,revision,limits::text FROM retention_policy WHERE scope<>'' AND revision>0 ORDER BY scope")
             .fetch_all(&mut *db).await?;
         for (org, revision, raw) in rows {
             let policy = Policy::decode(revision, &raw)?;
-            impact.bind(json!([org, revision]));
+            if keys.iter().any(|key| policy.values.contains_key(*key)) {
+                impact.bind(json!([org, revision]));
+            }
             policies.insert(org, policy);
         }
         for &key in keys {
@@ -62,7 +64,7 @@ pub(super) async fn preview(db: &mut PgConnection, scope: &str, old: &Inherited,
     impact.shorter = next.effective(&largest)?.shorter_than(old.effective(&largest)?);
     let mut before = old.clone();
     let mut affected = Vec::new();
-    for owner in sweep::owners(db, scope).await? {
+    for owner in sweep::owners(db, scope, false).await? {
         if owner.external { continue }
         if scope.is_empty() {
             before.organization = policies.get(&owner.organization).cloned().unwrap_or_default();

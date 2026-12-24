@@ -20,7 +20,26 @@
   let saved = $state<Snapshot>()
   let pending = $state<Write>()
   let summary = $state<RetentionSummary>()
-  let applied = $state<Record<string, {value: number} | null>>({})
+  let applied = $state<Record<string, {value: number; min: number | null; max: number | null} | null>>({})
+
+  function inputBounds(key: string, draft: number, fallback: number | undefined, maximum: number) {
+    // A retained choice may lie outside today's range. It isn't submitted
+    // until edited, so it must not make an unrelated field invalid.
+    const current = applied[key]
+    const min = current?.min ?? Math.max(1, summary?.server[key]?.min ?? 1, summary?.organization[key]?.min ?? 1)
+    const max = current?.max ?? maximum
+    const original = saved?.values[key] ?? fallback
+    return draft === original ? {min: Math.min(draft, min), max: Math.max(draft, max)} : {min, max}
+  }
+
+  async function refreshLimits() {
+    const [info, effective] = await Promise.all([
+      api.get<RetentionSummary>('/retention'),
+      api.get<{values: typeof applied}>('/settings/effective'),
+    ])
+    summary = info
+    applied = effective.values
+  }
 
   function bounds(value: RetentionBounds | undefined) {
     if (!value) return 'no limit'
@@ -45,12 +64,7 @@
     working = true
     error = notice = ''
     try {
-      const [current, info, effective] = await Promise.all([
-        api.get<Snapshot>(path), api.get<RetentionSummary>('/retention'),
-        api.get<{values: typeof applied}>('/settings/effective'),
-      ])
-      summary = info
-      applied = effective.values
+      const [current] = await Promise.all([api.get<Snapshot>(path), refreshLimits()])
       trashDays = current.values[trash] ?? 30
       keepRevisions = current.values[count] ?? 25
       limitAge = current.values[age] !== undefined
@@ -85,8 +99,14 @@
       await reload()
       if (!error) notice = 'Settings saved.'
     } catch (e) {
-      const {status} = failure(e)
-      if (status === 409) {
+      const {status, code} = failure(e)
+      if (status === 409 && code === 'LIMIT_CONFLICT') {
+        pending = undefined
+        error = 'Your choice is outside the current retention limits. Check the limits and try again.'
+        try { await refreshLimits() } catch {
+          error = 'Your choice is outside the current retention limits. Close and reopen settings to refresh the limits.'
+        }
+      } else if (status === 409) {
         pending = undefined
         stale = true
         error = 'Retention settings changed elsewhere. Reload the saved settings before editing again.'
@@ -108,17 +128,17 @@
       <p>{#if usage}{size(usage.used)} of {/if}{size(summary.quota)} storage, set by your {summary.quotaSource}.</p>
     {/if}
     <label class="files-field">Delete items in the trash after (days)
-      <input type="number" min="1" max="365" required aria-describedby="{id}-trash" bind:value={trashDays}/>
+      <input type="number" {...inputBounds(trash, trashDays, 30, 365)} required aria-describedby="{id}-trash" bind:value={trashDays}/>
     </label>
     <p id="{id}-trash" class="files-share-hint">{limits(trash)}</p>
     <label class="files-field">Versions to keep for each file
-      <input type="number" min="1" max="100" required aria-describedby="{id}-count" bind:value={keepRevisions}/>
+      <input type="number" {...inputBounds(count, keepRevisions, 25, 100)} required aria-describedby="{id}-count" bind:value={keepRevisions}/>
     </label>
     <p id="{id}-count" class="files-share-hint">{limits(count)}</p>
     <label class="files-check"><input type="checkbox" aria-describedby="{id}-age" bind:checked={limitAge}/> Also delete older versions after a number of days</label>
     {#if limitAge}
       <label class="files-field">Delete older versions after (days)
-        <input type="number" min="1" max="3650" required aria-describedby="{id}-age" bind:value={revisionDays}/>
+        <input type="number" {...inputBounds(age, revisionDays, undefined, 3650)} required aria-describedby="{id}-age" bind:value={revisionDays}/>
       </label>
     {/if}
     <p id="{id}-age" class="files-share-hint">{limits(age)}</p>

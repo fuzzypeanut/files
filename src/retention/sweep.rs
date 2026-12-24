@@ -16,15 +16,18 @@ pub(super) struct Owner {
 // Revisions can share blobs, but each retained revision counts separately.
 // Read the choices once per owner, not once per file. External folders are
 // storage principals, not members with personal settings (PRD 0048).
-pub(super) async fn owners(db: &mut PgConnection, scope: &str) -> Result<Vec<Owner>, Fault> {
+pub(super) async fn owners(db: &mut PgConnection, scope: &str, versions_only: bool) -> Result<Vec<Owner>, Fault> {
+    // A preview includes members with saved choices but no content. The
+    // periodic prune needs only owners with at least one prior revision.
     Ok(sqlx::query_as("WITH owners AS (
-            SELECT organization, owner AS actor FROM node WHERE $1='' OR organization=$1
-            UNION SELECT organization, actor FROM retention WHERE $1='' OR organization=$1)
+            SELECT organization, owner AS actor FROM node n WHERE ($1='' OR organization=$1)
+                AND (NOT $2 OR (n.kind='file' AND EXISTS (SELECT FROM revision WHERE node=n.id OFFSET 1)))
+            UNION SELECT organization, actor FROM retention WHERE NOT $2 AND ($1='' OR organization=$1))
         SELECT o.organization,o.actor,coalesce(r.revision,0) AS revision, r.trash_days AS trash,
             r.keep_revisions AS count, r.revision_days AS age, f.id IS NOT NULL AS external
         FROM owners o LEFT JOIN retention r USING (organization,actor)
         LEFT JOIN external_folder f ON f.organization=o.organization AND f.id=o.actor
-        ORDER BY o.organization,o.actor").bind(scope).fetch_all(db).await?)
+        ORDER BY o.organization,o.actor").bind(scope).bind(versions_only).fetch_all(db).await?)
 }
 
 // Replay still-protected changes in reverse order. Combining each old level
@@ -102,7 +105,7 @@ pub async fn apply(app: &App) -> Result<(), Fault> {
     let mut policies = Vec::new();
     let mut current = String::new();
     let mut versions = Vec::new();
-    for owner in owners(&mut tx, "").await? {
+    for owner in owners(&mut tx, "", true).await? {
         if current != owner.organization {
             current.clone_from(&owner.organization);
             versions = history(&mut tx, &current).await?;
@@ -110,6 +113,10 @@ pub async fn apply(app: &App) -> Result<(), Fault> {
         let effective = if owner.external { Inherited::default().effective(&owner.personal)? }
             else { protected(&versions, &owner.personal)? };
         policies.push(json!({"org": current, "actor": owner.actor, "keep": effective.count, "age": effective.age}));
+    }
+    if policies.is_empty() {
+        tx.commit().await?;
+        return Ok(())
     }
     let expired: Vec<Uuid> = sqlx::query_scalar("WITH policies AS (
             SELECT * FROM jsonb_to_recordset($1::text::jsonb) AS p(org text, actor uuid, keep integer, age integer)),

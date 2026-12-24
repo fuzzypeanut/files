@@ -95,10 +95,17 @@ pub async fn personal(State(app): State<Arc<App>>, headers: HeaderMap) -> Reply 
     ok(read(&mut *app.db.acquire().await?, &who).await?.snapshot())
 }
 
+// Read personal choices, the two levels and notices at a single MVCC
+// snapshot without waiting for writers or a pruning pass to finish.
+async fn snapshot(db: &mut PgConnection) -> Result<(), Fault> {
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY").execute(db).await?;
+    Ok(())
+}
+
 pub async fn effective(State(app): State<Arc<App>>, headers: HeaderMap) -> Reply {
     let who = actor(&app, &headers).await?;
     let mut tx = app.db.begin().await?;
-    limits::share(&mut tx).await?;
+    snapshot(&mut tx).await?;
     let own = read(&mut tx, &who).await?;
     ok(limits::load(&mut tx, &who.organization).await?.response(&own, app.quota)?)
 }
@@ -207,11 +214,15 @@ pub async fn save_settings(State(app): State<Arc<App>>, headers: HeaderMap, byte
     values.validate()?;
     let mut tx = app.db.begin().await?;
     lock(&mut tx, &who).await?;
-    if let Some(revision) = expected {
-        if revision != read(&mut tx, &who).await?.revision { return Err(crate::STALE) }
-    }
+    let stored = read(&mut tx, &who).await?;
+    if expected.is_some_and(|revision| revision != stored.revision) { return Err(crate::STALE) }
+    // The older form always sends every field. Preserve unselected defaults
+    // and out-of-range stored choices when the caller edits another field.
+    if form.trash_days == stored.trash.unwrap_or(30) { values.trash = stored.trash; }
+    if form.keep_revisions == stored.count.unwrap_or(25) { values.count = stored.count; }
     let inherited = limits::load(&mut tx, &who.organization).await?;
-    for (setting, choice) in values.fields() {
+    for ((setting, choice), (_, previous)) in values.fields().into_iter().zip(stored.fields()) {
+        if choice == previous { continue }
         if let Some(error) = inherited.conflict(setting, choice)? {
             return Ok((StatusCode::CONFLICT, Json(error)).into_response())
         }
@@ -226,7 +237,7 @@ pub async fn save_settings(State(app): State<Arc<App>>, headers: HeaderMap, byte
 pub async fn summary(State(app): State<Arc<App>>, headers: HeaderMap) -> Reply {
     let who = actor(&app, &headers).await?;
     let mut tx = app.db.begin().await?;
-    limits::share(&mut tx).await?;
+    snapshot(&mut tx).await?;
     let policy = limits::load(&mut tx, &who.organization).await?;
     let (custom, until): (Option<i64>, Option<chrono::DateTime<chrono::Utc>>) = sqlx::query_as(
         "SELECT (SELECT bytes FROM quota WHERE organization=$1 AND owner=$2),

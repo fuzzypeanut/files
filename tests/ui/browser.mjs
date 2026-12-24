@@ -390,6 +390,26 @@ try {
   // Emulate a change in another tab after the dialog read its snapshot.
   const keep = settings.getByLabel('Versions to keep for each file')
   const save = settings.getByRole('button', {name: 'Save settings'})
+  const trashDays = settings.getByLabel('Delete items in the trash')
+  assert.equal(await trashDays.getAttribute('min'), '7')
+  assert.equal(await trashDays.getAttribute('max'), '80')
+  await trashDays.fill('36')
+  await save.click()
+  await settings.getByText('Settings saved.').waitFor()
+  assert.equal(await keep.inputValue(), '25')
+  await keep.fill('21')
+  assert.equal(await keep.getAttribute('max'), '20')
+  assert.ok(await keep.evaluate(input => input.validity.rangeOverflow))
+  // Send an invalid edit to the real service as a client with obsolete
+  // bounds would. A limit refusal keeps this draft editable.
+  await keep.evaluate(input => { input.form.noValidate = true })
+  await save.click()
+  await settings.getByText(/outside the current retention limits/).waitFor()
+  await settings.locator('fieldset:not([disabled])').waitFor()
+  assert.equal(await keep.inputValue(), '21')
+  assert.ok(await save.isEnabled())
+  await keep.evaluate(input => { input.form.noValidate = false })
+  pass('a preserved choice allows unrelated edits and a server limit refusal leaves the draft editable')
   await keep.fill('8')
   const personalPath = origin + '/api/v1/plugins/org.fuzzypeanut.files/settings/personal'
   assert.equal(await tab.evaluate(async path => {

@@ -33,13 +33,12 @@ if managed:
 for name, examples in records.items():
     assert examples, name
     validators = []
-    shared_name = "Conflict" if name.endswith("PolicyConflict") else name
-    # Older pinned platforms predate the deletion warning. Always enforce the
-    # signed Files schema and check the shared addition as soon as it is present.
-    if name.endswith("PolicyConflict") and "DELETION_CONFIRMATION_REQUIRED" not in json.dumps(shared["components"]["schemas"]["Conflict"]):
-        print("NOT RUN shared deletion warning on this platform pin, validating signed Files response", name)
-    elif shared_name in shared["components"]["schemas"]:
-        validators.append(Draft202012Validator({**shared, "$ref": "#/components/schemas/" + shared_name}))
+    if name in ("ServerPolicyConflict", "OrganizationPolicyConflict", "Conflict"):
+        level = {"ServerPolicyConflict": "server", "OrganizationPolicyConflict": "organization", "Conflict": "personal"}[name]
+        conflict = shared["paths"]["/settings/" + level]["put"]["responses"]["409"]
+        validators.append(Draft202012Validator({**shared, **schema(conflict)}))
+    elif name != "RetentionSummary":
+        validators.append(Draft202012Validator({**shared, "$ref": "#/components/schemas/" + name}))
     validators.extend(Draft202012Validator({**files, **spec}) for spec in operations[name])
     for example in examples:
         for validator in validators:

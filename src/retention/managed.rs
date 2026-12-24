@@ -104,10 +104,10 @@ pub async fn put_policy(State(app): State<Arc<App>>, headers: HeaderMap, Path(le
     if let Some(token) = change.confirmation {
         let confirmed: bool = sqlx::query_scalar("SELECT EXISTS (
             SELECT FROM retention_policy_request WHERE confirmation=$1 AND actor=$2 AND scope=$3
-                AND request_id<>$4 AND impact=$5 AND created_at>now()-interval '15 minutes'
+                AND request_id<>$4 AND impact=$5 AND created_at>clock_timestamp()-interval '15 minutes'
                 AND request->'values'=($6::text::jsonb)->'values' AND request->'revision'=($6::text::jsonb)->'revision')")
             .bind(token).bind(who.id).bind(scope).bind(request).bind(&digest).bind(&input).fetch_one(&mut *tx).await?;
-        if !needed || !confirmed { return conflict("STALE_REVISION") }
+        if !needed || !confirmed { return conflict("STALE_CONFIRMATION") }
     }
     authorize(&app, &headers, grant, None).await?;
     sqlx::query("INSERT INTO retention_policy (scope) VALUES ($1) ON CONFLICT DO NOTHING")

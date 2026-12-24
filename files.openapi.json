@@ -3642,8 +3642,23 @@
           }
         }
       },
+      "StaleConfirmation": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "code"
+        ],
+        "properties": {
+          "code": {
+            "const": "STALE_CONFIRMATION"
+          }
+        }
+      },
       "ServerPolicyConflict": {
         "oneOf": [
+          {
+            "$ref": "#/components/schemas/StaleConfirmation"
+          },
           {
             "$ref": "#/components/schemas/ChoiceConflict"
           },
@@ -3657,6 +3672,9 @@
       },
       "OrganizationPolicyConflict": {
         "oneOf": [
+          {
+            "$ref": "#/components/schemas/StaleConfirmation"
+          },
           {
             "$ref": "#/components/schemas/ChoiceConflict"
           },

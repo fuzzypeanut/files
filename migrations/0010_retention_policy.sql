@@ -42,3 +42,52 @@ CREATE TABLE retention_policy_request (
     CHECK ((confirmation IS NULL) = (impact IS NULL))
 );
 CREATE INDEX retention_policy_request_expiry ON retention_policy_request (created_at);
+
+-- A dev.10 worker can still be connected during an expand migration or
+-- rollback. It uses only the member's saved deadlines. Reject its entire
+-- transaction, including queued object removals, if a later minimum or
+-- a still-protected prior minimum covers the row. New connections identify
+-- the policy-aware implementation. This is version compatibility, not an
+-- authorization mechanism.
+CREATE FUNCTION guard_legacy_retention() RETURNS trigger
+LANGUAGE plpgsql SET search_path = pg_catalog, public, pg_temp AS $$
+DECLARE
+    tenant text;
+    setting text;
+    since timestamptz;
+    minimum_days integer;
+BEGIN
+    IF TG_TABLE_NAME = 'node' THEN
+        tenant := OLD.organization;
+        since := OLD.trashed_at;
+        setting := 'org.fuzzypeanut.files.trash-days';
+    ELSE
+        SELECT organization INTO tenant FROM node WHERE id=OLD.node;
+        -- A parent deletion has already checked the trash root.
+        IF NOT FOUND THEN RETURN OLD; END IF;
+        since := OLD.created_at;
+        setting := 'org.fuzzypeanut.files.revision-days';
+    END IF;
+
+    -- Wait for any policy writer, then inspect both levels before deleting.
+    PERFORM 1 FROM retention_policy WHERE scope='' FOR SHARE;
+    SELECT max((rules->setting->>'min')::integer) INTO minimum_days
+    FROM (
+        SELECT limits AS rules FROM retention_policy WHERE scope IN ('',tenant)
+        UNION ALL
+        SELECT prior_limits FROM retention_protection
+        WHERE scope IN ('',tenant) AND until_at>clock_timestamp()
+    ) policies;
+    IF minimum_days IS NOT NULL AND since >= clock_timestamp()-make_interval(days => minimum_days) THEN
+        RAISE EXCEPTION 'retention minimum requires a policy-aware Files worker' USING ERRCODE = '55000';
+    END IF;
+    RETURN OLD;
+END
+$$;
+
+CREATE TRIGGER protect_legacy_trash BEFORE DELETE ON node
+    FOR EACH ROW WHEN (OLD.id=OLD.trash_root AND current_setting('fp.retention_policy',true) IS DISTINCT FROM 'v1')
+    EXECUTE FUNCTION guard_legacy_retention();
+CREATE TRIGGER protect_legacy_history BEFORE DELETE ON revision
+    FOR EACH ROW WHEN (current_setting('fp.retention_policy',true) IS DISTINCT FROM 'v1')
+    EXECUTE FUNCTION guard_legacy_retention();
