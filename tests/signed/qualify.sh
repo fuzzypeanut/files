@@ -1,32 +1,46 @@
 #!/usr/bin/env bash
 # Signed Files qualification on an isolated Compose installation, and on Restricted K3s with
-# FP_FILES_QUAL_K3S=1. Builds the platform and Files from this checkout, signs and stages the package,
-# delivers Files' storage credential and egress profile through the deployment controller, and drives
-# Chromium through the real Shell against a disposable self-hosted S3-compatible server over TLS.
+# FP_FILES_QUAL_K3S=1. Builds this Files checkout, the pinned platform and its pinned native provider,
+# signs and stages the package, delivers Files' storage credential and egress profile through
+# the deployment controller, and drives Chromium through the real Shell against a disposable self-hosted S3-compatible server over TLS.
 # Synthetic identities and files only.
 #
 # Leaves persistent owner-dev, other projects and other containers untouched. Set FP_FILES_QUAL_KEEP=1
 # to keep the disposable installation for inspection; remove it with `qualify.sh down STATE_DIR`.
 set -euo pipefail
 umask 077
-cd "$(dirname "${BASH_SOURCE[0]}")/../../../.."
-here=components/files/tests/signed
-project=fp-files-qual
+cd "$(dirname "${BASH_SOURCE[0]}")/../.."
+files=$PWD
+here=$files/tests/signed
 python_image=python@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
 postgres_image=postgres@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328
-browser_image=${FP_TEST_BROWSER_IMAGE:-fuzzypeanut-shell-browser:controlled-0004}
 export FP_QUAL_TAG=${FP_FILES_QUAL_TAG:-$(git rev-parse --short HEAD)}
+export FP_QUAL_ARCH
+FP_QUAL_ARCH=$(docker version --format '{{.Server.Arch}}')
+case "$FP_QUAL_ARCH" in amd64|arm64) ;; *) echo "Unsupported architecture $FP_QUAL_ARCH" >&2; exit 1 ;; esac
 export FP_DOCKER_GROUP
 FP_DOCKER_GROUP=$(stat -c '%g' /var/run/docker.sock)
 if [[ "${1:-}" == down ]]; then
-    state=${2:?Supply the state directory}
+    state=$(realpath "${2:?Supply the state directory}")
+    [[ -O "$state" && -f "$state/.fp-files-qual" && ! -L "$state/.fp-files-qual" && -O "$state/.fp-files-qual" ]] || { echo "Not a Files qualification directory" >&2; exit 2; }
 else
-    state=${FP_FILES_QUAL_STATE:-$(mktemp -d /tmp/fp-files-qual.XXXXXXXX)}
+    if [[ -n ${FP_FILES_QUAL_STATE:-} ]]; then
+        mkdir -m 0700 -- "$FP_FILES_QUAL_STATE"
+        state=$(realpath "$FP_FILES_QUAL_STATE")
+    else
+        state=$(mktemp -d /tmp/fp-files-qual.XXXXXXXX)
+    fi
+    # Bind teardown to this private state directory and its own Docker project.
+    sha256sum <<<"$state" | cut -c1-16 >"$state/.fp-files-qual"
+    mkdir "$state/platform"
 fi
+fixture=$(sha256sum <<<"$state" | cut -c1-16)
+[[ $(<"$state/.fp-files-qual") == "$fixture" ]] || { echo "Files qualification state mismatch" >&2; exit 2; }
+project="fp-files-qual-$fixture"
 export FP_SECRETS_DIR="$state/secrets"
 evidence=${FP_FILES_QUAL_EVIDENCE:-$state/evidence}
 export FP_CONNECTED_ID=${FP_CONNECTED_ID:-$(printf '%064d' 0)}
-storage_volume=fp-files-qual-storage
+storage_volume="$project-storage"
 dc() { docker compose -p "$project" -f components/deploy/compose.yaml -f components/deploy/owner-dev.compose.yaml -f "$here/compose.yaml" "$@"; }
 operator() {
     local service=$1 database=$2
@@ -34,36 +48,62 @@ operator() {
     dc run --no-deps --rm -T -v "$FP_SECRETS_DIR/operator:/bootstrap:ro" -e "FP_DATABASE_URL_FILE=/bootstrap/$database-url" "$service" "$@"
 }
 configure() {
-    docker run --rm --network none -v "$FP_SECRETS_DIR:/owner" -v "$PWD/$here:/signed:ro" "$python_image" python -B /signed/configure.py "$@"
+    docker run --rm --network none -v "$FP_SECRETS_DIR:/owner" -v "$here:/signed:ro" "$python_image" python -B /signed/configure.py "$@"
 }
 step() { printf '\n== %s\n' "$*"; }
 pass() { printf 'PASS %s\n' "$*" | tee -a "$evidence/qualification.txt"; }
 teardown() {
-    docker rm -f "$project-k3s" >/dev/null 2>&1 || true
+    docker rm -fv "$project-k3s" >/dev/null 2>&1 || true
     docker network rm "$project-k3s" >/dev/null 2>&1 || true
-    docker network rm "${project}_externalnet" >/dev/null 2>&1 || true
     # Remove only workloads the controller created on this project's connected network.
     for container in $(docker ps -aq --filter "label=fuzzypeanut.io/execution" --filter "network=${project}_connected"); do
         docker rm -f "$container" >/dev/null
     done
-    dc down --volumes --remove-orphans >/dev/null 2>&1 || true
+    docker network rm "${project}_externalnet" >/dev/null 2>&1 || true
+    if [[ -f components/deploy/compose.yaml ]]; then dc down --volumes --remove-orphans >/dev/null; fi
+    cd "$files"
     docker volume rm "$storage_volume" >/dev/null 2>&1 || true
     docker run --rm --network none -v "$state:/fixture" --entrypoint sh "$postgres_image" -ec 'find /fixture -mindepth 1 -delete'
     rmdir "$state"
 }
+cd "$state/platform"
 if [[ "${1:-}" == down ]]; then teardown; exit 0; fi
 if [[ "${FP_FILES_QUAL_KEEP:-0}" != 1 ]]; then trap teardown EXIT; else echo "State: $state"; fi
 mkdir -p "$evidence"
 
 step "Build platform and Files images ($FP_QUAL_TAG)"
-for component in identity fp-auth authorization audit gateway deployment-controller; do
+# Unpack only the platform services and their contracts. Application and provider
+# trees must be absent even when an older platform commit still contains them.
+# The public configuration files are mounted into services running as uid 999.
+# Relax the umask only for extracting these tracked files, never for fixture keys.
+repository=$(jq -er .platform.repository "$files/compat/suite.json")
+commit=$(jq -er .platform.commit "$files/compat/suite.json")
+[[ "$repository" == https://* && "$commit" =~ ^[0-9a-f]{40}$ ]]
+git init -q --bare "$state/source"
+git -C "$state/source" -c transfer.fsckObjects=true fetch -q --depth 1 "$repository" "$commit"
+[[ $(git -C "$state/source" rev-parse FETCH_HEAD) == "$commit" ]]
+git -C "$state/source" archive "$commit" .dockerignore contracts compat/suite.json tools/installer/components.sh tools/installer/tests/browser.sh \
+    components/{deploy,identity,authorization,audit,gateway,deployment-controller,registry,shell,design-system,sdk-rust,sdk-typescript,sdk-python} | (umask 022; tar -xf -)
+source tools/installer/components.sh
+unset FP_COMPONENT_DIR_FP_AUTH
+export XDG_CACHE_HOME="$state/cache"
+provider=$(component_source fp-auth)
+echo "Platform $commit, fp-auth $(component_pin fp-auth commit)"
+docker build -q -t "fp-files-qual-fp-auth:$FP_QUAL_TAG" "$provider" >/dev/null
+for component in identity authorization audit gateway deployment-controller; do
     docker build -q -t "fp-files-qual-$component:$FP_QUAL_TAG" "components/$component" >/dev/null
 done
 docker build -q -f components/registry/Dockerfile -t "fp-files-qual-registry:$FP_QUAL_TAG" . >/dev/null
-docker build -q --build-arg "FP_GATEWAY_IMAGE=fp-files-qual-gateway:$FP_QUAL_TAG" -f components/shell/Dockerfile \
+docker build --progress=plain --build-arg "FP_GATEWAY_IMAGE=fp-files-qual-gateway:$FP_QUAL_TAG" -f components/shell/Dockerfile \
     -t "fp-files-qual-shell:$FP_QUAL_TAG" . >/dev/null
-docker build -q -f components/files/Dockerfile -t "fp-files-qual-files:$FP_QUAL_TAG" . >/dev/null
-docker build -q -f components/files/Web.Dockerfile -t "fp-files-qual-files-web:$FP_QUAL_TAG" . >/dev/null
+browser_image=${FP_TEST_BROWSER_IMAGE:-fp-files-qual-browser:$FP_QUAL_TAG}
+if [[ -z ${FP_TEST_BROWSER_IMAGE:-} ]]; then
+    docker build -q -f components/shell/tests/Dockerfile -t "$browser_image" components/shell >/dev/null
+fi
+docker build -q -t "fp-files-qual-files:$FP_QUAL_TAG" "$files" >/dev/null
+docker build -q -f "$files/Web.Dockerfile" -t "fp-files-qual-files-web:$FP_QUAL_TAG" "$files" >/dev/null
+arch=$(docker image inspect "fp-files-qual-files:$FP_QUAL_TAG" --format '{{.Architecture}}')
+[[ "$arch" == "$FP_QUAL_ARCH" ]] || { echo "Expected $FP_QUAL_ARCH Files image, got $arch" >&2; exit 1; }
 files_reference="docker.io/$(docker image inspect "fp-files-qual-files:$FP_QUAL_TAG" --format '{{index .RepoDigests 0}}')"
 [[ "$files_reference" == *@sha256:* ]]
 echo "Files image $files_reference"
@@ -141,9 +181,9 @@ dc up -d --wait postgres identity fp-auth admin-auth authorization audit registr
 FP_CONNECTED_ID=$(docker network inspect "${project}_connected" --format '{{.Id}}')
 storagenet=$(docker network inspect "${project}_storagenet" --format '{{.Id}}')
 # Files' external storage profile (PRD 0048 increment 2): an internal network with no member, as the installer makes it.
-docker network inspect "${project}_externalnet" >/dev/null 2>&1 || docker network create --internal "${project}_externalnet" >/dev/null
+docker network create --internal --subnet 198.18.128.0/24 "${project}_externalnet" >/dev/null
 externalnet=$(docker network inspect "${project}_externalnet" --format '{{.Id}}')
-pass "isolated Compose platform bootstrapped from this checkout ($FP_QUAL_TAG) with its own project, ports and secrets"
+pass "isolated Compose platform $commit bootstrapped with standalone fp-auth and Files image $files_reference ($arch)"
 
 step "Stage and verify the signed Files package"
 artifact=$(mktemp -d "$state/artifact.XXXXXX")
@@ -153,12 +193,12 @@ docker rm "$container" >/dev/null
 docker save "fp-files-qual-files:$FP_QUAL_TAG" | docker run --rm -i --network none --user "$(id -u):$(id -g)" \
     -v "$FP_SECRETS_DIR/packages:/packages" --entrypoint tar "$postgres_image" --skip-old-files -xf - -C /packages \
     --strip-components=2 --no-same-owner blobs/sha256
-docker run --rm --network none -v "$FP_SECRETS_DIR:/owner" -v "$artifact:/artifacts:ro" -v "$PWD/components/files:/files:ro" \
+docker run --rm --network none -v "$FP_SECRETS_DIR:/owner" -v "$artifact:/artifacts:ro" -v "$files:/files:ro" \
     -e FP_PUBLISHER_KEY=/owner/ca/publisher.key "$python_image" sh -ec '
-    python -B /files/package.py /owner "$1" /artifacts/main.js /owner/operator/publisher-trust.json 1.0.0-dev.2
+    python -B /files/package.py /owner "$1" /artifacts/main.js /owner/operator/publisher-trust.json
     chown -R "$2:999" /owner/operator/files-manifest.json /owner/operator/files-approval.json /owner/packages
     chmod 0640 /owner/operator/files-manifest.json /owner/operator/files-approval.json' sh "$files_reference" "$(id -u)"
-candidate=$(operator registry registry catalog stage /bootstrap/files-manifest.json /packages amd64 | jq -er .candidate)
+candidate=$(operator registry registry catalog stage /bootstrap/files-manifest.json /packages "$arch" | jq -er .candidate)
 echo "Candidate $candidate"
 pass "Registry verified the publisher signature and staged OCI, frontend and contract bytes as $candidate"
 
@@ -178,8 +218,8 @@ prepare_files() {
     configure policy "$org" "$actor" org.fuzzypeanut.files.workspace
     operator authorization authorization install-policy qualification "$org" 0 "/bootstrap/policy-$org.json" >/dev/null
     admit_registry_keys "$org"
-    generation=$(operator registry registry catalog approve "$org" "$candidate" amd64 0 /bootstrap/files-approval.json | jq -er .generation)
-    operator registry registry catalog intent "$org" "$candidate" amd64 "$generation" "$request" >"$state/intent-$org.json"
+    generation=$(operator registry registry catalog approve "$org" "$candidate" "$arch" 0 /bootstrap/files-approval.json | jq -er .generation)
+    operator registry registry catalog intent "$org" "$candidate" "$arch" "$generation" "$request" >"$state/intent-$org.json"
     fence=$(operator registry registry catalog prepare-execution "$org" "$request" /packages | jq -er .fence)
     local handoff_json
     handoff_json=$(handoff "$target" "$org" "$request" "$fence")
@@ -196,8 +236,8 @@ reconcile() { dc exec -T controller /usr/local/bin/fp-deployment-controller reco
 
 step "Install Files through the controller on Compose"
 dc up -d --wait --no-deps controller
-org=files-qual
-request=files-qual-dev2
+org="files-qual"
+request="files-qual-$fixture"
 prepare_files "$org" "$request" compose >"$state/install-$org"
 read -r fence host principal <"$state/install-$org"
 jq -e '(.workloadSecrets | keys) == ["api"] and (.workloadSecrets.api | sort) == ["files-external-storage-credential","files-storage-credential"]
@@ -270,11 +310,12 @@ for _ in range(60):
         time.sleep(1)
 sys.exit("workload did not become healthy")' "$1"
 }
+source tools/installer/tests/browser.sh
 browser() {
-    docker run --rm --network host --shm-size 512m --user "$(id -u):$(id -g)" -e HOME=/tmp \
+    browser_app_port=38443 browser_admin_port=38444 browser_run \
         -e FILES_APP_ORIGIN=https://fp-app.localhost:38443 -e FILES_ADMIN_ORIGIN=https://fp-admin.localhost:38444 \
         -e FILES_ORGANIZATION="$1" -e FILES_APP_ADDRESS="${FILES_APP_ADDRESS:-}" -v "$state:/state" -v "$evidence:/evidence" \
-        -v "$PWD/$here/browser.mjs:/fixture-test/files.mjs:ro" --entrypoint node "$browser_image" /fixture-test/files.mjs "$2" |
+        -v "$here/browser.mjs:/fixture-test/files.mjs:ro" -- /fixture-test/files.mjs "$2" |
         tee -a "$evidence/qualification.txt" || { docker logs --tail 40 "$host" 2>&1 || true; return 1; }
 }
 browser "$org" enroll

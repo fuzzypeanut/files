@@ -315,6 +315,7 @@ try {
   await view('My files')
   await item('Meeting notes.txt').waitFor()
   await rowAction('Meeting notes.txt', 'Move to trash')
+  await tab.getByText('Moved 1 item to the trash.', {exact: true}).waitFor()
   await view('Trash')
   await tab.getByRole('button', {name: 'Empty trash'}).click()
   await tab.getByRole('dialog', {name: 'Empty trash?'}).getByRole('button', {name: 'Empty trash'}).click()

@@ -110,10 +110,8 @@ qualify_k3s() {
     for attached in postgres storagenet; do docker network connect "${project}_$attached" "$node"; done
 
     controller_ref="docker.io/library/fp-files-qual-deployment-controller:$FP_QUAL_TAG"
-    docker save "fp-files-qual-deployment-controller:$FP_QUAL_TAG" "fp-files-qual-files:$FP_QUAL_TAG" "fp-files-qual-shell:$FP_QUAL_TAG" |
+    docker save --platform "linux/$arch" "fp-files-qual-deployment-controller:$FP_QUAL_TAG" "fp-files-qual-files:$FP_QUAL_TAG" "fp-files-qual-shell:$FP_QUAL_TAG" |
         docker exec -i "$node" ctr -n k8s.io images import - >/dev/null
-    # The node runs exactly the digest the Registry verified, under its signed reference.
-    docker exec "$node" ctr -n k8s.io images tag "docker.io/library/fp-files-qual-files:$FP_QUAL_TAG" "docker.io/library/${files_reference#docker.io/}" >/dev/null
     local shell_digest
     shell_digest=$(docker exec "$node" ctr -n k8s.io images list "name==docker.io/library/fp-files-qual-shell:$FP_QUAL_TAG" | awk 'NR==2 {print $3}')
     docker exec "$node" ctr -n k8s.io images tag "docker.io/library/fp-files-qual-shell:$FP_QUAL_TAG" "docker.io/library/fp-files-qual-shell@$shell_digest" >/dev/null
@@ -182,7 +180,7 @@ MANIFEST
 
     step "Install Files for a second organization through the K3s controller"
     k3s_org=files-k3s
-    k3s_request=files-k3s-dev2
+    k3s_request=files-k3s-test
     k3s_principal=unset
     k3s_policy
     # Inspect through the agent itself so the expected workload identity is the Kubernetes one.
@@ -190,15 +188,25 @@ MANIFEST
     configure policy "$k3s_org" "$actor" org.fuzzypeanut.files.workspace
     operator authorization authorization install-policy qualification "$k3s_org" 0 "/bootstrap/policy-$k3s_org.json" >/dev/null
     admit_registry_keys "$k3s_org"
-    generation=$(operator registry registry catalog approve "$k3s_org" "$candidate" amd64 0 /bootstrap/files-approval.json | jq -er .generation)
-    operator registry registry catalog intent "$k3s_org" "$candidate" amd64 "$generation" "$k3s_request" >/dev/null
+    generation=$(operator registry registry catalog approve "$k3s_org" "$candidate" "$arch" 0 /bootstrap/files-approval.json | jq -er .generation)
+    operator registry registry catalog intent "$k3s_org" "$candidate" "$arch" "$generation" "$k3s_request" >/dev/null
     k3s_fence=$(operator registry registry catalog prepare-execution "$k3s_org" "$k3s_request" /packages | jq -er .fence)
     controller_pod inspect inspect-handoff kubernetes "$k3s_org" "$k3s_request" "$k3s_fence" >"$state/k3s-handoff.json"
     k3s_principal=$(jq -er .workloadIdentities.api "$state/k3s-handoff.json")
     local owner hash
     owner=$(printf '%s' "$k3s_org/$k3s_request/$k3s_fence" | sha256sum | cut -c1-32)
     k3s_host="fp-$(printf '%s' "$owner/api" | sha256sum | cut -c1-32)"
-    configure workload "$k3s_principal" "$k3s_host" "$candidate" "$files_reference" \
+
+    # The signed image may be a multi-platform index. The handoff and the
+    # Gateway must both name the exact approved manifest the node will run.
+    local approved built imported
+    approved=$(jq -er .workloads.api "$state/k3s-handoff.json")
+    built="docker.io/library/fp-files-qual-files:$FP_QUAL_TAG"
+    imported=$(docker exec "$node" ctr -n k8s.io images list "name==$built" | awk 'NR==2 {print $3}')
+    [[ "$imported" =~ ^sha256:[0-9a-f]{64}$ && "$approved" == "docker.io/fp-files-qual-files@$imported" ]] ||
+        { echo "Imported Files manifest does not match the approved handoff" >&2; return 1; }
+    docker exec "$node" ctr -n k8s.io images tag "$built" "docker.io/library/${approved#docker.io/}" >/dev/null
+    configure workload "$k3s_principal" "$k3s_host" "$candidate" "$approved" \
         https://authorization.fp-fixture:8443 postgres.fp-fixture
     operator identity identity workload-key admit qualification "$k3s_principal" "/bootstrap/$k3s_principal.pub" >/dev/null
     dc restart identity authorization >/dev/null
@@ -394,7 +402,7 @@ YAML
         docker run --rm --network "$node" --shm-size 512m --user "$(id -u):$(id -g)" -e HOME=/tmp \
             -e FILES_APP_ORIGIN=https://fp-app.localhost:39443 -e FILES_ORGANIZATION="$k3s_org" -e FILES_APP_ADDRESS="$node_ip" \
             -v "$state:/state" -v "$evidence:/evidence" \
-            -v "$PWD/$here/browser.mjs:/fixture-test/files.mjs:ro" --entrypoint node "$browser_image" /fixture-test/files.mjs "$1" |
+            -v "$here/browser.mjs:/fixture-test/files.mjs:ro" --entrypoint node "$browser_image" /fixture-test/files.mjs "$1" |
             tee -a "$evidence/qualification.txt"
     }
     k3s_browser files
