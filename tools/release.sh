@@ -118,6 +118,7 @@ image() {
     docker buildx create --name "$builder" --driver docker-container >/dev/null
     trap 'docker buildx rm "$builder" >/dev/null 2>&1 || true; rm -rf -- "$work"' EXIT
     docker buildx build --builder "$builder" --platform "linux/$arch" --provenance=mode=max --sbom=true \
+        --tag "$published:git-$revision" \
         --label "org.opencontainers.image.revision=$revision" \
         --label "org.opencontainers.image.licenses=$license" \
         ${GITHUB_REPOSITORY:+--label "org.opencontainers.image.source=${GITHUB_SERVER_URL:-https://github.com}/$GITHUB_REPOSITORY"} \
@@ -316,6 +317,16 @@ dry_run() {
     say 'TEST ONLY: test keys made for this run and a throwaway local registry; nothing leaves this host'
     docker run -d --name "$registry" -p 127.0.0.1::5000 "$registry_image" >/dev/null
     port=$(docker port "$registry" 5000/tcp | head -1 | sed 's/.*://')
+    # A legacy list-only referrer must be rejected before any image is pushed.
+    mkdir "$work/incomplete"
+    cp "$artifacts/amd64.oci.tar" "$work/incomplete/"
+    tar -cf "$work/incomplete/amd64.notices.tar" LICENSE NOTICE THIRD_PARTY_LICENSES.md
+    status=0
+    (volume "$work/incomplete"; py tools/release.py merge "$work/incomplete/amd64.oci.tar" \
+        "$work/incomplete/arm64.oci.tar" "$work/incomplete/layout" test) >"$work/incomplete.log" 2>&1 || status=$?
+    [[ $status != 0 ]] && grep -q 'amd64: notice referrer missing' "$work/incomplete.log" ||
+        { cat "$work/incomplete.log"; fail 'Expected refusal of incomplete notices'; }
+    say 'PASS an incomplete notice referrer is refused'
     install -d -m 700 "$work/keys"
     docker run --rm --network none --user "$(id -u):$(id -g)" -v "$work/keys:/keys" "$python" sh -ec '
         umask 077
