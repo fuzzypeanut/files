@@ -24,7 +24,7 @@ for error in errors: print("SCHEMA", list(error.path), error.message[:200])
 assert not errors
 assert manifest["publisher"] == "org.fuzzypeanut" and manifest["id"].startswith("org.fuzzypeanut.") \
     and "org.example" not in json.dumps(manifest), (manifest["publisher"], manifest["id"])  # PRD 0040 R-12
-assert manifest["version"] == "1.0.0-dev.15", manifest["version"]
+assert manifest["version"] == "1.0.0-dev.16", manifest["version"]
 print("PASS signed Files manifest validates against the platform manifest schema")
 caps = manifest["capabilities"]
 office = open("/contracts/capabilities/office-resources.openapi.json", "rb").read()
@@ -32,8 +32,12 @@ assert open("/files/office-resources.openapi.json", "rb").read() == office, "Fil
 assert [(c["id"], c["version"], c["route"]) for c in caps["provided"]] == [("org.fuzzypeanut.files.resources", "1.0.0", "workspace"), ("org.fuzzypeanut.files.webdav", "1.0.0", "workspace")]
 assert caps["provided"][1]["contract"] == {r["id"]: r for r in manifest["registrations"]["routes"]}["workspace"]["contract"]
 print("PASS Files provides org.fuzzypeanut.files.webdav 1.0.0 on its workspace route (PRD 0048)")
-assert sorted(c["id"] for c in caps["consumed"]) == ["org.fuzzypeanut.documents.resources", "org.fuzzypeanut.presentations.resources", "org.fuzzypeanut.spreadsheets.resources"]
-assert all(c["optional"] is True and c["contract"]["digest"] == "sha256:" + __import__("hashlib").sha256(office).hexdigest() for c in caps["consumed"])
+assert caps["consumed"] == [] and manifest["dependencies"] == []
+[point] = manifest["registrations"]["extensionPoints"]
+editors = open("/files/office-editors.schema.json", "rb").read()
+assert point == {"id": "org.fuzzypeanut.files.office-editors", "version": "1.0.0",
+                 "contract": {"path": "/office-editors.schema.json",
+                              "digest": "sha256:" + __import__("hashlib").sha256(editors).hexdigest()}}
 routes = {r["id"]: r for r in manifest["registrations"]["routes"]}
 assert routes["administration"]["prefix"] == routes["workspace"]["prefix"] + "/admin"
 assert routes["administration"]["permission"] == "org.fuzzypeanut.files.administer" != routes["workspace"]["permission"]
@@ -67,5 +71,5 @@ assert service["secretRefs"] == ["files-storage-credential", "files-external-sto
 assert service["egressProfiles"] == ["files-object-storage", "files-external-storage"], service["egressProfiles"]
 assert routes["administration"]["methods"] == ["GET", "POST", "PUT", "DELETE"]
 print("PASS E-1 Files requests the operator-approved external storage profile and credential; external folders are administered on the administration route (PRD 0048)")
-print("PASS Files provides org.fuzzypeanut.files.resources and optionally consumes the three Office identifiers with the byte-identical common contract")
+print("PASS Files declares a signed editor extension point without a reverse Office dependency")
 PY'

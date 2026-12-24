@@ -1,0 +1,8 @@
+{
+  "title": "Open a Files item with an editor",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "id": {"type": "string", "format": "uuid", "maxLength": 36}
+  }
+}
