@@ -68,7 +68,9 @@ docker run … quota show <organization>
 
 ## Storage administration (PRD 0047)
 
-To let existing storage administrators manage Files limits for their organization, first upgrade every Authorization replica to a version supporting `organization_settings_grants`. Allow `platform.settings.organization.manage` in the server and organization ceilings. Use Authorization's `install-policy` to add the following entry to the organization's `organization_settings_grants` array, preserving existing members, groups, directory and entitlements.
+To let existing storage administrators manage Files limits for their organization, first upgrade every Authorization replica to a version supporting `organization_settings_grants`. Allow `platform.settings.organization.manage` in the server and organization ceilings. This makes the platform permission grantable in the organization. The ceilings alone grant it to nobody. Review existing grants first, since raising a ceiling can make an earlier grant effective.
+
+Use Authorization's `install-policy` to add the following entry to the organization's `organization_settings_grants` array, preserving existing members, groups, directory and entitlements.
 
 ```json
 {

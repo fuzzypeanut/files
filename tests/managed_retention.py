@@ -37,6 +37,14 @@ def managed_existing():
     get(org, expected=403)
     print("PASS the existing Files administrator set a member quota before adopting organization settings")
 
+def managed_ceilings():
+    check_team_share()
+    api("GET", "/admin/quotas", admin=True)
+    for member in (alice, other, carol):
+        get(org, expected=403, who=member)
+        put(org, change(0, {trash: dict(min=7)}), expected=403, who=member)
+    print("PASS the two ceilings alone grant no organization settings access, even to the storage administrator")
+
 def managed_bound():
     check_team_share()
     # No settings grant on the platform organization. Only the existing
@@ -465,7 +473,7 @@ def managed_upgrade():
     assert api("GET", effective)["values"][age]["value"] == 60
     print("PASS an existing member with seven-day deadlines inherited both 60-day minima")
 
-phases = {fn.__name__: fn for fn in (managed_upgrade, managed_ui, managed_existing, managed_bound, managed_unbound,
+phases = {fn.__name__: fn for fn in (managed_upgrade, managed_ui, managed_existing, managed_ceilings, managed_bound, managed_unbound,
                                           managed_limits, managed_read, managed_impact, managed_protected, managed_expired,
                                           managed_choices, managed_range, managed_range_expired, managed_pending, managed_revoked,
                                           managed_tightenings, managed_overlap, managed_partial_expiry, managed_concurrent,

@@ -110,6 +110,8 @@ def prepare():
             upgrade["members"][alice]["scopes"]["allow"].remove(administer)
             upgrade["entitlements"] = [item for item in upgrade["entitlements"] if item["action"] != administer]
         upgrade["organization"]["allow"].append(organization)
+        if name == "bound":
+            write("administration-ceilings", upgrade)
         upgrade["organization_settings_grants"] = [dict(
             plugin="org.fuzzypeanut.files",
             settings=dict(routeId="workspace", action=action),
