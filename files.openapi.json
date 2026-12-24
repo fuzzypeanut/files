@@ -2789,6 +2789,55 @@
           }
         }
       }
+    },
+    "/api/v1/plugins/org.fuzzypeanut.files/settings/diagnosis/{member}": {
+      "get": {
+        "operationId": "diagnoseMemberSettings",
+        "summary": "Read a member's retention, storage usage and quota in this organization. Requires a separate diagnostic grant.",
+        "security": [
+          {
+            "platformDelegation": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EffectiveRetention"
+                }
+              }
+            },
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "parameters": [
+          {
+            "name": "member",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "pattern": "^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}(?![\\s\\S])"
+            }
+          }
+        ]
+      }
     }
   },
   "components": {
@@ -3236,7 +3285,8 @@
               "org.fuzzypeanut.files.trash-days",
               "org.fuzzypeanut.files.keep-revisions",
               "org.fuzzypeanut.files.revision-days",
-              "org.fuzzypeanut.files.default-quota"
+              "org.fuzzypeanut.files.default-quota",
+              "org.fuzzypeanut.files.storage-used"
             ],
             "properties": {
               "org.fuzzypeanut.files.trash-days": {
@@ -3257,6 +3307,23 @@
               },
               "org.fuzzypeanut.files.default-quota": {
                 "$ref": "#/components/schemas/EffectiveLimit"
+              },
+              "org.fuzzypeanut.files.storage-used": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "value",
+                  "source"
+                ],
+                "properties": {
+                  "value": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "source": {
+                    "const": "personal"
+                  }
+                }
               }
             }
           }
@@ -3434,7 +3501,8 @@
           "max",
           "minSource",
           "maxSource",
-          "value"
+          "value",
+          "valueSource"
         ],
         "properties": {
           "min": {
@@ -3466,6 +3534,14 @@
           "value": {
             "type": "integer",
             "minimum": 1
+          },
+          "valueSource": {
+            "enum": [
+              "server",
+              "organization",
+              "personal",
+              null
+            ]
           }
         }
       },

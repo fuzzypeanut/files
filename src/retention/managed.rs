@@ -30,6 +30,25 @@ async fn authorize(app: &App, headers: &HeaderMap, permission: SettingsPermissio
     }
 }
 
+// Only the administrative delegation and the diagnostic grant can select a
+// member. Neither managing a policy nor using the workspace grants this read.
+pub async fn diagnose(State(app): State<Arc<App>>, headers: HeaderMap, Path(raw): Path<String>,
+    axum::extract::RawQuery(query): axum::extract::RawQuery, method: axum::http::Method, bytes: Bytes) -> Reply {
+    let member = Uuid::parse_str(&raw).map_err(|_| INVALID)?;
+    if raw != member.to_string() || query.is_some() || !bytes.is_empty() || method != axum::http::Method::GET {
+        return Err(INVALID)
+    }
+    let check = || authorize(&app, &headers, SettingsPermission::Diagnose, Some(member));
+    let who = check().await?;
+    let target = Actor { organization: who.organization.clone(), id: member, groups: Vec::new() };
+    let values = member_settings(&app, &target).await?;
+    // Check the current grant and membership again after the data read.
+    // Require the content-free audit record to commit before returning data.
+    check().await?;
+    audit(&app.db, &who, "settings.diagnose", Some(member), "success").await?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(values)).into_response())
+}
+
 pub async fn get_policy(State(app): State<Arc<App>>, headers: HeaderMap, Path(level): Path<String>) -> Reply {
     let who = authorize(&app, &headers, permission(&level)?, None).await?;
     let policy = limits::load(&mut *app.db.acquire().await?, &who.organization).await?;

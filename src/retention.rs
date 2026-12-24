@@ -104,10 +104,19 @@ async fn snapshot(db: &mut PgConnection) -> Result<(), Fault> {
 
 pub async fn effective(State(app): State<Arc<App>>, headers: HeaderMap) -> Reply {
     let who = actor(&app, &headers).await?;
+    ok(member_settings(&app, &who).await?)
+}
+
+// The projection reads aggregate usage and personal settings only. It never
+// loads node names, object identifiers, paths, ACLs or storage destinations.
+async fn member_settings(app: &App, who: &Actor) -> Result<Value, Fault> {
     let mut tx = app.db.begin().await?;
     snapshot(&mut tx).await?;
-    let own = read(&mut tx, &who).await?;
-    ok(limits::load(&mut tx, &who.organization).await?.response(&own, app.quota)?)
+    let own = read(&mut tx, who).await?;
+    let (used, _, member, external) = crate::transfer::totals(&mut tx, &who.organization, who.id).await?;
+    if external.is_some() { return Err(crate::DENIED) }
+    let policy = limits::load(&mut tx, &who.organization).await?;
+    policy.response(&own, app.quota, member, used)
 }
 
 // A map must not silently choose the last of two changes to the same setting.
@@ -243,15 +252,7 @@ pub async fn summary(State(app): State<Arc<App>>, headers: HeaderMap) -> Reply {
         "SELECT (SELECT bytes FROM quota WHERE organization=$1 AND owner=$2),
             (SELECT min(until_at) FROM retention_notice WHERE organization=$1 AND actor=$2)")
         .bind(&who.organization).bind(who.id).fetch_one(&mut *tx).await?;
-    let quota = policy.quota(app.quota, custom)?;
-    let source = match custom {
-        Some(bytes) if bytes == quota => "organization",
-        Some(_) => "server",
-        None if policy.organization.values.contains_key(limits::DEFAULT_QUOTA)
-            && policy.server.values.get(limits::DEFAULT_QUOTA).and_then(|v| v.max).is_none_or(|cap| quota < cap)
-            && quota < app.quota => "organization",
-        None => "server",
-    };
+    let (quota, source) = policy.quota_with_source(app.quota, custom)?;
     ok(json!({"server":policy.server.values, "organization":policy.organization.values,
         "quota":quota, "quotaSource":source, "noticeUntil":until}))
 }

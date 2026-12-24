@@ -330,6 +330,7 @@ async fn main() -> Result<()> {
         .route(&route("/settings/{level}"), get(retention::managed::get_policy).put(retention::managed::put_policy))
         .route(&route("/settings/personal"), get(retention::personal).put(retention::write_personal))
         .route(&route("/settings/effective"), get(retention::effective))
+        .route(&route("/settings/diagnosis/{member}"), get(retention::managed::diagnose))
         .route(&route("/shared"), get(nodes::shared))
         .route(&route("/shares"), get(nodes::shares).post(nodes::share).delete(nodes::unshare))
         .route(&route("/shares/recipients"),

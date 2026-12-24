@@ -706,9 +706,12 @@ def personal_retention():
     assert api("GET", path) == empty
     initial = api("GET", effective)
     quota_id = "org.fuzzypeanut.files.default-quota"
-    def resolved(value):
-        return dict(value=value, min=None, minSource=None, max=None, maxSource=None)
-    assert initial == {"values": {trash: resolved(30), count: resolved(25), age: None, quota_id: resolved(QUOTA)}}
+    used = "org.fuzzypeanut.files.storage-used"
+    def resolved(value, source=None):
+        return dict(value=value, min=None, minSource=None, max=None, maxSource=None, valueSource=source)
+    measurement = dict(source="personal", value=api("GET", "/usage")["used"])
+    assert initial == {"values": {trash: resolved(30), count: resolved(25), age: None,
+                                  quota_id: resolved(QUOTA, "server"), used: measurement}}
     for endpoint in (path, effective):
         api("GET", endpoint, auth=False, expected=401)
         api("GET", endpoint, admin=True, expected=403)
@@ -718,6 +721,10 @@ def personal_retention():
                 {trash: 0}, {count: 0}, {age: 0}, {trash: 12.5}, {count: False}, {age: "60"},
                 {age: {"max": 7}}, {count: 6, trash: -10}):
         api("PUT", path, change(0, bad), expected=400)
+    for value in (None, 0, 42):
+        api("PUT", path, change(0, {trash: 17, used: value}), expected=400)
+        assert api("GET", path) == empty
+    print("PASS direct writes and clears of measured usage reject a mixed personal change atomically")
     first = change(0, {trash: 30, age: 60})
     # Decoded keys must also be unique when the first occurrence resets a choice.
     duplicate = json.dumps(first).replace('"values": {', '"values": {"' + trash + '": null,')
@@ -735,7 +742,8 @@ def personal_retention():
         assert list(pool.map(lambda _: api("PUT", path, first), range(2))) == [original, original]
     assert api("GET", "/settings") == dict(trashDays=30, keepRevisions=25, revisionDays=60)
     applied = api("GET", effective)
-    assert applied["values"] == {trash: resolved(30), count: resolved(25), age: resolved(60), quota_id: resolved(QUOTA)}
+    assert applied["values"] == {trash: resolved(30, "personal"), count: resolved(25),
+                                 age: resolved(60, "personal"), quota_id: resolved(QUOTA, "server"), used: measurement}
     reused = api("PUT", path, dict(first, values={count: 9}), expected=409)
     assert reused == {"code": "REQUEST_ID_REUSED"}
     for scope in (dict(who=other), dict(org="org-second")):

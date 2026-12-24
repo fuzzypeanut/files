@@ -19,17 +19,22 @@ const CORRUPT: Fault = Fault(StatusCode::BAD_GATEWAY, "CONTENT_CORRUPT", "Stored
 /// Stored bytes (every retained revision's content, counted once), active reservations and the effective quota.
 /// An external folder (PRD 0048) is its own owner, limited by the quota its administrator set.
 pub async fn standing(conn: &mut sqlx::PgConnection, organization: &str, owner: Uuid, default: i64) -> Result<(i64, i64, i64), Fault> {
-    let (used, reserved, member, external): (i64, i64, Option<i64>, Option<i64>) = sqlx::query_as(
-        "SELECT (SELECT coalesce(sum(size),0)::int8 FROM blob WHERE organization=$1 AND owner=$2 AND state='ready' AND purpose='content'),
-            coalesce((SELECT reserved FROM usage WHERE organization=$1 AND owner=$2), 0),
-            (SELECT bytes FROM quota WHERE organization=$1 AND owner=$2),
-            (SELECT quota_bytes FROM external_folder WHERE organization=$1 AND id=$2)")
-        .bind(organization).bind(owner).fetch_one(&mut *conn).await?;
+    let (used, reserved, member, external) = totals(conn, organization, owner).await?;
     let quota = match external {
         Some(bytes) => member.unwrap_or(bytes),
         None => crate::retention::limits::load(conn, organization).await?.quota(default, member)?,
     };
     Ok((used, reserved, quota))
+}
+
+pub(crate) async fn totals(conn: &mut sqlx::PgConnection, organization: &str, owner: Uuid)
+    -> Result<(i64, i64, Option<i64>, Option<i64>), Fault> {
+    Ok(sqlx::query_as(
+        "SELECT (SELECT coalesce(sum(size),0)::int8 FROM blob WHERE organization=$1 AND owner=$2 AND state='ready' AND purpose='content'),
+            coalesce((SELECT reserved FROM usage WHERE organization=$1 AND owner=$2), 0),
+            (SELECT bytes FROM quota WHERE organization=$1 AND owner=$2),
+            (SELECT quota_bytes FROM external_folder WHERE organization=$1 AND id=$2)")
+        .bind(organization).bind(owner).fetch_one(conn).await?)
 }
 
 /// Reserve quota on `owner` for content about to be stored.
