@@ -74,7 +74,11 @@ pub(super) async fn preview(db: &mut PgConnection, scope: &str, old: &Inherited,
         let after = next.effective(&owner.personal)?;
         if !after.shorter_than(prior) { continue }
         impact.shorter = true;
-        impact.bind(json!([owner.organization, owner.actor, owner.personal.revision]));
+        // A personal revision also changes for unrelated preferences. Keep
+        // the choices under review, affected member and exact item stream
+        // bound without invalidating trash consent on a version-count edit.
+        let choices = owner.personal.fields().map(|(key, value)| if keys.contains(&key) { value } else { None });
+        impact.bind(json!([owner.organization, owner.actor, choices]));
         affected.push(json!({
             "org": owner.organization, "actor": owner.actor,
             "trash": (after.trash < prior.trash).then_some(prior.trash),
