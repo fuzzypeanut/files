@@ -50,6 +50,58 @@ async function freshCode(key) {
   return totp(key)
 }
 
+// Use the same installed artifact on both origins. Keep the existing
+// administration and member contexts separate throughout the exercise.
+async function exerciseSettings(shell, call) {
+  const trash = plugin.pluginId + '.trash-days'
+  const endpoint = level => admin + '/api/v1/admin/application-settings/' + level + '/' + plugin.pluginId
+  const selectPolicy = async (region, title) => {
+    await shell.getByRole('region', {name: region, exact: true}).getByRole('button', {name: title, exact: true}).click()
+    const dialog = shell.getByRole('dialog', {name: title, exact: true})
+    await dialog.getByRole('combobox', {name: 'Setting', exact: true}).selectOption(trash)
+    return dialog
+  }
+  const submit = async (dialog, level, status, name = 'Save application setting') => {
+    const response = shell.waitForResponse(r => r.url() === endpoint(level) && r.request().method() === 'PUT')
+    await dialog.getByRole('button', {name, exact: true}).click()
+    const result = await response
+    assert.equal(result.status(), status, level + ' settings save')
+    if (status === 200) await dialog.getByText('Application setting saved.', {exact: true}).waitFor()
+  }
+
+  await shell.getByRole('navigation', {name: 'Workspace'}).getByRole('button', {name: 'Server settings', exact: true}).click()
+  const server = await selectPolicy('Application settings', 'Files settings')
+  await server.getByLabel('Minimum').fill('4')
+  await submit(server, 'server', 200)
+  await server.getByRole('button', {name: 'Close', exact: true}).click()
+  const folder = await call('POST', '/folders', {parent: 'root', name: 'Retention review ' + randomUUID()}, [201])
+  await call('POST', '/nodes/trash', {ids: [folder.id]})
+  const local = await selectPolicy('Workspace application defaults', 'Files defaults')
+  await local.getByText('Minimum from Server · 4', {exact: true}).waitFor()
+  await local.getByLabel('Maximum').fill('7')
+  await submit(local, 'organization', 409)
+  await local.getByRole('alert').filter({hasText: /1 member\. It affects 1 item\. The new limit cannot delete content for 7 days\./}).waitFor()
+  assert.equal((await call('GET', '/settings/effective')).values[trash].value, 30)
+  await submit(local, 'organization', 200, 'Confirm earlier deletion')
+  await local.getByRole('button', {name: 'Close', exact: true}).click()
+
+  const current = (await call('GET', '/settings/effective')).values
+  assert.deepEqual(current[trash], {min: 4, minSource: 'server', max: 7, maxSource: 'organization',
+    value: 7, valueSource: 'organization'})
+  const listing = await call('GET', '/trash')
+  assert.ok(listing.items.some(item => item.id === folder.id))
+  assert.ok((await call('GET', '/retention')).noticeUntil)
+  const actor = (await readFile('/state/actor', 'utf8')).trim()
+  const response = await shell.request.get(admin + '/api/v1/admin/application-diagnosis/' + actor + '/' + plugin.pluginId,
+    {headers: {Origin: admin, 'X-FP-Organization': organization}})
+  assert.equal(response.status(), 200)
+  const {diagnosis} = await response.json()
+  assert.deepEqual(diagnosis.values, {...current,
+    [plugin.pluginId + '.member-quota']: {private: true, set: false},
+    [plugin.pluginId + '.external-folders']: {private: true, set: false}})
+  pass('the signed application required a live deletion review, preserved the folder and reported the applied settings')
+}
+
 const browser = await chromium.launch({args: ['--no-sandbox']})
 const failures = []
 try {
@@ -179,7 +231,6 @@ try {
     await shell.screenshot({path: '/evidence/install.png'})
   }
   pass(`one confirmation installed ${plugin.pluginId} ${plugin.version} for ${plugin.architecture}: fetched, verified, admitted, provisioned, enrolled and activated by the platform`)
-  await shellContext.close()
 
   const context = await browser.newContext({ignoreHTTPSErrors: true, viewport: {width: 1440, height: 900},
     reducedMotion: 'reduce', storageState: '/state/session.json'})
@@ -204,6 +255,9 @@ try {
   assert.equal(createHash('sha256').update(Buffer.from(chunk.data, 'base64')).digest('hex'), digest)
   pass('the Files route answered through the Gateway after Authorization allowed the member: a folder in its provisioned database and a 64 KiB file in object storage read back identically')
 
+  await exerciseSettings(shell, call)
+  await shellContext.close()
+
   const tab = await context.newPage()
   tab.setDefaultTimeout(30000)
   tab.on('pageerror', error => failures.push(error.message))
@@ -217,6 +271,10 @@ try {
     await tab.screenshot({path: '/evidence/application.png'})
   }
   pass('the signed Files module mounted in the workspace Shell and listed the folder from its route')
+  await tab.getByRole('button', {name: 'Review limits'}).click()
+  const settings = tab.getByRole('dialog', {name: 'Files settings'})
+  await settings.getByText('Server minimum 4. Organization maximum 7. Effective setting 7.', {exact: true}).waitFor()
+  pass('the member saw the signed administrator change and both limits from the workspace')
   await context.close()
   assert.deepEqual(failures, [], 'no page errors')
 } finally {

@@ -234,8 +234,14 @@ SQL
     # administrators race to extend the deadline before cleanup resumes.
     as_owner >/dev/null <<'SQL' &
 SET application_name='files-race-root';
+UPDATE node SET trashed_at=clock_timestamp()-interval '18 days' WHERE trash_root=id;
 BEGIN;
-SELECT id FROM node WHERE name='grace-second' AND trash_root=id FOR UPDATE;
+-- A single batch of three candidates in the worker's UUID order. The
+-- last becomes overdue even under the new rules and proves the worker
+-- reached the end of the batch after rechecking both earlier deadlines.
+SELECT id FROM node WHERE trash_root=id ORDER BY id FOR UPDATE;
+UPDATE node SET trashed_at=clock_timestamp()-interval '40 days'
+    WHERE id=(SELECT id FROM node WHERE trash_root=id ORDER BY id DESC LIMIT 1);
 DO $$
 DECLARE deadline timestamptz := clock_timestamp() + interval '120 seconds';
 BEGIN
@@ -263,8 +269,6 @@ UPDATE retention_protection SET until_at=now()-interval '1 minute';
 SQL
     run_phase managed_concurrent
     wait "$holding"
-    echo "UPDATE node SET trashed_at=clock_timestamp()-interval '40 days' WHERE name='race-control';" | as_owner
-    run_phase managed_after_race
     exit 0
 fi
 
