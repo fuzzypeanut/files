@@ -104,6 +104,11 @@ CREATE TEMP TABLE prior_quotas AS TABLE quota;
 SQL
         cat migrations/0008_retention_settings.sql
         cat <<'SQL'
+INSERT INTO retention_request VALUES ('one','153cf640-daf7-40d1-a7ce-419a42baf990',
+    'bc63fc22-7b6d-4b8a-bc75-5045fce93eaf','{}','{"revision":1}');
+SQL
+        cat migrations/0009_retention_receipts.sql
+        cat <<'SQL'
 DO $$
 BEGIN
     IF (SELECT count(*) FROM retention) <> 2 OR EXISTS (
@@ -111,7 +116,7 @@ BEGIN
     ) OR EXISTS (
         TABLE prior_choices EXCEPT SELECT organization,actor,trash_days,keep_revisions,revision_days FROM retention
     ) OR EXISTS (TABLE prior_quotas EXCEPT TABLE quota) OR EXISTS (TABLE quota EXCEPT TABLE prior_quotas)
-      OR EXISTS (SELECT FROM retention_request) THEN
+      OR (SELECT count(*) FROM retention_request WHERE response='{"revision":1}' AND created_at=now()) <> 1 THEN
         RAISE EXCEPTION 'retention upgrade changed choices, quotas or history';
     END IF;
 END $$;
@@ -163,6 +168,7 @@ SELECT (SELECT count(*) FROM retention_request WHERE organization='org-first' AN
 SQL
 )" = '4|5' ] || { echo 'FAIL retention replay, audit or rollback'; exit 1; }
 echo 'PASS four settings v1 changes and one Files form save produced five content-free audit records'
+echo "UPDATE retention_request SET created_at=now()-interval '8 days' WHERE organization='org-second';" | as_owner >/dev/null
 run_phase transfer
 # PRD 0047 R2: consolidation into complete objects.
 run_phase consolidation
@@ -186,6 +192,7 @@ run_phase retention
 as_owner <tests/retention-race.sql >/dev/null
 echo "UPDATE node SET trashed_at = trashed_at - interval '2 days' WHERE trashed_at IS NOT NULL;" | as_owner >/dev/null
 run_phase retention_applied
+run_phase expired_receipt
 # Expiry of the control file above proves the worker made progress after the lock.
 as_owner <<'SQL'
 DO $$

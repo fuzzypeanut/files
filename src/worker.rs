@@ -30,6 +30,11 @@ async fn run(app: &App, sweep: bool) -> anyhow::Result<()> {
     // Copies interrupted before their metadata was committed.
     sqlx::query("UPDATE blob b SET state='deleting' WHERE state='uploading' AND created_at < clock_timestamp() - interval '1 day'
         AND NOT EXISTS (SELECT FROM upload u WHERE u.blob=b.id)").execute(&app.db).await?;
+    // Keep a week of retry receipts. The monotonic revision still prevents
+    // an expired retry from applying a second time. Leave audit untouched.
+    sqlx::query("DELETE FROM retention_request WHERE ctid IN (
+        SELECT ctid FROM retention_request WHERE created_at < now() - interval '7 days'
+        ORDER BY created_at LIMIT 1000 FOR UPDATE SKIP LOCKED)").execute(&app.db).await?;
     crate::nodes::apply_retention(app).await.map_err(|fault| anyhow::anyhow!(fault.1))?;
     // Content of an external destination the operator withdrew (PRD 0048) waits until it is approved again.
     let doomed: Vec<(Uuid, String, i32, bool, Option<String>, Option<String>)> = sqlx::query_as("SELECT id, organization, chunks,
