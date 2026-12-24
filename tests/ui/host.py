@@ -22,7 +22,7 @@ SHELL_CSP = "default-src 'self'; media-src 'self' blob:; object-src 'none'; base
 DIST = Path("/dist")
 DESIGN = Path("/design-system/src")
 HERE = Path(__file__).parent
-BINDINGS = {}
+PROVIDERS = []
 # Test-only: which synthetic member the fixture signs requests for.
 ACTING = {"actor": None}
 
@@ -124,7 +124,7 @@ class Host(http.server.BaseHTTPRequestHandler):
                  "/tokens.css": ((DESIGN / "tokens.css").read_bytes(), "text/css; charset=utf-8"),
                  "/workspace.css": ((DESIGN / "workspace.css").read_bytes(), "text/css; charset=utf-8"),
                  "/public.css": ((DESIGN / "public.css").read_bytes(), "text/css; charset=utf-8"),
-                 "/bindings.json": (json.dumps(BINDINGS).encode(), "application/json")}
+                 "/providers.json": (json.dumps(PROVIDERS).encode(), "application/json")}
         path = self.path.split("?")[0]
         if path in files:
             self.reply(200, *files[path])
@@ -188,10 +188,9 @@ class Host(http.server.BaseHTTPRequestHandler):
             self.reply(204, b"", "text/plain")
         elif self.path.startswith(OFFICE + "/") or self.path.startswith(UNAVAILABLE + "/"):
             self.office()
-        elif self.path == "/fixture/bindings":
+        elif self.path == "/fixture/providers":
             length = int(self.headers.get("Content-Length") or 0)
-            BINDINGS.clear()
-            BINDINGS.update(json.loads(self.rfile.read(length) or b"{}"))
+            PROVIDERS[:] = json.loads(self.rfile.read(length) or b"[]")
             self.reply(204, b"", "text/plain")
         else:
             self.proxy()

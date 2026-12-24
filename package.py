@@ -11,7 +11,7 @@ import subprocess
 import sys
 
 root, image, frontend, original_trust, *releases = sys.argv[1:]
-version = releases[0] if releases else "1.0.0-dev.10"
+version = releases[0] if releases else "1.0.0-dev.16"
 root = Path(root)
 operator = root / "operator"
 private = Path(os.environ.get("FP_PUBLISHER_KEY", root / "ca" / "publisher.key"))
@@ -50,7 +50,7 @@ health = dict(path="/health", timeoutSeconds=2, periodSeconds=10)
 api = (here / "files.openapi.json").read_bytes()
 admin = (here / "files-admin.openapi.json").read_bytes()
 resources = (here / "files-resources.openapi.json").read_bytes()
-office = (here / "office-resources.openapi.json").read_bytes()
+editors = (here / "office-editors.schema.json").read_bytes()
 manifest = {
     "schemaVersion": "1.0.0",
     "id": plugin,
@@ -73,17 +73,14 @@ manifest = {
         {"id": plugin + ".revision-days", "title": "Days to keep older versions", "type": "number", "levels": ["personal"],
          "description": "Remove older versions after 1 to 3650 days. Clear for no age limit. The latest version is always kept."},
     ],
-    # prds/files-capabilities.md: Files provides its resources; each Office application provides its own identifier
-    # implementing the common Office interface (the Registry binds one provider per identifier). All are optional.
+    # Editors require Files. Their contributions to the signed point below add no reverse dependency.
     # PRD 0048: Files serves WebDAV for connected devices; the Gateway resolves it as the `webdav` DAV capability
     # (contracts/capabilities/dav-v1.md) on the workspace route.
     "capabilities": {"provided": [{"id": plugin + ".resources", "version": "1.0.0", "route": "workspace",
                                    "contract": {"path": "/files-resources.openapi.json", "digest": stage(resources)}},
                                   {"id": plugin + ".webdav", "version": "1.0.0", "route": "workspace",
                                    "contract": {"path": "/files.openapi.json", "digest": stage(api)}}],
-                     "consumed": [{"id": f"org.fuzzypeanut.{app}.resources", "range": ">=1.0.0 <2.0.0", "optional": True,
-                                   "contract": {"path": "/office-resources.openapi.json", "digest": stage(office)}}
-                                  for app in ("documents", "spreadsheets", "presentations")]},
+                     "consumed": []},
     # PRD 0047: storage administration is a separate, optional permission on its own route. Installation admits it
     # only to the group the administrator names for it, never with the members' workspace access.
     "permissions": {"definitions": [{"id": action, "description": "Store and organize your own files in this organization"},
@@ -103,6 +100,8 @@ manifest = {
                                   {"id": "administration", "prefix": "/api/v1/plugins/" + plugin + "/admin", "service": "api",
                                    "methods": ["GET", "POST", "PUT", "DELETE"], "permission": administer,
                                    "contract": {"path": "/files-admin.openapi.json", "digest": stage(admin)}}],
+                      "extensionPoints": [{"id": plugin + ".office-editors", "version": "1.0.0",
+                                           "contract": {"path": "/office-editors.schema.json", "digest": stage(editors)}}],
                       "resourceTypes": []},
     "events": {"published": [], "subscribed": []},
     "upgrade": {"from": ">=1.0.0-dev.1 <2.0.0", "strategy": "compatible"},
