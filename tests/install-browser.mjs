@@ -131,6 +131,7 @@ try {
       assert.equal(retried, false, 'uninstall still unconfirmed after replay')
       retried = true
       assert.deepEqual(await confirmUninstall(), original, 'uninstall retry changed the key or generation')
+      console.log('NOTE Replayed the original uninstall request after an unconfirmed response.')
       continue
     }
     const check = uninstalled.getByRole('button', {name: `Check uninstall for ${plugin.pluginId}`, exact: true})
