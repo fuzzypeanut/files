@@ -303,6 +303,17 @@ def managed_range_expired():
     assert api("GET", "/usage", who=other)["quota"] == QUOTA//2
     print("PASS a confirmed quota cap takes effect without data loss and relaxing it restores both defaults and overrides")
 
+def managed_pending():
+    # Each read has passed its initial authorization and is waiting in
+    # PostgreSQL when the fixture withdraws both settings permissions.
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(3) as pool:
+        pending = [pool.submit(get, path, expected=403, headers=headers)
+                   for path, headers in ((server, {}), (org, {}), (org, include))]
+        for result in pending:
+            result.result()
+    print("PASS withdrawing access during a read withholds server, ordinary organization and inherited snapshots")
+
 def managed_revoked():
     state = json.loads((root / "impact.json").read_text())
     for path in (server, org):
@@ -340,4 +351,4 @@ def managed_upgrade():
     print("PASS an existing member with seven-day deadlines inherited both 60-day minima")
 
 phases = {fn.__name__: fn for fn in (managed_upgrade, managed_ui, managed_limits, managed_read, managed_impact, managed_protected, managed_expired,
-                                          managed_choices, managed_range, managed_range_expired, managed_revoked)}
+                                          managed_choices, managed_range, managed_range_expired, managed_pending, managed_revoked)}

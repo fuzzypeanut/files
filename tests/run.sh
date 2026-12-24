@@ -261,7 +261,35 @@ SQL
     run_phase managed_range
     echo "UPDATE node SET trashed_at=trashed_at-interval '2 days' WHERE trash_root=id;" | as_owner >/dev/null
     run_phase managed_range_expired
+    # Block the snapshot query but leave Authorization and its policy live.
+    # Release the lock only after the grants change, even on a slow runner.
+    {
+        echo 'BEGIN; LOCK TABLE retention_policy IN ACCESS EXCLUSIVE MODE;'
+        for _ in {1..900}; do
+            if [[ -e "$root/withdrawn" ]]; then break; fi
+            sleep 0.1
+        done
+        echo 'ROLLBACK;'
+    } | as_owner >/dev/null &
+    holding=$!
+    wait_for_reads() {
+        for _ in {1..90}; do
+            observed=$(echo "SELECT count(*) FROM pg_locks WHERE relation='retention_policy'::regclass
+                AND mode='$1' AND granted=$2;" | as_owner)
+            if (( observed >= $3 )); then return 0; fi
+            sleep 0.2
+        done
+        echo "FAIL waiting for $3 $1 locks" >&2
+        return 1
+    }
+    wait_for_reads AccessExclusiveLock true 1
+    run_phase managed_pending &
+    reading=$!
+    wait_for_reads AccessShareLock false 3
     run_authority install-policy files-test org-first 2 /fixture/policy-org-first
+    touch "$root/withdrawn"
+    wait "$holding"
+    wait "$reading"
     run_phase managed_revoked
     # Only the four allowed responses were disclosed, two to the operator
     # for a member with a quota override, one to a diagnosis-only actor and
