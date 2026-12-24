@@ -96,6 +96,7 @@ if [[ "$suites" == all || "$suites" == service ]]; then
 
     step "Service suite against Authorization and the PostgreSQL deployment at $commit"
     bash tests/run.sh
+    FP_TEST_SUITE=administration bash tests/run.sh
     FP_TEST_SUITE=policy bash tests/run.sh
 
     step "Mixed-version cleanup with the previous Files worker"
