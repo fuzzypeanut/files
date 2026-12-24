@@ -16,7 +16,7 @@ builds the platform's Authorization, and runs:
 - `browser`: the built module in Chromium (the Shell's browser fixture) under the Shell's CSP against the
   real service (`FP_TEST_SUITE=ui tests/run.sh`).
 
-CI runs both on every pull request and push on AMD64 and ARM64. `bash tests/compat.sh latest` does the same
+CI runs both on every pull request and push on AMD64. `bash tests/compat.sh latest` does the same
 against the newest platform (its latest release tag, or `main` until the platform publishes releases); CI runs
 it weekly so a platform change that breaks Files is reported before a release depends on it.
 

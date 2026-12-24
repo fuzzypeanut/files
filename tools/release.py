@@ -4,13 +4,13 @@ manifest with its own package.py, which the platform's installer runs too, so th
 that package.
 
 Run through tools/release.sh, in the pinned Python container. The formats are the platform's:
-PRD 0040 (a two-platform OCI index with BuildKit SBOM and provenance attestations, notice and Trivy referrers)
+PRD 0040 (an OCI index with BuildKit SBOM and provenance attestations, notice and Trivy referrers)
 and the source index v1 of PRD 0031 (contracts/sources/v1.md), signed like plugin manifests.
 
-  merge AMD64_ARCHIVE ARM64_ARCHIVE LAYOUT TAG
-      Combine the two single-platform OCI archives of `release.sh image` into one OCI image layout whose index lists
-      both platforms with their SBOM and provenance attestations, tagged TAG. Prints the index digest.
-  referrers [--missing] DISCOVERED
+  [--amd64-only] merge AMD64_ARCHIVE [ARM64_ARCHIVE] LAYOUT TAG
+      Combine the selected single-platform OCI archives of `release.sh image` into one OCI image layout whose index lists
+      each platform with its SBOM and provenance attestations, tagged TAG. Prints the index digest.
+  [--amd64-only] referrers [--missing] DISCOVERED
       Check `oras discover --format json` output: per platform, one notice bundle and one Trivy report. With
       --missing, print each one that is absent as "ARTIFACT_TYPE ARCH" instead.
   package --manifest FILE --blobs DIR --out DIR
@@ -157,7 +157,9 @@ def merge(args):
     layout = Path(args.layout)
     (layout / "blobs" / "sha256").mkdir(parents=True)
     children = []
-    for arch, archive in zip(ARCHITECTURES, (args.amd64, args.arm64)):
+    if len(args.archives) != len(args.architectures):
+        fail("expected one archive per selected architecture")
+    for arch, archive in zip(args.architectures, args.archives, strict=True):
         children += platform_children(layout, archive, arch)
     content = json.dumps({"schemaVersion": 2, "mediaType": INDEX, "manifests": children,
                           "annotations": {"org.opencontainers.image.version": args.tag}},
@@ -175,7 +177,7 @@ def merge(args):
 def referrers(args):
     found = json.loads(Path(args.discovered).read_text()).get("referrers") or []
     seen = sorted((r.get("artifactType"), r.get("annotations", {}).get(PLATFORM)) for r in found)
-    expected = sorted((kind, f"linux/{arch}") for kind in (NOTICES_TYPE, TRIVY_TYPE) for arch in ARCHITECTURES)
+    expected = sorted((kind, f"linux/{arch}") for kind in (NOTICES_TYPE, TRIVY_TYPE) for arch in args.architectures)
     if args.missing:
         for kind, platform in expected:
             if (kind, platform) not in seen:
@@ -374,6 +376,8 @@ def source(args):
     children = json.loads(blob(layout, top))["manifests"]
     platforms = {child["platform"]["architecture"]: child["digest"] for child in children
                  if child.get("platform", {}).get("os") == "linux"}
+    if set(platforms) != set(args.architectures):
+        fail("image index platforms do not match the requested release")
     entry = {"version": manifest["version"], "manifest": store(site, manifest_bytes), "revoked": False,
              "images": [{"service": service["id"], "repository": service["image"]["repository"],
                          "index": {"digest": top["digest"], "size": top["size"]}, "platforms": platforms}],
@@ -439,9 +443,12 @@ def fetch(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--amd64-only", dest="architectures", action="store_const", const=("amd64",),
+                        default=ARCHITECTURES, help="require exactly the AMD64 archive and its evidence")
     commands = parser.add_subparsers(dest="command", required=True)
     command = commands.add_parser("merge")
-    for name in ("amd64", "arm64", "layout", "tag"):
+    command.add_argument("archives", nargs="+")
+    for name in ("layout", "tag"):
         command.add_argument(name)
     command = commands.add_parser("referrers")
     command.add_argument("--missing", action="store_true", help="print the missing referrers instead of checking")

@@ -1,6 +1,6 @@
 # Platform compatibility (compat/README.md): Files' unit tests, signed manifest, service suite and browser
 # suite against Authorization, the PostgreSQL deployment, the SDK, the design system and the Shell's browser
-# fixture of the platform pinned in compat/suite.json, on every change on AMD64 and ARM64, and weekly (or on
+# fixture of the platform pinned in compat/suite.json, on every change on AMD64, and weekly (or on
 # demand) against the latest platform.
 name: Compatibility
 on:
@@ -19,7 +19,7 @@ jobs:
       fail-fast: false
       matrix:
         suite: [service, browser]
-        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+        runner: [ubuntu-24.04]  # fuzzypeanut/fuzzypeanut#246, until stable 1.0
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     steps:
