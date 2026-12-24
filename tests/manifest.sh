@@ -54,6 +54,7 @@ for field in declared:
             assert field["type"] == "number" and field["perResource"] == "org.fuzzypeanut.files.member"
         else:
             assert field["type"] == "list" and field["referenceType"] == "org.fuzzypeanut.files.external-folder"
+            assert "organization" in field["title"].lower()
         continue
     if field["id"].endswith(".storage-used"):
         assert field["levels"] == ["personal"] and field["type"] == "number" and field["readOnly"] is True
