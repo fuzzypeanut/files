@@ -4,7 +4,7 @@ Status: **In progress.** Applies [server, organization and personal settings (00
 
 ## Current state
 
-Files is the closest to the new model. It has a separately permissioned administration screen for quotas and external folders ([0047](../Done/0047-files-storage-and-administration.md), [0048](../Done/0048-files-interoperability.md)) and a personal screen for retention. The gap is between them: an administrator can't set a retention default or limit, and the screens don't say which level a value comes from.
+The integration branch connects server and organization limits to personal choices, quota writes and cleanup. The signed Registry installation still needs a disposable CI runner.
 
 ## Settings
 
@@ -92,3 +92,26 @@ FP_TEST_SUITE=ui bash tests/run.sh
 
 The manifest check uses a temporary publisher key and a fixture image digest.
 Full installation through the Registry still requires the disposable CI runner.
+
+## Integrated service verification
+
+On 2026-12-26 the integrated browser and manifest checks above were supplemented
+by four runs against PostgreSQL and the pinned Authorization service.
+
+| Criteria | Evidence |
+| --- | --- |
+| F-1 | The administration fixture checks existing permission grants, scope and withdrawal. The policy fixture checks authorization and replay. |
+| F-2 | Policy and API tests exercise retention bounds, effective cleanup and stale candidates. The race fixture checks when the worker observes the winning revision. |
+| F-3 | Policy tests cover confirmation, member notifications and the seven-day delay. The race fixture checks independent deadlines after successive tightenings. |
+| F-4 | Chromium checks both limit sources, personal resets and quota attribution. |
+| F-5 | Policy checks inspect the diagnosis response and verify refusal after grant withdrawal. |
+| F-6 | The migration fixture stages existing retention and quota data before applying settings migrations. Policy tests exercise the operator command under a new cap. |
+
+With the backend and Authorization fixture images and pinned platform above,
+the following suites passed 4, 5, 23 and 73 checks respectively.
+
+```bash
+for suite in administration policy-races policy api; do
+  FP_TEST_SUITE="$suite" bash tests/run.sh || exit 1
+done
+```
