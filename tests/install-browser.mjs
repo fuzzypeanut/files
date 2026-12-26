@@ -281,7 +281,7 @@ try {
   pass('the signed Files module mounted in the workspace Shell and listed the folder from its route')
   await tab.getByRole('button', {name: 'Review limits'}).click()
   const settings = tab.getByRole('dialog', {name: 'Files settings'})
-  await settings.getByText('Server minimum 4. Organization maximum 7. Effective setting 7.', {exact: true}).waitFor()
+  await settings.getByText('Server minimum 4. Organization maximum 7. Effective setting 7 (your organization).', {exact: true}).waitFor()
   pass('the member saw the signed administrator change and both limits from the workspace')
   await context.close()
   assert.deepEqual(failures, [], 'no page errors')

@@ -8,6 +8,8 @@
   let element: HTMLDialogElement | undefined = $state()
   let trashDays = $state(30)
   let keepRevisions = $state(25)
+  let resetTrash = $state(false)
+  let resetCount = $state(false)
   let limitAge = $state(false)
   let revisionDays = $state(365)
   let working = $state(false)
@@ -20,7 +22,7 @@
   let saved = $state<Snapshot>()
   let pending = $state<Write>()
   let summary = $state<RetentionSummary>()
-  let applied = $state<Record<string, {value: number; min: number | null; max: number | null} | null>>({})
+  let applied = $state<Record<string, {value: number; valueSource: 'server' | 'organization' | 'personal' | null; min: number | null; max: number | null} | null>>({})
 
   function inputBounds(key: string, draft: number, fallback: number | undefined, maximum: number) {
     // A retained choice may lie outside today's range. It isn't submitted
@@ -47,9 +49,18 @@
       .filter(Boolean).join(', ')
   }
 
+  function defaultValue(key: string, fallback: number) {
+    const range = applied[key]
+    return Math.min(range?.max ?? Infinity, Math.max(range?.min ?? 1, fallback))
+  }
+
   function limits(key: string) {
-    const current = applied[key]?.value ?? 'no age limit'
-    return `Server ${bounds(summary?.server[key])}. Organization ${bounds(summary?.organization[key])}. Effective setting ${current}.`
+    if (!summary) return ''
+    const effective = applied[key]
+    const source = effective?.valueSource
+    const from = source === 'personal' ? 'your choice' : source ? 'your ' + source : 'Files default'
+    const current = effective?.value ?? 'no age limit'
+    return `Server ${bounds(summary?.server[key])}. Organization ${bounds(summary?.organization[key])}. Effective setting ${current} (${from}).`
   }
   let stale = $state(false)
   let error = $state('')
@@ -69,6 +80,7 @@
       keepRevisions = current.values[count] ?? 25
       limitAge = current.values[age] !== undefined
       revisionDays = current.values[age] ?? 365
+      resetTrash = resetCount = false
       saved = current
       stale = false
       pending = undefined
@@ -82,8 +94,10 @@
     if (!pending) {
       // A displayed default is not an explicit choice. Leave untouched settings alone.
       const values: Write['values'] = {}
-      if (trashDays !== (saved.values[trash] ?? 30)) values[trash] = trashDays
-      if (keepRevisions !== (saved.values[count] ?? 25)) values[count] = keepRevisions
+      if (resetTrash) values[trash] = null
+      else if (trashDays !== (saved.values[trash] ?? 30)) values[trash] = trashDays
+      if (resetCount) values[count] = null
+      else if (keepRevisions !== (saved.values[count] ?? 25)) values[count] = keepRevisions
       const days = limitAge ? revisionDays : null
       if (days !== (saved.values[age] ?? null)) values[age] = days
       if (!Object.keys(values).length) {
@@ -128,12 +142,18 @@
       <p>{#if usage}{size(usage.used)} of {/if}{size(summary.quota)} storage, set by your {summary.quotaSource}.</p>
     {/if}
     <label class="files-field">Delete items in the trash after (days)
-      <input type="number" {...inputBounds(trash, trashDays, 30, 365)} required aria-describedby="{id}-trash" bind:value={trashDays}/>
+      <input type="number" disabled={resetTrash} {...inputBounds(trash, trashDays, 30, 365)} required aria-describedby="{id}-trash" bind:value={trashDays}/>
     </label>
+    {#if saved?.values[trash] !== undefined}
+      <label class="files-check"><input type="checkbox" bind:checked={resetTrash} aria-describedby="{id}-trash"/> Use the default trash period ({defaultValue(trash, 30)} days)</label>
+    {/if}
     <p id="{id}-trash" class="files-share-hint">{limits(trash)}</p>
     <label class="files-field">Versions to keep for each file
-      <input type="number" {...inputBounds(count, keepRevisions, 25, 100)} required aria-describedby="{id}-count" bind:value={keepRevisions}/>
+      <input type="number" disabled={resetCount} {...inputBounds(count, keepRevisions, 25, 100)} required aria-describedby="{id}-count" bind:value={keepRevisions}/>
     </label>
+    {#if saved?.values[count] !== undefined}
+      <label class="files-check"><input type="checkbox" bind:checked={resetCount} aria-describedby="{id}-count"/> Use the default version count ({defaultValue(count, 25)})</label>
+    {/if}
     <p id="{id}-count" class="files-share-hint">{limits(count)}</p>
     <label class="files-check"><input type="checkbox" aria-describedby="{id}-age" bind:checked={limitAge}/> Also delete older versions after a number of days</label>
     {#if limitAge}

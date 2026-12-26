@@ -1,6 +1,6 @@
 # PRD 0068 — Files: settings levels
 
-Status: **Not started; proposed 2026-12-22.** Applies [server, organization and personal settings (0066)](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/prds/Todo/0066-settings-levels.md) to Files. The [Files PRD](../Done/0013-files-native.md) holds the shared context.
+Status: **In progress.** Applies [server, organization and personal settings (0066)](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/prds/Todo/0066-settings-levels.md) to Files. The [Files PRD](../Done/0013-files-native.md) holds the shared context.
 
 ## Current state
 
@@ -34,3 +34,14 @@ The storage service, its own default quota and approved external destinations st
 
 - Legal holds.
 - Changing who a file is shared with, which is a permission and not a setting.
+
+## Personal choices and effective values
+
+| Criterion | Expected result | Verification |
+| --- | --- | --- |
+| F-4 and 0066 S-7 | Each effective retention value names its source, including a Files default and an administrator cap. A member can remove a saved choice while keeping other choices. | Chromium in tests/ui/browser.mjs and the signed organization cap in tests/install-browser.mjs |
+| F-6 | Removing a version count sends only its null value. The persisted trash choice and its revision history survive. | tests/files.py checks the personal snapshot after the browser run |
+
+On 2026-12-26, `docker build -f Web.Dockerfile -t fp-files-0068-retention-source-web .`
+and `bash tests/compat.sh pinned browser` passed against platform `e167faf454cb7cd067da053d0a1af03f1e8eecba`.
+The signed installer assertion still needs the release workflow.
