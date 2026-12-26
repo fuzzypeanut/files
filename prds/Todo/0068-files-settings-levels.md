@@ -69,3 +69,26 @@ verified a stored 4 GiB plus one byte under a 2 GiB cap.
 On 2026-12-26, `docker build -f Web.Dockerfile -t fp-files-0068-retention-source-web .`
 and `bash tests/compat.sh pinned browser` passed against platform `e167faf454cb7cd067da053d0a1af03f1e8eecba`.
 The signed installer assertion still needs the release workflow.
+
+## Integration of personal and administrator choices
+
+| Criterion | Expected result | Verification |
+| --- | --- | --- |
+| F-4 | Saving exactly the inherited bound is a personal choice. Clearing that choice restores the source, even if the numeric value stays the same. | Both Chromium fixtures save seven days at a range endpoint and clear the choice. The installation test checks the organization maximum and the Gateway's effective response. |
+| F-4, F-6 | A committed reset followed by an unsuccessful read cannot restore the old choice during an unrelated edit. | Chromium interrupts the personal snapshot read, verifies editing is disabled, reloads and checks the persisted empty snapshot. |
+
+On 2026-12-26, the integrated module passed all six signed manifest checks
+and all 41 browser suite checks. The backend matches `371643a`. The test
+platform and its Authorization and browser images use the pinned
+`e167faf454cb7cd067da053d0a1af03f1e8eecba` checkout. With that checkout in
+`FP_PLATFORM_DIR`, the combined module extracted to `FP_TEST_DIST`, and the
+three fixture image variables from `tests/compat.sh`, the checks were
+
+```bash
+docker build -f Web.Dockerfile -t fp-files-0068-combined-web .
+bash tests/manifest.sh
+FP_TEST_SUITE=ui bash tests/run.sh
+```
+
+The manifest check uses a temporary publisher key and a fixture image digest.
+Full installation through the Registry still requires the disposable CI runner.

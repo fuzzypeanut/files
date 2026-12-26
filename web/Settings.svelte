@@ -108,9 +108,13 @@
     }
     working = true
     try {
-      saved = await api.send<Snapshot>('PUT', path, pending)
+      await api.send<Snapshot>('PUT', path, pending)
       pending = undefined
+      // Only replace the draft and its baseline together. If the read fails
+      // after a committed reset, editing the old draft could undo that reset.
+      stale = true
       await reload()
+      if (stale) error = 'Settings saved. Reload settings to see the updated values.'
       if (!error) notice = 'Settings saved.'
     } catch (e) {
       const {status, code} = failure(e)

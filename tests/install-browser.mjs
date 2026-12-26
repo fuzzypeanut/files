@@ -282,7 +282,23 @@ try {
   await tab.getByRole('button', {name: 'Review limits'}).click()
   const settings = tab.getByRole('dialog', {name: 'Files settings'})
   await settings.getByText('Server minimum 4. Organization maximum 7. Effective setting 7 (your organization).', {exact: true}).waitFor()
-  pass('the member saw the signed administrator change and both limits from the workspace')
+  // At the upper bound the number stays 7. Only the source reveals whether
+  // the member chose that value or follows the administrator's maximum.
+  const trash = plugin.pluginId + '.trash-days'
+  const save = settings.getByRole('button', {name: 'Save settings', exact: true})
+  await settings.getByLabel('Delete items in the trash after (days)').fill('7')
+  await save.click()
+  await settings.getByText('Effective setting 7 (your choice).').waitFor()
+  assert.equal((await call('GET', '/settings/personal')).values[trash], 7)
+  assert.equal((await call('GET', '/settings/effective')).values[trash].valueSource, 'personal')
+  await settings.getByRole('checkbox', {name: 'Use the default trash period (7 days)'}).check()
+  await save.click()
+  await settings.getByText('Effective setting 7 (your organization).').waitFor()
+  assert.equal(Object.hasOwn((await call('GET', '/settings/personal')).values, trash), false)
+  const inherited = (await call('GET', '/settings/effective')).values[trash]
+  assert.equal(inherited.value, 7)
+  assert.equal(inherited.valueSource, 'organization')
+  pass('the signed workspace distinguished a personal choice from the same organization maximum after reset')
   await context.close()
   assert.deepEqual(failures, [], 'no page errors')
 } finally {
