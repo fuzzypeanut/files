@@ -1,6 +1,6 @@
 # PRD 0068 — Files: settings levels
 
-Status: **Not started; proposed 2026-12-22.** Applies [server, organization and personal settings (0066)](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/prds/Todo/0066-settings-levels.md) to Files. The [Files PRD](../Done/0013-files-native.md) holds the shared context.
+Status: **In progress.** Applies [server, organization and personal settings (0066)](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/prds/Todo/0066-settings-levels.md) to Files. The [Files PRD](../Done/0013-files-native.md) holds the shared context.
 
 ## Current state
 
@@ -18,6 +18,20 @@ Files is the closest to the new model. It has a separately permissioned administ
 | External storage folders | Organization | |
 
 The storage service, its own default quota and approved external destinations stay in the operator's configuration. The server quota starts from that default and can't exceed it. A member's own quota can't exceed the server's limit.
+
+## Operator quota writes
+
+| Criterion | Expected result | Verification |
+| --- | --- | --- |
+| F-1 and F-6 | Once a server maximum is active, the quota command refuses a larger override and preserves the existing value. A value at the cap and a return to the default both succeed. | Policy suite in tests/run.sh with the real Files command and PostgreSQL |
+
+On 2026-12-26, `docker build -t fp-files-0068-operator-quota .` passed all 12 Rust tests.
+With the platform checkout and Authorization image from `e167faf454cb7cd067da053d0a1af03f1e8eecba`,
+the following command passed 23 policy checks.
+
+```bash
+FP_TEST_SUITE=policy FP_PLATFORM_DIR="$root" FP_TEST_FILES_IMAGE=fp-files-0068-operator-quota FP_TEST_AUTHORIZATION_IMAGE=fp-files-0068-operator-auth bash tests/run.sh
+```
 
 ## Requirements
 

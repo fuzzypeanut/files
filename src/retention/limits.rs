@@ -160,18 +160,22 @@ impl Inherited {
             Some(bytes) if bytes == quota => Level::Organization,
             Some(_) => Level::Server,
             None if self.organization.values.contains_key(DEFAULT_QUOTA)
-                && self.server.values.get(DEFAULT_QUOTA).and_then(|v| v.max).is_none_or(|cap| quota < cap)
+                && self.server_quota_limit().is_none_or(|cap| quota < cap)
                 && quota < default => Level::Organization,
             None => Level::Server,
         };
         Ok((quota, source))
     }
 
+    pub fn server_quota_limit(&self) -> Option<i64> {
+        self.server.values.get(DEFAULT_QUOTA).and_then(|v| v.max)
+    }
+
     pub fn quota(&self, default: i64, member: Option<i64>) -> Result<i64, Fault> {
         // A member override replaces the organization default, never a server cap.
         // Keep preexisting overrides until a limit is actually configured.
         if let Some(member) = member {
-            let cap = self.server.values.get(DEFAULT_QUOTA).and_then(|v| v.max);
+            let cap = self.server_quota_limit();
             return Ok(cap.map_or(member, |cap| member.min(cap).min(default)))
         }
         if self.server.values.get(DEFAULT_QUOTA).is_none() && self.organization.values.get(DEFAULT_QUOTA).is_none() {
