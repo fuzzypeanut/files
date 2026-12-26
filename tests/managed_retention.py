@@ -491,7 +491,9 @@ def managed_ui():
     # Real administrative saves, then return to the original permissions and
     # empty library before beginning the workspace verification.
     item = discarded("browser setup", alice)
-    values = {trash: dict(min=4, max=80), count: dict(max=20)}
+    # An existing non-rounded member quota must survive a temporary server cap.
+    api("PUT", "/admin/quota", dict(member=carol, bytes=2 * QUOTA + 1), admin=True)
+    values = {trash: dict(min=4, max=80), count: dict(max=20), quota: dict(max=QUOTA)}
     prompt = put(server, change(0, values), expected=409)
     assert prompt["members"] == 1 and prompt["graceDays"] == 7
     assert put(server, change(0, values, confirmation=prompt["confirmation"]))["revision"] == 1

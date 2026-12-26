@@ -1,6 +1,6 @@
 # PRD 0068 — Files: settings levels
 
-Status: **Not started; proposed 2026-12-22.** Applies [server, organization and personal settings (0066)](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/prds/Todo/0066-settings-levels.md) to Files. The [Files PRD](../Done/0013-files-native.md) holds the shared context.
+Status: **In progress.** Applies [server, organization and personal settings (0066)](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/prds/Todo/0066-settings-levels.md) to Files. The [Files PRD](../Done/0013-files-native.md) holds the shared context.
 
 ## Current state
 
@@ -29,6 +29,16 @@ The storage service, its own default quota and approved external destinations st
 | F-4 | Members see the server's and organization's limits beside their own retention choices, and which level set their quota. | Browser |
 | F-5 | Diagnosis shows a member's quota, usage and retention with the level of each. It shows no file or folder names. | Service, including the raw response |
 | F-6 | Existing personal retention values and member quotas are unchanged, and no limit applies until an administrator sets one. | Migration test |
+
+## Stored member quota under a server cap
+
+| Criterion | Expected result | Verification |
+| --- | --- | --- |
+| F-4, F-6 and 0066 S-7 | An administrator sees the stored member quota and the smaller server limit separately. Saving an unchanged value cannot replace the original quota. | The managed UI fixture stores an override before applying a cap. Chromium checks both amounts, and the final service read verifies the original override. |
+
+On 2026-12-26, `bash tests/compat.sh pinned browser` passed against platform
+`e167faf454cb7cd067da053d0a1af03f1e8eecba`. Chromium and the final service read
+verified a stored 4 GiB plus one byte under a 2 GiB cap.
 
 ## Out of scope
 
