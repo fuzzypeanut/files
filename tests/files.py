@@ -1082,6 +1082,8 @@ def capabilities_withdrawn():
     print("PASS leaving the group or withdrawing an individual share removes the entries from resolve, browse, search and content reads on the next request")
 
 def ui_verify():
+    capped = api("GET", "/admin/quotas", params=dict(member=carol), admin=True)["items"][0]
+    assert (capped["quota"], capped["override"]) == (QUOTA, 2 * QUOTA + 1)
     root_items = children()[0]
     assert {i["name"] for i in root_items} == {"Projects"}, root_items
     projects = children(root_items[0]["id"])[0]

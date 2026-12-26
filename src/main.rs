@@ -378,8 +378,19 @@ async fn quota_command(args: Vec<String>) -> Result<()> {
         ["set", organization, member, bytes] => {
             let bytes: i64 = bytes.parse()?;
             ensure!(bytes > 0, "quota must be positive");
+            // Serialize with server policy changes just as the administration route does.
+            // The CLI has database access only. The configured server maximum has
+            // already been checked against the storage profile when it was saved.
+            let mut tx = db.begin().await?;
+            retention::limits::share(&mut tx).await.map_err(|fault| anyhow::anyhow!("{}", fault.2))?;
+            let limits = retention::limits::load(&mut tx, organization).await
+                .map_err(|fault| anyhow::anyhow!("{}", fault.2))?;
+            if let Some(cap) = limits.server_quota_limit() {
+                ensure!(bytes <= cap, "quota exceeds the server maximum of {cap} bytes");
+            }
             sqlx::query("INSERT INTO quota (organization,owner,bytes) VALUES ($1,$2,$3) ON CONFLICT (organization,owner) DO UPDATE SET bytes=excluded.bytes")
-                .bind(organization).bind(Uuid::parse_str(member)?).bind(bytes).execute(&db).await?;
+                .bind(organization).bind(Uuid::parse_str(member)?).bind(bytes).execute(&mut *tx).await?;
+            tx.commit().await?;
             println!("{}", json!({"organization": organization, "member": member, "bytes": bytes}));
         }
         _ => anyhow::bail!("usage: quota show ORG | quota set ORG MEMBER BYTES|default"),

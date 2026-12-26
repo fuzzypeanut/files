@@ -72,6 +72,10 @@ docker run --rm --network <database network> -v <operator dir>:/bootstrap:ro -e 
 docker run … quota show <organization>
 ```
 
+A member override can exceed the organization default. When the server sets a maximum,
+both the command and the administration page reject larger overrides. Existing overrides
+remain stored and apply again when the server relaxes its maximum.
+
 ## Storage administration (PRD 0047)
 
 Open **Files → Storage administration** to manage individual quotas and external folders. Both appear in the organization's settings, or under Server settings for a single workspace. The editor retains its own access check. A settings grant alone cannot open storage records. Diagnosis shows the effective quota and whether a member has an override, even if a server cap applies. It shows only whether the organization has any external folders.

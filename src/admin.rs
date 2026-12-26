@@ -60,8 +60,7 @@ pub async fn set_quota(State(app): State<Arc<App>>, headers: HeaderMap, bytes: B
     let mut tx = app.db.begin().await?;
     crate::retention::limits::share(&mut tx).await?;
     let limits = crate::retention::limits::load(&mut tx, &who.organization).await?;
-    if change.bytes.is_some_and(|bytes| limits.server.values.get(crate::retention::limits::DEFAULT_QUOTA)
-        .and_then(|v| v.max).is_some_and(|cap| bytes > cap.min(app.quota))) {
+    if change.bytes.is_some_and(|bytes| limits.server_quota_limit().is_some_and(|cap| bytes > cap.min(app.quota))) {
         return Err(INVALID)
     }
     match change.bytes {

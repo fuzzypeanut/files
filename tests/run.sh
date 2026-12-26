@@ -272,9 +272,23 @@ SQL
     exit 0
 fi
 
+quota() { docker run --rm --network "$network" -v "$root/client:/fixture:ro" -e FP_DATABASE_URL_FILE=/fixture/files-migration "$files" quota "$@"; }
 if [ "${FP_TEST_SUITE:-api}" = policy ]; then
     for org in org-first org-second; do run_authority install-policy files-test "$org" 1 "/fixture/managed-$org"; done
     run_phase managed_limits
+    # The organization default is 512 MiB. An override can exceed that
+    # default up to and including the server maximum of 1 GiB.
+    member=aaecdc75-c467-425f-96a9-b1134984daea
+    quota set org-first "$member" 1073741824 >/dev/null
+    before=$(quota show org-first)
+    if quota set org-first "$member" 1073741825 >"$root/refusal" 2>&1; then
+        echo 'FAIL operator wrote an override above the server maximum'
+        exit 1
+    fi
+    grep -q 'quota exceeds the server maximum of 1073741824 bytes' "$root/refusal"
+    [[ $(quota show org-first) == "$before" ]]
+    quota set org-first "$member" default >/dev/null
+    echo 'PASS the operator command honors the server cap and preserves the prior quota on refusal'
     echo "UPDATE retention_policy_request SET created_at=now()-interval '16 minutes' WHERE confirmation IS NOT NULL;" | as_owner
     # Hold the same lock as pruning, then prove both member reads finish
     # before it is released. Observe the holder to avoid timing assumptions.
@@ -444,7 +458,6 @@ DELETE FROM node WHERE organization='retention-race';
 DELETE FROM retention WHERE organization='retention-race';
 SQL
 echo "PASS stale cleanup candidates survive restore and retention extension"
-quota() { docker run --rm --network "$network" -v "$root/client:/fixture:ro" -e FP_DATABASE_URL_FILE=/fixture/files-migration "$files" quota "$@"; }
 used=$(fixture used_bytes | tail -1)
 quota set org-first bffffa2f-48e8-4113-9d7c-d0c24c34b64e "$((used + 1000))" >/dev/null
 quota show org-first | grep -q '"bytes":' || { echo "FAIL quota show"; exit 1; }
