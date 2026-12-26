@@ -15,7 +15,7 @@
   import Versions from './Versions.svelte'
   import OfficeView from './OfficeView.svelte'
   import {Office, PROVIDERS, importable, workspaceAddress, type Formats, type Provider, type Resource} from './office'
-  import type {Context, Folder, Node, Page, Sort, Task, Usage, View} from './types'
+  import type {Context, Folder, Node, Page, RetentionSummary, Sort, Task, Usage, View} from './types'
 
   let {context}: {context: Context} = $props()
   // The mount context is fixed for the life of this mount.
@@ -51,6 +51,27 @@
   let error = $state('')
   let notice = $state('')
   let usage: Usage | undefined = $state()
+  let noticeUntil = $state<string | null>(null)
+  let acknowledging = $state(false)
+  let noticeRequest = 0
+
+  async function refreshRetention() {
+    const request = ++noticeRequest
+    try {
+      const summary = await api.get<RetentionSummary>('/retention')
+      if (request === noticeRequest) noticeUntil = summary.noticeUntil
+    } catch { /* Preserve an existing warning until the next refresh. */ }
+  }
+
+  async function acknowledgeNotice() {
+    if (!noticeUntil || acknowledging) return
+    acknowledging = true
+    try {
+      await api.send('PUT', '/retention/notice', {until: noticeUntil})
+      await refreshRetention()
+    } catch (e) { error = explain(e, 'Could not dismiss the retention notice.') }
+    finally { acknowledging = false }
+  }
   /** Whether the service accepts this member on the administration route. Shown only then; enforced by the service. */
   let administrator = $state(false)
   let tasks: Task[] = $state([])
@@ -239,6 +260,8 @@
     if (start.q) { searched = start.q; query = start.q }
     void load()
     void refreshUsage()
+    void refreshRetention()
+    window.addEventListener('focus', refreshRetention)
     void probeAdministration()
     void resumable()
     const unsubscribe = context.subscribeOptionalCapabilities?.(bindings => {
@@ -249,7 +272,12 @@
       if (view === 'office' && !bound.length) go('files', null)
       void resolveLinks(items)
     })
-    return () => { loader?.abort(); clearTimeout(searchTimer); unsubscribe?.() }
+    return () => {
+      window.removeEventListener('focus', refreshRetention)
+      loader?.abort()
+      clearTimeout(searchTimer)
+      unsubscribe?.()
+    }
   })
 
   function remember() {
@@ -644,6 +672,14 @@
       </div>
     {/if}
 
+    {#if noticeUntil}
+      <div class="files-banner" role="status">
+        <span>Your administrator shortened file retention. Automatic cleanup under the new limits can start
+          on {new Date(noticeUntil).toLocaleString()}. Review your trash and older versions.</span>
+        <button type="button" class="fp-button files-button" onclick={() => show('settings', [])}>Review limits</button>
+        <button type="button" class="fp-button files-button" disabled={acknowledging} onclick={acknowledgeNotice}>Dismiss notice</button>
+      </div>
+    {/if}
     {#if stale.length}
       <div class="files-banner" role="status">
         <span>{plural(stale.length, 'unfinished upload')} from an earlier session cannot continue without the original file.</span>

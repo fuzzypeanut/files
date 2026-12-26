@@ -24,6 +24,14 @@ export type Access = 'owner' | 'editor' | 'viewer'
 export type Crumb = {id: string; name: string}
 export type Folder = {id: string | null; name: string; path: Crumb[]; access?: Access; shared?: boolean}
 export type Page = {items: Node[]; nextCursor: string | null; folder?: Folder; retentionDays?: number}
+export type RetentionBounds = {min?: number; max?: number}
+export type RetentionSummary = {
+  server: Record<string, RetentionBounds | undefined>
+  organization: Record<string, RetentionBounds | undefined>
+  quota: number
+  quotaSource: 'server' | 'organization'
+  noticeUntil: string | null
+}
 export type Usage = {used: number; reserved: number; quota: number}
 export type MemberQuota = {member: string; used: number; reserved: number; quota: number; override: number | null}
 export type QuotaPage = {defaultQuota: number; items: MemberQuota[]; nextCursor: string | null}

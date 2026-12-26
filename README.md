@@ -55,9 +55,14 @@ Official publication waits for the beta (PRD 0052 D-3). Local qualification uses
 - The optional `org.fuzzypeanut.files.resources` capability ([contract](files-resources.openapi.json)) for Mail: attaching stored files and saving received attachments, under the member's current access.
 - A Shared with me view.
 - Version history with new-version uploads, downloads of earlier versions, and restore.
-- Each member's retention for the trash and for versions. Files keeps settings v1 retry records for seven days.
+- Members see their own trash and version choices, the limits set by each administrator and which level set their quota.
+  Tightening a deletion deadline requires confirmation of the affected members and items. Files shows affected members a notice and preserves the earlier protection for seven days.
+  Quota reductions limit new uploads and leave stored content intact. Files keeps settings v1 retry records for seven days.
   Once a record expires, the original revision still prevents applying the same change again.
   Clients of the older `/settings` form can send the returned `ETag` as `If-Match` to avoid overwriting concurrent edits.
+  During an upgrade or rollback, the database rejects a dev.10 deletion that could violate a current or still-protected
+  minimum. The old worker reports `FILES_UNAVAILABLE` and stops that cleanup pass. Manual deletion of protected trash
+  can also fail on the old build. Use the current build to resume policy-aware cleanup.
 - Folder downloads as bounded ZIP archives.
 - Operator quota overrides, set with the Files command:
 
@@ -68,6 +73,24 @@ docker run … quota show <organization>
 ```
 
 ## Storage administration (PRD 0047)
+
+Open **Files → Storage administration** to manage individual quotas and external folders. Both appear in the organization's settings, or under Server settings for a single workspace. The editor retains its own access check. A settings grant alone cannot open storage records. Diagnosis shows the effective quota and whether a member has an override, even if a server cap applies. It shows only whether the organization has any external folders.
+
+Upgrade the platform Registry, Gateway and Shell to support the application editor declaration before admitting this package.
+
+To let existing storage administrators manage Files limits for their organization, first upgrade every Authorization replica to a version supporting `organization_settings_grants`. Allow `platform.settings.organization.manage` in the server and organization ceilings. This makes the platform permission grantable in the organization. The ceilings alone grant it to nobody. Review existing grants first, since raising a ceiling can make an earlier grant effective.
+
+Use Authorization's `install-policy` to add the following entry to the organization's `organization_settings_grants` array, preserving existing members, groups, directory and entitlements.
+
+```json
+{
+  "plugin": "org.fuzzypeanut.files",
+  "settings": { "routeId": "workspace", "action": "org.fuzzypeanut.files.workspace" },
+  "administration": { "routeId": "administration", "action": "org.fuzzypeanut.files.administer" }
+}
+```
+
+The binding checks the existing administration route on each request. It grants no server settings or member diagnosis access. Removing the route grant withdraws that administrator's delegated access. Removing the binding leaves existing quotas and stored limits intact. Remove the binding before downgrading Authorization because earlier releases reject this policy field.
 
 Members who hold `org.fuzzypeanut.files.administer` on the separately permissioned `administration` route see **Storage administration**. There they list members' usage and limits, find a member by account ID, and set a limit or return it to the default. They also create **external folders** on the operator's approved destinations, set each folder's limit, give accounts or admitted groups viewer or editor access, and delete folders (PRD 0048 increment 2). Members see an external folder in Shared with me; it has no trash. The service checks that permission with Authorization on every request and refuses workspace access. At installation, the administrator chooses which group, if any, receives the route. The suite installer grants it to the installing administrator. The `quota` command below remains available to operators.
 
