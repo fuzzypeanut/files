@@ -62,6 +62,9 @@
     const current = effective?.value ?? 'no age limit'
     return `Server ${bounds(summary?.server[key])}. Organization ${bounds(summary?.organization[key])}. Effective setting ${current} (${from}).`
   }
+  // An administrator's minimum age holds back the version count, whether or
+  // not an age applies to this member.
+  const heldDays = $derived(applied[age]?.min ?? Math.max(summary?.server[age]?.min ?? 0, summary?.organization[age]?.min ?? 0))
   let stale = $state(false)
   let error = $state('')
   let notice = $state('')
@@ -158,7 +161,7 @@
     {#if saved?.values[count] !== undefined}
       <label class="files-check"><input type="checkbox" bind:checked={resetCount} aria-describedby="{id}-count"/> Use the default version count ({defaultValue(count, 25)})</label>
     {/if}
-    <p id="{id}-count" class="files-share-hint">{limits(count)}</p>
+    <p id="{id}-count" class="files-share-hint">{limits(count)}{#if heldDays} Every version is kept for at least {heldDays} days, even beyond this count.{/if}</p>
     <label class="files-check"><input type="checkbox" aria-describedby="{id}-age" bind:checked={limitAge}/> Also delete older versions after a number of days</label>
     {#if limitAge}
       <label class="files-field">Delete older versions after (days)

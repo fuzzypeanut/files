@@ -493,7 +493,7 @@ def managed_ui():
     item = discarded("browser setup", alice)
     # An existing non-rounded member quota must survive a temporary server cap.
     api("PUT", "/admin/quota", dict(member=carol, bytes=2 * QUOTA + 1), admin=True)
-    values = {trash: dict(min=4, max=80), count: dict(max=20), quota: dict(max=QUOTA)}
+    values = {trash: dict(min=4, max=80), count: dict(max=20), age: dict(min=14), quota: dict(max=QUOTA)}
     prompt = put(server, change(0, values), expected=409)
     assert prompt["members"] == 1 and prompt["graceDays"] == 7
     assert put(server, change(0, values, confirmation=prompt["confirmation"]))["revision"] == 1
@@ -502,19 +502,82 @@ def managed_ui():
 
 def managed_upgrade():
     ready()
-    api("PUT", own, change(0, {trash: 7, age: 7}))
+    # One kept version, so the old worker's count rule also meets the minimum.
+    api("PUT", own, change(0, {trash: 7, age: 7, count: 1}))
+    assert put(server, change(0, {trash: dict(min=60), age: dict(min=60)}))["revision"] == 1
     discarded("legacy trash", alice)
     node = upload("legacy versions", b"original")["id"]
     data = b"updated"
     begun = api("POST", "/uploads", dict(parent="root", name="ignored", size=len(data), replace=node), expected=201)
     api("PUT", "/upload", raw=data, params=dict(id=begun["id"], offset=0, sha256=sha(data)))
     api("POST", "/upload/complete", params=dict(id=begun["id"]), expected=201)
-    assert put(server, change(0, {trash: dict(min=60), age: dict(min=60)}))["revision"] == 1
     assert api("GET", effective)["values"][trash]["value"] == 60
     assert api("GET", effective)["values"][age]["value"] == 60
     print("PASS an existing member with seven-day deadlines inherited both 60-day minima")
 
+def revise(node, *contents, **who):
+    for data in contents:
+        begun = api("POST", "/uploads", dict(parent="root", name="ignored", size=len(data), replace=node), expected=201, **who)
+        api("PUT", "/upload", raw=data, params=dict(id=begun["id"], offset=0, sha256=sha(data)), **who)
+        api("POST", "/upload/complete", params=dict(id=begun["id"]), expected=201, **who)
+
+def numbers(node, **who):
+    return [item["number"] for item in api("GET", "/revisions", params=dict(id=node), **who)["items"]]
+
+def managed_floor():
+    # An administrator's minimum age conflicts with a member who keeps one version.
+    ready()
+    api("PUT", own, change(0, {trash: 7, count: 1}))
+    api("PUT", own, change(0, {count: 1}), org="org-second")
+    assert put(org, change(0, {trash: dict(min=60), age: dict(min=60)}))["revision"] == 1
+    floor = upload("floor", b"one")["id"]
+    revise(floor, b"two", b"three", b"four")
+    shared = upload("default count", b"one", who=other)["id"]
+    revise(shared, b"two", b"three", who=other)
+    discarded("held", alice)
+    control = upload("no minimum", b"one", org="org-second")["id"]
+    revise(control, b"two", b"three", org="org-second")
+    wait(lambda: numbers(control, org="org-second") == [3], "the count without a minimum")
+    assert numbers(floor) == [4, 3, 2, 1]
+    write("floor.json", dict(floor=floor, shared=shared))
+    print("PASS the version count prunes at once without a minimum age and waits under one")
+
+def managed_floor_pruned():
+    state = json.loads((root / "floor.json").read_text())
+    wait(lambda: 1 not in numbers(state["floor"]), "a version beyond both the count and the minimum age")
+    assert numbers(state["floor"]) == [4, 3, 2]
+    print("PASS a version beyond the count is deleted only once it is older than the minimum age")
+
+def managed_floor_impact():
+    state = json.loads((root / "floor.json").read_text())
+    # Alice already keeps one version. Only the other member loses versions,
+    # and the one already past the minimum age is counted as well.
+    prompt = put(org, change(1, {count: dict(max=1)}), expected=409)
+    assert (prompt["code"], prompt["members"], prompt["items"]) == ("DELETION_CONFIRMATION_REQUIRED", 1, 2), prompt
+    # Removing the minimum releases both of Alice's older versions to her count.
+    # The other member loses the minimum too, but no version exceeds that count.
+    prompt = put(org, change(1, {age: None}), expected=409)
+    assert (prompt["code"], prompt["members"], prompt["items"]) == ("DELETION_CONFIRMATION_REQUIRED", 2, 2), prompt
+    assert put(org, change(1, {age: None}, confirmation=prompt["confirmation"]))["revision"] == 2
+    assert numbers(state["floor"]) == [4, 3, 2]
+    print("PASS warnings count exactly the versions a count or a removed minimum age releases")
+
+def managed_floor_grace():
+    state = json.loads((root / "floor.json").read_text())
+    wait(lambda: 2 not in numbers(state["floor"]), "a version past the protected minimum")
+    assert numbers(state["floor"]) == [4, 3]
+    print("PASS a removed minimum age still holds back the count during the grace period")
+
+def managed_floor_released():
+    state = json.loads((root / "floor.json").read_text())
+    wait(lambda: numbers(state["floor"]) == [4], "the count after the grace period")
+    assert numbers(state["shared"], who=other) == [3, 2, 1]
+    assert [item["name"] for item in api("GET", "/trash")["items"]] == ["held"]
+    print("PASS the count applies again after the grace period and leaves other members' versions alone")
+
 phases = {fn.__name__: fn for fn in (managed_upgrade, managed_ui, managed_existing, managed_ceilings, managed_bound, managed_unbound,
                                           managed_limits, managed_read, managed_impact, managed_protected, managed_expired,
                                           managed_choices, managed_range, managed_range_expired, managed_pending, managed_revoked,
-                                          managed_tightenings, managed_overlap, managed_partial_expiry, managed_concurrent)}
+                                          managed_tightenings, managed_overlap, managed_partial_expiry, managed_concurrent,
+                                          managed_floor, managed_floor_pruned, managed_floor_impact, managed_floor_grace,
+                                          managed_floor_released)}

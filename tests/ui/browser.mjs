@@ -379,6 +379,7 @@ try {
   const settings = tab.getByRole('dialog', {name: 'Files settings'})
   await settings.getByText('Server minimum 4, maximum 80. Organization minimum 7. Effective setting 30 (Files default).').waitFor()
   await settings.getByText('Server maximum 20. Organization no limit. Effective setting 20 (your server).').waitFor()
+  await settings.getByText('Every version is kept for at least 14 days, even beyond this count.').waitFor()
   await settings.getByText(/storage, set by your organization/).waitFor()
   assert.equal(await settings.getByLabel('Versions to keep for each file').inputValue(), '25')
   await settings.getByRole('button', {name: 'Close'}).click()

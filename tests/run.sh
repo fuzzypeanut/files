@@ -272,6 +272,47 @@ SQL
     exit 0
 fi
 
+if [ "${FP_TEST_SUITE:-api}" = policy-floor ]; then
+    for org in org-first org-second; do run_authority install-policy files-test "$org" 1 "/fixture/managed-$org"; done
+    run_phase managed_floor
+    # Trash past the member's 7 days but inside the 60-day minimum is not a
+    # candidate. Lock it: a worker that still selected it would wait here and
+    # never reach version pruning.
+    echo "UPDATE node SET trashed_at=clock_timestamp()-interval '10 days' WHERE trash_root=id AND name='held';" | as_owner
+    as_owner >/dev/null 2>&1 <<'SQL' &
+SET application_name='files-held-trash';
+BEGIN;
+SELECT id FROM node WHERE trash_root=id AND name='held' FOR UPDATE;
+SELECT pg_sleep(600);
+SQL
+    holding=$!
+    held() {
+        echo "SELECT EXISTS(SELECT FROM pg_stat_activity WHERE application_name='files-held-trash' AND wait_event='PgSleep');" | as_owner
+    }
+    for _ in {1..100}; do
+        if [[ $(held) == t ]]; then break; fi
+        sleep 0.1
+    done
+    [[ $(held) == t ]]
+    as_owner <<'SQL'
+UPDATE revision r SET created_at=clock_timestamp() - CASE number WHEN 1 THEN interval '61 days' ELSE interval '59 days' END
+    FROM node n WHERE n.id=r.node AND n.name='floor' AND r.number<3;
+UPDATE revision r SET created_at=clock_timestamp()-interval '70 days'
+    FROM node n WHERE n.id=r.node AND n.name='default count' AND r.number=1;
+SQL
+    run_phase managed_floor_pruned
+    [[ $(held) == t ]]
+    echo "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name='files-held-trash';" | as_owner >/dev/null
+    wait "$holding" || true
+    echo 'PASS cleanup neither locks nor waits for trash that a current minimum still protects'
+    run_phase managed_floor_impact
+    echo "UPDATE revision r SET created_at=clock_timestamp()-interval '61 days' FROM node n WHERE n.id=r.node AND n.name='floor' AND r.number=2;" | as_owner
+    run_phase managed_floor_grace
+    echo "UPDATE retention_protection SET until_at=now()-interval '1 minute';" | as_owner
+    run_phase managed_floor_released
+    exit 0
+fi
+
 quota() { docker run --rm --network "$network" -v "$root/client:/fixture:ro" -e FP_DATABASE_URL_FILE=/fixture/files-migration "$files" quota "$@"; }
 if [ "${FP_TEST_SUITE:-api}" = policy ]; then
     for org in org-first org-second; do run_authority install-policy files-test "$org" 1 "/fixture/managed-$org"; done

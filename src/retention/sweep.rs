@@ -59,17 +59,22 @@ pub async fn trash_days(db: &mut PgConnection, who: &Actor) -> Result<i32, Fault
 }
 
 pub async fn apply(app: &App) -> Result<(), Fault> {
-    // The smallest possible deadline is the owner's choice or a tighter
-    // maximum. Minimums and active grace periods can only extend it.
+    // Apply today's range to the owner's choice, server last, exactly as the
+    // settings do. Active grace periods can only extend that deadline, so the
+    // recheck under the lock still decides. External folders have no policy.
     let mut after = Uuid::nil();
     let mut removed = 0;
     loop {
         let candidates: Vec<(String, Uuid, Uuid)> = sqlx::query_as(
             "SELECT n.organization,n.owner,n.id FROM node n
              LEFT JOIN retention r ON r.organization=n.organization AND r.actor=n.owner
+             LEFT JOIN external_folder f ON f.organization=n.organization AND f.id=n.owner
              JOIN retention_policy s ON s.scope='' LEFT JOIN retention_policy o ON o.scope=n.organization
              WHERE n.trash_root=n.id AND n.id>$1 AND n.trashed_at < clock_timestamp()-make_interval(days =>
-                least(coalesce(r.trash_days,30), (s.limits->$2::text->>'max')::int, (o.limits->$2::text->>'max')::int))
+                CASE WHEN f.id IS NOT NULL THEN 30 ELSE
+                    greatest((s.limits->$2::text->>'min')::int, least((s.limits->$2::text->>'max')::int,
+                        greatest((o.limits->$2::text->>'min')::int, least((o.limits->$2::text->>'max')::int,
+                            coalesce(r.trash_days,30))))) END)
              ORDER BY n.id LIMIT 200")
             .bind(after).bind(TRASH).fetch_all(&app.db).await?;
         if candidates.is_empty() { break }
@@ -112,21 +117,24 @@ pub async fn apply(app: &App) -> Result<(), Fault> {
         }
         let effective = if owner.external { Inherited::default().effective(&owner.personal)? }
             else { protected(&versions, &owner.personal)? };
-        policies.push(json!({"org": current, "actor": owner.actor, "keep": effective.count, "age": effective.age}));
+        policies.push(json!({"org": current, "actor": owner.actor, "keep": effective.count, "age": effective.age, "floor": effective.floor}));
     }
     if policies.is_empty() {
         tx.commit().await?;
         return Ok(())
     }
+    // An administrator's minimum age wins over the count. Migration 0010
+    // refuses the same deletions from an older worker.
     let expired: Vec<Uuid> = sqlx::query_scalar("WITH policies AS (
-            SELECT * FROM jsonb_to_recordset($1::text::jsonb) AS p(org text, actor uuid, keep integer, age integer)),
+            SELECT * FROM jsonb_to_recordset($1::text::jsonb) AS p(org text, actor uuid, keep integer, age integer, floor integer)),
         ranked AS (
             SELECT r.node, r.number, row_number() OVER (PARTITION BY r.node ORDER BY r.number DESC) AS position,
-                r.created_at, p.keep, p.age
+                r.created_at, p.keep, p.age, p.floor
             FROM policies p JOIN node n ON (n.organization,n.owner)=(p.org,p.actor)
             JOIN revision r ON r.node=n.id)
         DELETE FROM revision r USING ranked x WHERE r.node=x.node AND r.number=x.number AND x.position > 1
-            AND (x.position > x.keep OR (x.age IS NOT NULL AND x.created_at < clock_timestamp() - make_interval(days => x.age)))
+            AND ((x.position > x.keep AND (x.floor IS NULL OR x.created_at < clock_timestamp() - make_interval(days => x.floor)))
+                OR (x.age IS NOT NULL AND x.created_at < clock_timestamp() - make_interval(days => x.age)))
         RETURNING r.blob").bind(json!(policies).to_string()).fetch_all(&mut *tx).await?;
     sqlx::query("UPDATE blob b SET state='deleting' WHERE b.id = ANY($1) AND b.state='ready'
         AND NOT EXISTS (SELECT FROM revision r WHERE r.blob=b.id) AND NOT EXISTS (SELECT FROM node n WHERE n.blob=b.id)")

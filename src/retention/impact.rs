@@ -82,8 +82,9 @@ pub(super) async fn preview(db: &mut PgConnection, scope: &str, old: &Inherited,
         affected.push(json!({
             "org": owner.organization, "actor": owner.actor,
             "trash": (after.trash < prior.trash).then_some(prior.trash),
-            "kept": prior.count, "remaining": after.count, "age": prior.age,
-            "earlier": after.age.is_some_and(|age| prior.age.is_none_or(|old| age < old))
+            "versions": after.versions_shorter_than(prior),
+            "kept": prior.count, "age": prior.age, "floor": prior.floor,
+            "remaining": after.count, "next_age": after.age, "next_floor": after.floor
         }));
         impact.members.push((owner.organization, owner.actor));
     }
@@ -92,22 +93,30 @@ pub(super) async fn preview(db: &mut PgConnection, scope: &str, old: &Inherited,
     // A single ordered stream binds the exact affected set across all owners.
     // Include descendants of trash entries. Only rank histories when version
     // retention changed, and never include the current version in the count.
+    // Each version has one deadline in days under each policy. Beyond the
+    // count it is the minimum age (or now), otherwise the age (or never).
     let mut items = sqlx::query_as::<_, (Uuid, i32, i64, chrono::DateTime<chrono::Utc>)>(
         "WITH affected AS (
             SELECT * FROM jsonb_to_recordset($1::text::jsonb) AS a(
-                org text,actor uuid,trash int,kept int,remaining int,age int,earlier bool)),
+                org text,actor uuid,trash int,versions bool,
+                kept int,age int,floor int,remaining int,next_age int,next_floor int)),
          ranked AS (
-            SELECT r.node,r.number,r.created_at,a.kept,a.remaining,a.earlier,a.age,
+            SELECT r.node,r.number,r.created_at,a.kept,a.age,a.floor,a.remaining,a.next_age,a.next_floor,
                    row_number() OVER (PARTITION BY r.node ORDER BY r.number DESC) AS pos
             FROM affected a JOIN node n ON (n.organization,n.owner)=(a.org,a.actor)
-            JOIN revision r ON r.node=n.id WHERE a.earlier OR a.remaining<a.kept)
+            JOIN revision r ON r.node=n.id WHERE a.versions),
+         deadlines AS (
+            SELECT node,number,pos,created_at,
+                   CASE WHEN pos>kept THEN coalesce(floor,0) ELSE age END AS prior,
+                   CASE WHEN pos>remaining THEN coalesce(next_floor,0) ELSE next_age END AS after
+            FROM ranked WHERE pos>1)
          SELECT n.id,0,0::bigint,n.trashed_at
             FROM affected a JOIN node n ON (n.organization,n.owner)=(a.org,a.actor)
             WHERE a.trash IS NOT NULL AND n.trashed_at>=now()-make_interval(days => a.trash)
          UNION ALL
-         SELECT node,number,pos,created_at FROM ranked
-            WHERE pos>1 AND pos<=kept AND (pos>remaining OR earlier)
-              AND (age IS NULL OR created_at>=now()-make_interval(days => age))
+         SELECT node,number,pos,created_at FROM deadlines
+            WHERE after IS NOT NULL AND (prior IS NULL OR
+                (after<prior AND created_at>=now()-make_interval(days => prior)))
          ORDER BY 1,2")
         .bind(json!(affected).to_string()).fetch(&mut *db);
     while let Some(item) = items.try_next().await? {

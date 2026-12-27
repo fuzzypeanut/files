@@ -12,7 +12,7 @@ Files connects server and organization limits to personal choices, quota writes 
 | --- | --- | --- |
 | Days before trash is deleted | Server, organization, personal | `limit` (minimum and maximum) |
 | Versions to keep for each file | Server, organization, personal | `limit` (maximum) |
-| Days to keep older versions | Server, organization, personal | `limit` (minimum and maximum) |
+| Days to keep older versions | Server, organization, personal | `limit` (minimum and maximum). A minimum wins over the version count (provisional) |
 | Default storage quota | Server, organization | `limit` (maximum) |
 | Storage quota for one member | Organization | |
 | External storage folders | Organization | |
@@ -165,32 +165,49 @@ the commits of #16 to #21. `bash tests/compat.sh pinned all` passed on AMD64 at
 with 179 PASS lines. The run covered the administration, policy, race and
 mixed-version suites. `bash tools/licenses.sh` left the inventory unchanged.
 
+## Provisional decisions, 2026-12-27
+
+- **For the owner to confirm: the minimum age wins over the version count.** When an
+  administrator sets a minimum for "Days to keep older versions", a version
+  beyond the count is deleted only once it is older than that minimum. A
+  minimum that was lowered or removed keeps this effect for its seven-day
+  grace period. Without a minimum the count works as before. Lowering or
+  removing the minimum therefore needs the F-3 confirmation. It counts the
+  versions released to the count, and every member of the scope with files or
+  saved choices as affected.
+
+| Criterion | Expected result | Verification |
+| --- | --- | --- |
+| F-2 and F-3 | A member who keeps one version under a 60-day minimum loses a version only after 60 days. Warnings count exactly the versions released by a lower count or a removed minimum. | `FP_TEST_SUITE=policy-floor bash tests/run.sh` |
+| F-6 | A dev.10 worker cannot delete a younger version by count either. | Mixed suite, with a member who keeps one version |
+
+## Known limitation
+
+Any change to the affected versions or trash between the warning and the
+confirmation returns `STALE_CONFIRMATION`, so an administrator of a busy
+organization may need to review the warning more than once. This fails safely:
+nothing is deleted.
+
 ## Platform changes needed, 2026-12-27
 
-Files was checked against platform `main` at `e91d343b6ea3337d8df1ebca218283502a590ea8`
-with `bash tests/compat.sh latest service`. It builds, its unit tests pass and
-the signed manifest is then refused. The policy suite run separately against the same
-commit passes its first 11 checks and stops at the settings v1 contract. These
-platform pull requests hold what is missing.
+The pin waits for two open platform pull requests.
 
 | Platform PR | What Files needs from it |
 | --- | --- |
-| [#207](https://github.com/fuzzypeanut/fuzzypeanut/pull/207) | Server and organization settings pages, and the base of the PRs below |
-| [#209](https://github.com/fuzzypeanut/fuzzypeanut/pull/209) | `OrganizationSnapshot` and the `X-FP-Include-Inherited` header |
-| [#211](https://github.com/fuzzypeanut/fuzzypeanut/pull/211), [#212](https://github.com/fuzzypeanut/fuzzypeanut/pull/212) | Diagnosis through the Gateway and in the Shell (F-5) |
-| [#226](https://github.com/fuzzypeanut/fuzzypeanut/pull/226) | `DELETION_CONFIRMATION_REQUIRED` and `STALE_CONFIRMATION`, with their Shell review (F-3) |
-| [#229](https://github.com/fuzzypeanut/fuzzypeanut/pull/229) | `readOnly` in the manifest schema, for storage used |
-| [#230](https://github.com/fuzzypeanut/fuzzypeanut/pull/230) | `valueSource` and a null source for defaults (F-4) |
-| [#232](https://github.com/fuzzypeanut/fuzzypeanut/pull/232) | `editor: "application"` in the manifest schema, for member quotas and external folders |
+| [#258](https://github.com/fuzzypeanut/fuzzypeanut/pull/258), which needs #257 first | Settings pages, inherited server limits, member diagnosis, deletion confirmation, `readOnly`, value sources and `editor: "application"`. Replaces #207, #209, #211, #212, #226, #229, #230 and #232. |
+| [#261](https://github.com/fuzzypeanut/fuzzypeanut/pull/261), after #258 | Changes the settings and manifest contracts again, so the pin moves once, after it. |
 
 The organization settings binding (#231) and the editor provider API (#244)
 are already on platform `main`.
 
-A local platform commit, `bfa0dc3`, joins these changes with a recent `main`.
-It isn't on GitHub, so it can't be the pin. With its contracts, Authorization and browser
-fixture, and Files' SDK and design system still at `e167faf`, the manifest,
-administration, policy, policy race and browser suites passed on AMD64 with 6,
-4, 23, 5 and 41 PASS lines.
+Files was checked against platform `main` at `e91d343b6ea3337d8df1ebca218283502a590ea8`
+with `bash tests/compat.sh latest service`. It builds, its unit tests pass and
+the signed manifest is then refused because of `readOnly` and `editor`.
+
+At `7df2c3f`, before the change above, the manifest, service, administration,
+policy, policy race and browser suites also passed on AMD64 against `bfa0dc3`,
+an earlier local commit of the branch in #258. Files' SDK and design system
+stayed at `e167faf` for that run.
 
 The PRD stays in Todo until the pin is a platform `main` commit with these
 changes and the signed installation passes on that pin.
