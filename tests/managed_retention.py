@@ -525,55 +525,69 @@ def numbers(node, **who):
     return [item["number"] for item in api("GET", "/revisions", params=dict(id=node), **who)["items"]]
 
 def managed_floor():
-    # An administrator's minimum age conflicts with a member who keeps one version.
+    # Administrators' minimum ages conflict with a member who keeps one version.
     ready()
     api("PUT", own, change(0, {trash: 7, count: 1}))
     api("PUT", own, change(0, {count: 1}), org="org-second")
-    assert put(org, change(0, {trash: dict(min=60), age: dict(min=60)}))["revision"] == 1
-    floor = upload("floor", b"one")["id"]
-    revise(floor, b"two", b"three", b"four")
-    shared = upload("default count", b"one", who=other)["id"]
-    revise(shared, b"two", b"three", who=other)
-    discarded("held", alice)
     control = upload("no minimum", b"one", org="org-second")["id"]
     revise(control, b"two", b"three", org="org-second")
     wait(lambda: numbers(control, org="org-second") == [3], "the count without a minimum")
-    assert numbers(floor) == [4, 3, 2, 1]
-    write("floor.json", dict(floor=floor, shared=shared))
-    print("PASS the version count prunes at once without a minimum age and waits under one")
+    print("PASS the version count prunes at once without a minimum age")
+    assert put(server, change(0, {trash: dict(min=20), age: dict(min=30)}))["revision"] == 1
+    assert put(org, change(0, {trash: dict(min=60), age: dict(min=60)}))["revision"] == 1
+    floor = upload("floor", b"1")["id"]
+    revise(floor, b"2", b"3", b"4", b"5")
+    shared = upload("default count", b"one", who=other)["id"]
+    revise(shared, b"two", b"three", who=other)
+    # The kept versions count toward the quota, whatever the count allows.
+    assert api("GET", "/usage")["used"] == 5
+    discarded("held", alice)
+    folder = api("POST", "/admin/external", dict(name="Archive", destination="fixture-external", quotaBytes=2048),
+                 admin=True, expected=201)["id"]
+    api("PUT", "/admin/external/access", dict(granteeId=other, role="editor"), params=dict(id=folder), admin=True)
+    external = upload("external", b"first", parent=folder, who=other)["id"]
+    revise(external, *(b"%d" % n for n in range(2, 27)), who=other)
+    write("floor.json", dict(floor=floor, shared=shared, external=external))
 
 def managed_floor_pruned():
     state = json.loads((root / "floor.json").read_text())
     wait(lambda: 1 not in numbers(state["floor"]), "a version beyond both the count and the minimum age")
-    assert numbers(state["floor"]) == [4, 3, 2]
-    print("PASS a version beyond the count is deleted only once it is older than the minimum age")
+    assert numbers(state["floor"]) == [5, 4, 3, 2]
+    print("PASS under two minimums the stricter one decides, and a version beyond the count is deleted only once it is older")
+    # The folder's oldest version is new. Neither minimum protects it.
+    wait(lambda: numbers(state["external"], who=other) == list(range(26, 1, -1)), "the external folder's own version count")
+    print("PASS an external folder keeps its newest 25 versions and no inherited minimum")
 
 def managed_floor_impact():
     state = json.loads((root / "floor.json").read_text())
     # Alice already keeps one version. Only the other member loses versions,
-    # and the one already past the minimum age is counted as well.
+    # and the one already past the minimum age is counted as well. The
+    # external folder's 25 versions are never part of a warning.
     prompt = put(org, change(1, {count: dict(max=1)}), expected=409)
     assert (prompt["code"], prompt["members"], prompt["items"]) == ("DELETION_CONFIRMATION_REQUIRED", 1, 2), prompt
-    # Removing the minimum releases both of Alice's older versions to her count.
-    # The other member loses the minimum too, but no version exceeds that count.
+    # Without the organization's minimum the server's 30 days remain. All of
+    # Alice's older versions go sooner. The other member's rules change too,
+    # but no version exceeds that count.
     prompt = put(org, change(1, {age: None}), expected=409)
-    assert (prompt["code"], prompt["members"], prompt["items"]) == ("DELETION_CONFIRMATION_REQUIRED", 2, 2), prompt
+    assert (prompt["code"], prompt["members"], prompt["items"]) == ("DELETION_CONFIRMATION_REQUIRED", 2, 3), prompt
     assert put(org, change(1, {age: None}, confirmation=prompt["confirmation"]))["revision"] == 2
-    assert numbers(state["floor"]) == [4, 3, 2]
-    print("PASS warnings count exactly the versions a count or a removed minimum age releases")
+    assert numbers(state["floor"]) == [5, 4, 3, 2]
+    print("PASS warnings count exactly the versions a count or a removed minimum age releases, without external folders")
 
 def managed_floor_grace():
     state = json.loads((root / "floor.json").read_text())
     wait(lambda: 2 not in numbers(state["floor"]), "a version past the protected minimum")
-    assert numbers(state["floor"]) == [4, 3]
+    assert numbers(state["floor"]) == [5, 4, 3]
     print("PASS a removed minimum age still holds back the count during the grace period")
 
 def managed_floor_released():
     state = json.loads((root / "floor.json").read_text())
-    wait(lambda: numbers(state["floor"]) == [4], "the count after the grace period")
+    wait(lambda: 3 not in numbers(state["floor"]), "a version past the remaining server minimum")
+    assert numbers(state["floor"]) == [5, 4]
     assert numbers(state["shared"], who=other) == [3, 2, 1]
+    assert numbers(state["external"], who=other) == list(range(26, 1, -1))
     assert [item["name"] for item in api("GET", "/trash")["items"]] == ["held"]
-    print("PASS the count applies again after the grace period and leaves other members' versions alone")
+    print("PASS after the grace period the server's shorter minimum still holds back the count")
 
 phases = {fn.__name__: fn for fn in (managed_upgrade, managed_ui, managed_existing, managed_ceilings, managed_bound, managed_unbound,
                                           managed_limits, managed_read, managed_impact, managed_protected, managed_expired,

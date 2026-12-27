@@ -58,6 +58,8 @@ Official publication waits for the beta (PRD 0052 D-3). Local qualification uses
 - Members see their own trash and version choices, the limits set by each administrator and which level set their quota.
   Tightening a deletion deadline requires confirmation of the affected members and items. Files shows affected members a notice and preserves the earlier protection for seven days.
   An administrator's minimum number of days for older versions wins over the version count. No version younger than that is deleted for exceeding the count.
+  Files can therefore keep more versions than the count allows, and they use the member's quota.
+  External folders are outside every inherited limit, this minimum included. They have their own quota and always keep the newest 25 versions of each file.
   Quota reductions limit new uploads and leave stored content intact. Files keeps settings v1 retry records for seven days.
   Once a record expires, the original revision still prevents applying the same change again.
   Clients of the older `/settings` form can send the returned `ETag` as `If-Match` to avoid overwriting concurrent edits.

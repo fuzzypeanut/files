@@ -306,7 +306,11 @@ SQL
     wait "$holding" || true
     echo 'PASS cleanup neither locks nor waits for trash that a current minimum still protects'
     run_phase managed_floor_impact
-    echo "UPDATE revision r SET created_at=clock_timestamp()-interval '61 days' FROM node n WHERE n.id=r.node AND n.name='floor' AND r.number=2;" | as_owner
+    # Around the protected 60 days (2 and 3), then the server's 30 (3 and 4).
+    as_owner <<'SQL'
+UPDATE revision r SET created_at=clock_timestamp() - CASE number WHEN 2 THEN interval '61 days' WHEN 3 THEN interval '31 days' ELSE interval '29 days' END
+    FROM node n WHERE n.id=r.node AND n.name='floor' AND r.number IN (2,3,4);
+SQL
     run_phase managed_floor_grace
     echo "UPDATE retention_protection SET until_at=now()-interval '1 minute';" | as_owner
     run_phase managed_floor_released

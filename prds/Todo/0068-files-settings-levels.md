@@ -175,10 +175,16 @@ mixed-version suites. `bash tools/licenses.sh` left the inventory unchanged.
   removing the minimum therefore needs the F-3 confirmation. It counts the
   versions released to the count, and every member of the scope with files or
   saved choices as affected.
+- **More versions than the count allows.** Under a minimum age, Files can keep
+  more versions than the count. They all use the member's quota.
+- **For the owner to confirm: external folders are exempt.** They belong to the
+  organization and not to a member, so no inherited limit applies to them, this
+  minimum included. Each keeps its own quota and the newest 25 versions of a
+  file, with no age limit. Warnings don't count them.
 
 | Criterion | Expected result | Verification |
 | --- | --- | --- |
-| F-2 and F-3 | A member who keeps one version under a 60-day minimum loses a version only after 60 days. Warnings count exactly the versions released by a lower count or a removed minimum. | `FP_TEST_SUITE=policy-floor bash tests/run.sh` |
+| F-2 and F-3 | A member who keeps one version under a 60-day minimum loses a version only after 60 days. With a server and an organization minimum, the stricter one applies, and removing it leaves the other. Warnings count exactly the versions released by a lower count or a removed minimum. An external folder keeps 25 versions and is in no warning. | `FP_TEST_SUITE=policy-floor bash tests/run.sh` |
 | F-6 | A dev.10 worker cannot delete a younger version by count either. | Mixed suite, with a member who keeps one version |
 
 ## Known limitation
@@ -190,11 +196,12 @@ nothing is deleted.
 
 ## Platform changes needed, 2026-12-27
 
-The pin waits for two open platform pull requests.
+The pin waits for two open platform pull requests. #257, which they build on, is
+merged as `56d2f24`.
 
 | Platform PR | What Files needs from it |
 | --- | --- |
-| [#258](https://github.com/fuzzypeanut/fuzzypeanut/pull/258), which needs #257 first | Settings pages, inherited server limits, member diagnosis, deletion confirmation, `readOnly`, value sources and `editor: "application"`. Replaces #207, #209, #211, #212, #226, #229, #230 and #232. |
+| [#258](https://github.com/fuzzypeanut/fuzzypeanut/pull/258) | Settings pages, inherited server limits, member diagnosis, deletion confirmation, `readOnly`, value sources and `editor: "application"`. Replaces #207, #209, #211, #212, #226, #229, #230 and #232. |
 | [#261](https://github.com/fuzzypeanut/fuzzypeanut/pull/261), after #258 | Changes the settings and manifest contracts again, so the pin moves once, after it. |
 
 The organization settings binding (#231) and the editor provider API (#244)
