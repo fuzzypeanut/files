@@ -4,7 +4,7 @@ Status: **In progress.** Applies [server, organization and personal settings (00
 
 ## Current state
 
-The integration branch connects server and organization limits to personal choices, quota writes and cleanup. The signed Registry installation still needs a disposable CI runner.
+The integration branch connects server and organization limits to personal choices, quota writes and cleanup. The combined change still needs a platform mainline pin and signed Registry installation on a disposable CI runner.
 
 ## Settings
 
@@ -108,10 +108,50 @@ by four runs against PostgreSQL and the pinned Authorization service.
 | F-6 | The migration fixture stages existing retention and quota data before applying settings migrations. Policy tests exercise the operator command under a new cap. |
 
 With the backend and Authorization fixture images and pinned platform above,
-the following suites passed 4, 5, 23 and 73 checks respectively.
+the following suites produced 4, 5, 23 and 91 PASS lines respectively.
 
 ```bash
 for suite in administration policy-races policy api; do
   FP_TEST_SUITE="$suite" bash tests/run.sh || exit 1
 done
+```
+
+## Integration handoff, 2026-12-26
+
+The tested source at `16e56df` on `codex/0068-integration` contains Files
+`main` at `bf5b64c` and the full draft chain #16 → #17 → #18 → #19 → #20 → #21
+through `48e00cb`. The dependencies passed CI, Compatibility, History, DCO
+and Release on their respective heads. [The signed installation on #21](https://github.com/fuzzypeanut/files/actions/runs/51656571904)
+predates the final personal reset and quota changes. The combined follow-up
+targets Files `main` after that chain. Files #22 concerns a separate Office
+extension and is outside this qualification.
+
+The development checkout `e167faf454cb7cd067da053d0a1af03f1e8eecba` differs
+from platform `main`. The platform settings changes tracked in
+[fuzzypeanut/fuzzypeanut](https://github.com/fuzzypeanut/fuzzypeanut/pulls)
+#209, #211, #212, #226, #229, #230 and #232 were open at this check.
+#231 had merged. Once mainline includes these contracts, update
+`compat/suite.json`, `Cargo.toml`, `Cargo.lock` and `Web.Dockerfile` together.
+Run `bash tests/compat.sh pinned all` and `bash tools/licenses.sh` and review
+the generated inventory. The final PR needs fresh CI, DCO, History,
+pinned service and browser results, and the Release image, dry-run and
+install jobs. The pull request event runs the signed installation on
+disposable AMD64 infrastructure. Check the `install-evidence-ubuntu-24.04`
+artifact and the installer log for the live deletion warning, Gateway
+diagnosis and the member saving and clearing seven days at the organization
+cap. This verification uses test keys and requires no release tag.
+
+The additional mixed-version verification passed on the controlled pin
+with the local dev.10 fixture. The current backend build inputs are identical
+to `371643a`. The old worker preserved one trash item, one prior revision
+and two ready blobs on each of four protected sweeps. After the fixture
+expired protection it left no trash item, no prior revision and one ready
+blob. The pinned service CI rebuilds dev.10 from
+`0239db606ced69afd68935dc3b5bd1fa9ccabae2`.
+
+```bash
+FP_PLATFORM_DIR="$root" FP_TEST_SUITE=mixed \
+  FP_TEST_FILES_IMAGE=fp-files-0068-operator-quota \
+  FP_TEST_PREVIOUS_IMAGE=fp-files-settings:dev10 \
+  FP_TEST_AUTHORIZATION_IMAGE=fp-files-0068-operator-auth bash tests/run.sh
 ```
