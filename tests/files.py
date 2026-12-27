@@ -728,7 +728,7 @@ def personal_retention():
         return dict(value=value, min=None, minSource=None, max=None, maxSource=None, valueSource=source)
     measurement = dict(source="personal", value=api("GET", "/usage")["used"])
     assert initial == {"values": {trash: resolved(30), count: resolved(25), age: None,
-                                  quota_id: resolved(QUOTA, "server"), used: measurement}}
+                                  quota_id: resolved(QUOTA), used: measurement}}
     for endpoint in (path, effective):
         api("GET", endpoint, auth=False, expected=401)
         api("GET", endpoint, admin=True, expected=403)
@@ -760,7 +760,7 @@ def personal_retention():
     assert api("GET", "/settings") == dict(trashDays=30, keepRevisions=25, revisionDays=60)
     applied = api("GET", effective)
     assert applied["values"] == {trash: resolved(30, "personal"), count: resolved(25),
-                                 age: resolved(60, "personal"), quota_id: resolved(QUOTA, "server"), used: measurement}
+                                 age: resolved(60, "personal"), quota_id: resolved(QUOTA), used: measurement}
     reused = api("PUT", path, dict(first, values={count: 9}), expected=409)
     assert reused == {"code": "REQUEST_ID_REUSED"}
     for scope in (dict(who=other), dict(org="org-second")):

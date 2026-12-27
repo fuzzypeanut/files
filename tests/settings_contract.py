@@ -42,7 +42,9 @@ for name, examples in records.items():
         conflict = shared["paths"]["/settings/" + level]["put"]["responses"]["409"]
         validators.append(Draft202012Validator({**shared, **schema(conflict)}))
     elif name != "RetentionSummary":
-        validators.append(Draft202012Validator({**shared, "$ref": "#/components/schemas/" + name}))
+        # Personal routes have stricter schemas than the administrative ones.
+        scoped = "Personal" + name if not managed and name in ("Snapshot", "Write") else name
+        validators.append(Draft202012Validator({**shared, "$ref": "#/components/schemas/" + scoped}))
     validators.extend(Draft202012Validator({**files, **spec}) for spec in operations[name])
     for example in examples:
         for validator in validators:

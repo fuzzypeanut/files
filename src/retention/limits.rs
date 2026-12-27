@@ -159,7 +159,8 @@ impl Inherited {
         if member.is_some() { policy.organization.values.remove(DEFAULT_QUOTA); }
         let mut applied = json!(policy.resolve(DEFAULT_QUOTA, quota)?);
         applied["value"] = json!(quota);
-        applied["valueSource"] = json!(source);
+        // The operator's own default is a built-in value, not a level's choice.
+        applied["valueSource"] = json!((member.is_some() || quota != default).then_some(source));
         Ok(json!({"values": {
             TRASH: sourced(trash, own.trash, 30), COUNT: sourced(count, own.count, 25),
             AGE: age.map(|result| sourced(result, own.age, i32::MAX)), DEFAULT_QUOTA: applied,

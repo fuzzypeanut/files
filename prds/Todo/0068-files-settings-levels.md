@@ -4,7 +4,7 @@ Status: **In progress.** Applies [server, organization and personal settings (00
 
 ## Current state
 
-Files connects server and organization limits to personal choices, quota writes and cleanup. The change waits for [platform changes](#platform-changes-needed-2026-12-27) that are not yet on the platform's `main`.
+Files connects server and organization limits to personal choices, quota writes and cleanup. The settings contracts it uses are on the platform's `main` and [pinned](#mainline-pin-2026-12-27).
 
 ## Settings
 
@@ -12,7 +12,7 @@ Files connects server and organization limits to personal choices, quota writes 
 | --- | --- | --- |
 | Days before trash is deleted | Server, organization, personal | `limit` (minimum and maximum) |
 | Versions to keep for each file | Server, organization, personal | `limit` (maximum) |
-| Days to keep older versions | Server, organization, personal | `limit` (minimum and maximum). A minimum wins over the version count (provisional) |
+| Days to keep older versions | Server, organization, personal | `limit` (minimum and maximum). A minimum wins over the version count |
 | Default storage quota | Server, organization | `limit` (maximum) |
 | Storage quota for one member | Organization | |
 | External storage folders | Organization | |
@@ -165,9 +165,11 @@ the commits of #16 to #21. `bash tests/compat.sh pinned all` passed on AMD64 at
 with 179 PASS lines. The run covered the administration, policy, race and
 mixed-version suites. `bash tools/licenses.sh` left the inventory unchanged.
 
-## Provisional decisions, 2026-12-27
+## Decisions, 2026-12-27
 
-- **For the owner to confirm: the minimum age wins over the version count.** When an
+The owner confirmed these on 2026-12-27.
+
+- **The minimum age wins over the version count.** When an
   administrator sets a minimum for "Days to keep older versions", a version
   beyond the count is deleted only once it is older than that minimum. A
   minimum that was lowered or removed keeps this effect for its seven-day
@@ -177,7 +179,7 @@ mixed-version suites. `bash tools/licenses.sh` left the inventory unchanged.
   saved choices as affected.
 - **More versions than the count allows.** Under a minimum age, Files can keep
   more versions than the count. They all use the member's quota.
-- **For the owner to confirm: external folders are exempt.** They belong to the
+- **External folders are exempt.** They belong to the
   organization and not to a member, so no inherited limit applies to them, this
   minimum included. Each keeps its own quota and the newest 25 versions of a
   file, with no age limit. Warnings don't count them.
@@ -194,27 +196,34 @@ confirmation returns `STALE_CONFIRMATION`, so an administrator of a busy
 organization may need to review the warning more than once. This fails safely:
 nothing is deleted.
 
-## Platform changes needed, 2026-12-27
+## Mainline pin, 2026-12-27
 
-The pin waits for two open platform pull requests. #257, which they build on, is
-merged as `56d2f24`.
+`compat/suite.json`, the SDK and the design system are pinned to platform
+`main` at `86a06ec2c400fe5d27645208909320ab81c4a02c`. It contains the settings
+work of platform #257, #258 and #261, which replaced the pull requests listed
+in the handoff above. Two points follow the final contract.
 
-| Platform PR | What Files needs from it |
-| --- | --- |
-| [#258](https://github.com/fuzzypeanut/fuzzypeanut/pull/258) | Settings pages, inherited server limits, member diagnosis, deletion confirmation, `readOnly`, value sources and `editor: "application"`. Replaces #207, #209, #211, #212, #226, #229, #230 and #232. |
-| [#261](https://github.com/fuzzypeanut/fuzzypeanut/pull/261), after #258 | Changes the settings and manifest contracts again, so the pin moves once, after it. |
+- **Built-in defaults.** The effective and diagnostic answers report the
+  operator's default quota with `valueSource: null` while no administrator has
+  set or lowered it. They reported the server level before. The retention
+  defaults already used null. The member's Files settings still say that the
+  server sets this quota, because the operator configures it there.
+- **Diagnostic tests.** Files declares none. Its diagnosis already shows every
+  effective value and source, so there is no question left for a test to answer.
 
-The organization settings binding (#231) and the editor provider API (#244)
-are already on platform `main`.
+On AMD64, with this pin, 14 Rust unit tests and `bash tools/licenses.sh` (328
+packages, inventory unchanged) passed. The suites passed with these PASS lines.
 
-Files was checked against platform `main` at `e91d343b6ea3337d8df1ebca218283502a590ea8`
-with `bash tests/compat.sh latest service`. It builds, its unit tests pass and
-the signed manifest is then refused because of `readOnly` and `editor`.
+| Suite | PASS lines | Criteria |
+| --- | --- | --- |
+| Signed manifest | 6 | F-1 |
+| Administration | 4 | F-1 |
+| Service | 91 | F-1, F-2, F-6 |
+| Policy | 23 | F-1 to F-6 |
+| Policy races | 5 | F-2, F-3 |
+| Policy floor | 7 | F-2, F-3 |
+| Mixed versions | 3 | F-6 |
+| Browser | 41 | F-3, F-4 |
 
-At `7df2c3f`, before the change above, the manifest, service, administration,
-policy, policy race and browser suites also passed on AMD64 against `bfa0dc3`,
-an earlier local commit of the branch in #258. Files' SDK and design system
-stayed at `e167faf` for that run.
-
-The PRD stays in Todo until the pin is a platform `main` commit with these
-changes and the signed installation passes on that pin.
+The signed installation on this pin runs in the Release workflow of the pull
+request. The PRD stays in Todo until it passes.
