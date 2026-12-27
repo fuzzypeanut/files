@@ -230,7 +230,7 @@
 
 .files-settings fieldset { border: 0; margin: 0; padding: 0; min-width: 0; }
 
-/* Office applications (optional capabilities): one group per provider. */
+/* One group per contributing editor. */
 .files-office { margin-block-end: 1.5rem; }
 .files-office h2 { font-size: 1rem; margin: 0 0 .5rem; }
 .files-office-row { grid-template-columns: minmax(0, 1fr) auto auto; }

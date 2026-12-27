@@ -51,7 +51,7 @@ Official publication waits for the beta (PRD 0052 D-3). Local qualification uses
 ## Increment 2
 
 - Sharing files and folders with people (account ID) or operator-admitted groups, as viewer or editor. Access inherits into folders, and withdrawal applies on the next request.
-- Office items, when Documents, Spreadsheets or Presentations are installed before Files: create one from a folder or link an existing one, then open it in its editor. Files stores only a reference and a neutral name such as "Linked document". It shows the title only after the owning application confirms the viewer's access, and sharing a folder never shares the Office items linked in it.
+- Office items, when Documents, Spreadsheets or Presentations contributes to the signed `org.fuzzypeanut.files.office-editors` extension point ([contract](office-editors.schema.json)) and the member may use it: create one from a folder or link an existing one, then open it in its editor. Files stores only a reference and a neutral name such as "Linked document". It shows the title only after the owning application confirms the viewer's access, and sharing a folder never shares the Office items linked in it. The editors require Files and Files requires none of them, so it shows no Office view without a contribution (platform PRD 0043). An editor release or Shell without this contract also shows none: update Files, the Shell and the editors together.
 - The optional `org.fuzzypeanut.files.resources` capability ([contract](files-resources.openapi.json)) for Mail: attaching stored files and saving received attachments, under the member's current access.
 - A Shared with me view.
 - Version history with new-version uploads, downloads of earlier versions, and restore.

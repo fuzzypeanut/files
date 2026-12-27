@@ -6,7 +6,9 @@ export type Context = {
   signal: AbortSignal
   navigate?: (path: string) => boolean
   request<T>(path: string, options?: RequestInit): Promise<T>
-  subscribeOptionalCapabilities?: (listener: (bindings: Readonly<Record<string, string>>) => void) => () => void
+  actions?: {
+    subscribeProviders?: (point: string, listener: (providers: readonly string[]) => void) => () => void
+  }
 }
 
 export type Kind = 'folder' | 'file' | 'link'
