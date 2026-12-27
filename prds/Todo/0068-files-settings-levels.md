@@ -123,8 +123,8 @@ The tested source at `16e56df` on `codex/0068-integration` contains Files
 through `48e00cb`. The dependencies passed CI, Compatibility, History, DCO
 and Release on their respective heads. [The signed installation on #21](https://github.com/fuzzypeanut/files/actions/runs/51656571904)
 predates the final personal reset and quota changes. The combined follow-up
-targets Files `main` after that chain. Files #22 concerns a separate Office
-extension and is outside this qualification.
+targets Files `main` after that chain. Files #22, a separate Office extension,
+was outside that run. The combined line below includes it.
 
 The development checkout `e167faf454cb7cd067da053d0a1af03f1e8eecba` differs
 from platform `main`. The platform settings changes tracked in
@@ -155,3 +155,18 @@ FP_PLATFORM_DIR="$root" FP_TEST_SUITE=mixed \
   FP_TEST_PREVIOUS_IMAGE=fp-files-settings:dev10 \
   FP_TEST_AUTHORIZATION_IMAGE=fp-files-0068-operator-auth bash tests/run.sh
 ```
+
+## Combined line, 2026-12-27
+
+`finish/0068-settings-levels` joins the integration line at `171de1f` with the
+Files editor point (platform PRD 0043) as package 1.0.0-dev.17. It contains
+the commits of #16 to #21. `bash tests/compat.sh pinned all` passed on AMD64 at
+`19328be` against the development platform `e167faf454cb7cd067da053d0a1af03f1e8eecba`
+with 179 PASS lines. The run covered the administration, policy, race and
+mixed-version suites. `bash tools/licenses.sh` left the inventory unchanged.
+
+The PRD stays in Todo. Two things are missing.
+
+- Platform `main` does not yet have the settings contracts, so the pin cannot
+  move to a mainline commit.
+- The signed installation has not run on this combined line.
