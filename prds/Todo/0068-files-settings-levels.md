@@ -4,7 +4,7 @@ Status: **In progress.** Applies [server, organization and personal settings (00
 
 ## Current state
 
-The integration branch connects server and organization limits to personal choices, quota writes and cleanup. The combined change still needs a platform mainline pin and signed Registry installation on a disposable CI runner.
+Files connects server and organization limits to personal choices, quota writes and cleanup. The change waits for [platform changes](#platform-changes-needed-2026-12-27) that are not yet on the platform's `main`.
 
 ## Settings
 
@@ -165,8 +165,32 @@ the commits of #16 to #21. `bash tests/compat.sh pinned all` passed on AMD64 at
 with 179 PASS lines. The run covered the administration, policy, race and
 mixed-version suites. `bash tools/licenses.sh` left the inventory unchanged.
 
-The PRD stays in Todo. Two things are missing.
+## Platform changes needed, 2026-12-27
 
-- Platform `main` does not yet have the settings contracts, so the pin cannot
-  move to a mainline commit.
-- The signed installation has not run on this combined line.
+Files was checked against platform `main` at `e91d343b6ea3337d8df1ebca218283502a590ea8`
+with `bash tests/compat.sh latest service`. It builds, its unit tests pass and
+the signed manifest is then refused. The policy suite run separately against the same
+commit passes its first 11 checks and stops at the settings v1 contract. These
+platform pull requests hold what is missing.
+
+| Platform PR | What Files needs from it |
+| --- | --- |
+| [#207](https://github.com/fuzzypeanut/fuzzypeanut/pull/207) | Server and organization settings pages, and the base of the PRs below |
+| [#209](https://github.com/fuzzypeanut/fuzzypeanut/pull/209) | `OrganizationSnapshot` and the `X-FP-Include-Inherited` header |
+| [#211](https://github.com/fuzzypeanut/fuzzypeanut/pull/211), [#212](https://github.com/fuzzypeanut/fuzzypeanut/pull/212) | Diagnosis through the Gateway and in the Shell (F-5) |
+| [#226](https://github.com/fuzzypeanut/fuzzypeanut/pull/226) | `DELETION_CONFIRMATION_REQUIRED` and `STALE_CONFIRMATION`, with their Shell review (F-3) |
+| [#229](https://github.com/fuzzypeanut/fuzzypeanut/pull/229) | `readOnly` in the manifest schema, for storage used |
+| [#230](https://github.com/fuzzypeanut/fuzzypeanut/pull/230) | `valueSource` and a null source for defaults (F-4) |
+| [#232](https://github.com/fuzzypeanut/fuzzypeanut/pull/232) | `editor: "application"` in the manifest schema, for member quotas and external folders |
+
+The organization settings binding (#231) and the editor provider API (#244)
+are already on platform `main`.
+
+A local platform commit, `bfa0dc3`, joins these changes with a recent `main`.
+It isn't on GitHub, so it can't be the pin. With its contracts, Authorization and browser
+fixture, and Files' SDK and design system still at `e167faf`, the manifest,
+administration, policy, policy race and browser suites passed on AMD64 with 6,
+4, 23, 5 and 41 PASS lines.
+
+The PRD stays in Todo until the pin is a platform `main` commit with these
+changes and the signed installation passes on that pin.
