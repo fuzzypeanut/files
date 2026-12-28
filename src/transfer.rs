@@ -318,6 +318,8 @@ async fn readable(app: &App, who: &Actor, id: Uuid, revision: Option<i32>) -> Re
 
 /// Fetch one chunk and verify it against its recorded digest. A consolidated blob is read by range from its
 /// complete object (PRD 0047 R2); a chunk removed by a consolidation that committed meanwhile is read again.
+/// A backup can hold the database from before a consolidation and the storage from after it, or the reverse. What is
+/// missing where the restored database expects it is then read from the other place, with the same check.
 pub async fn verified(app: &App, organization: &str, blob: Uuid, seq: i32) -> Result<Bytes, Fault> {
     let mut retried = false;
     loop {
@@ -325,14 +327,17 @@ pub async fn verified(app: &App, organization: &str, blob: Uuid, seq: i32) -> Re
             "SELECT c.sha256, c.size, b.chunk_size, b.layout, b.store FROM chunk c JOIN blob b ON b.id=c.blob WHERE c.blob=$1 AND c.seq=$2")
             .bind(blob).bind(seq).fetch_optional(&app.db).await?.ok_or(CORRUPT)?;
         let content = app.store(store.as_deref())?;
+        let start = seq as u64 * chunk_size as u64;
+        let end = start + size as u64;
         let read = if layout == "object" {
-            let start = seq as u64 * chunk_size as u64;
-            content.get_range(organization, blob, start, start + size as u64).await
+            content.get_range(organization, blob, start, end).await
         } else {
             content.get(organization, blob, seq).await
         };
         let data = match read {
             Err(object_store::Error::NotFound { .. }) if layout == "chunks" && !retried => { retried = true; continue }
+            Err(object_store::Error::NotFound { .. }) if layout == "chunks" => content.get_range(organization, blob, start, end).await?,
+            Err(object_store::Error::NotFound { .. }) => content.get(organization, blob, seq).await?,
             other => other?,
         };
         if data.len() != size as usize || Sha256::digest(&data).as_slice() != digest.as_slice() {
@@ -344,35 +349,37 @@ pub async fn verified(app: &App, organization: &str, blob: Uuid, seq: i32) -> Re
 }
 
 /// Copy a ready blob's content to a new blob in the store TARGET_STORE. Within one store the copy is server-side: its
-/// complete object, or each chunk. Between stores (an external folder, PRD 0048) each verified chunk is written to
-/// the target as a chunk object, and consolidation follows. Returns the layout written, which the caller records.
+/// complete object, or each chunk. Between stores (an external folder, PRD 0048), and for content that is not where
+/// the database expects it (see `verified`), each verified chunk is written to the target as a chunk object, and
+/// consolidation follows. Returns the layout written, which the caller records.
 pub async fn copy_content(app: &App, organization: &str, source: Uuid, target: Uuid, target_store: Option<&str>) -> Result<&'static str, Fault> {
     let mut retried = false;
     loop {
         let (chunks, layout, store): (i32, String, Option<String>) = sqlx::query_as("SELECT chunks, layout, store FROM blob WHERE id=$1 AND state='ready'")
             .bind(source).fetch_optional(&app.db).await?.ok_or(MISSING)?;
         let content = app.store(store.as_deref())?;
-        if store.as_deref() != target_store {
-            let destination = app.store(target_store)?;
-            for seq in 0..chunks {
-                let data = verified(app, organization, source, seq).await?;
-                let _permit = app.transfers.acquire().await.map_err(|_| crate::UNAVAILABLE)?;
-                destination.put(organization, target, seq, data).await?;
+        if store.as_deref() == target_store {
+            let (written, copied) = if layout == "object" {
+                ("object", content.copy_object(organization, source, target).await)
+            } else {
+                ("chunks", futures::stream::iter(0..chunks).map(|seq| content.copy(organization, source, target, seq))
+                    .buffer_unordered(8).collect::<Vec<_>>().await.into_iter().collect::<Result<(), _>>())
+            };
+            match copied {
+                Ok(()) => return Ok(written),
+                // The source was consolidated meanwhile: copy its object instead.
+                Err(object_store::Error::NotFound { .. }) if !retried => { retried = true; continue }
+                Err(object_store::Error::NotFound { .. }) => {}
+                Err(error) => return Err(error.into()),
             }
-            return Ok("chunks");
         }
-        if layout == "object" {
-            content.copy_object(organization, source, target).await?;
-            return Ok("object");
+        let destination = app.store(target_store)?;
+        for seq in 0..chunks {
+            let data = verified(app, organization, source, seq).await?;
+            let _permit = app.transfers.acquire().await.map_err(|_| crate::UNAVAILABLE)?;
+            destination.put(organization, target, seq, data).await?;
         }
-        let copied = futures::stream::iter(0..chunks).map(|seq| content.copy(organization, source, target, seq))
-            .buffer_unordered(8).collect::<Vec<_>>().await.into_iter().collect::<Result<Vec<_>, _>>();
-        match copied {
-            Ok(_) => return Ok("chunks"),
-            // The source was consolidated meanwhile: copy its object instead.
-            Err(object_store::Error::NotFound { .. }) if !retried => retried = true,
-            Err(error) => return Err(error.into()),
-        }
+        return Ok("chunks");
     }
 }
 

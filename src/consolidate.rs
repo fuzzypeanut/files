@@ -38,6 +38,14 @@ async fn step(app: &App) -> anyhow::Result<bool> {
     let stale: Option<(Uuid, String, i32, Option<String>)> = sqlx::query_as("SELECT id, organization, chunks, store FROM blob
         WHERE stale_chunks AND (store IS NULL OR store = ANY($1)) ORDER BY store IS NOT NULL LIMIT 1").bind(&stores).fetch_optional(&app.db).await?;
     if let Some((blob, organization, chunks, store)) = stale {
+        // After the restore of an inconsistent backup the chunks can be the only copy: then they are the content again.
+        let content = app.store(store.as_deref()).map_err(|fault| anyhow::anyhow!(fault.1))?;
+        if !content.has_object(&organization, blob).await?
+            && sqlx::query("UPDATE blob SET layout='chunks', stale_chunks=false WHERE id=$1 AND state='ready'").bind(blob)
+                .execute(&app.db).await?.rows_affected() == 1
+        {
+            return Ok(true);
+        }
         remove_chunks(app, store.as_deref(), &organization, blob, chunks).await?;
         sqlx::query("UPDATE blob SET stale_chunks=false WHERE id=$1").bind(blob).execute(&app.db).await?;
         return Ok(true);
@@ -73,7 +81,11 @@ async fn consolidate(app: &App, content: &Content, organization: &str, blob: Uui
     if chunks == 1 {
         // A single chunk is already complete: verify it and copy it in place on the server.
         verified(app, organization, blob, 0).await.map_err(|fault| anyhow::anyhow!(fault.1))?;
-        content.promote(organization, blob).await?;
+        match content.promote(organization, blob).await {
+            // The chunk just verified was read from the complete object, which is already there (see `verified`).
+            Err(object_store::Error::NotFound { .. }) if content.has_object(organization, blob).await? => {}
+            promoted => promoted?,
+        }
     } else {
         write_object(app, content, organization, blob, chunks).await?;
     }

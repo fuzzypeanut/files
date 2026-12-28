@@ -151,6 +151,28 @@ check_contract() {
         python -B /files/tests/settings_contract.py'
 }
 
+# Restored backups whose database and storage are from different moments of a consolidation.
+if [ "${FP_TEST_SUITE:-api}" = restored ]; then
+    run_phase mismatched
+    as_owner <<'SQL'
+UPDATE blob SET layout='chunks', consolidate_after=clock_timestamp()+interval '1 hour' FROM node
+    WHERE node.blob=blob.id AND node.name LIKE 'early-%';
+SQL
+    run_phase rescued
+    as_owner <<'SQL'
+UPDATE blob SET consolidate_after=NULL FROM node WHERE node.blob=blob.id AND node.name LIKE 'early-%';
+UPDATE blob SET stale_chunks=true FROM node WHERE node.blob=blob.id AND node.name LIKE 'late-%';
+SQL
+    for _ in {1..60}; do
+        waiting=$(echo "SELECT count(*) FROM blob WHERE layout='chunks' OR stale_chunks;" | as_owner)
+        if [[ $waiting == 0 ]]; then break; fi
+        sleep 1
+    done
+    [[ $waiting == 0 ]] || { on_failure; echo "FAIL $waiting blobs were not consolidated" >&2; exit 1; }
+    run_phase healed
+    exit 0
+fi
+
 if [ "${FP_TEST_SUITE:-api}" = administration ]; then
     run_phase managed_existing
     run_authority install-policy files-test org-first 1 /fixture/administration-ceilings
