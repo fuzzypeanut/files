@@ -1,5 +1,5 @@
-# Signed releases and their dry run (README, "Releasing"). All steps live in tools/release.sh, so the dry run and the
-# real release run the same logic.
+# Signed releases and their dry run (README, "Releasing"). All steps live in tools/release.sh, with
+# test-only keys.
 #
 # Pull requests and main: build Linux AMD64, then a dry run with test-only keys and a throwaway local registry
 # (two releases, the second carrying the first forward), then install the result on the platform pinned in
@@ -7,33 +7,22 @@
 # (tests/install.sh: the installer's own Files is uninstalled with its data kept, then this release is installed in the
 # Administrative Shell). Nothing is published and no secret is used. Copied from the Rust plugin template.
 #
-# A v* tag: the real release. The image goes to GHCR by digest with its notice and Trivy referrers, the package is
-# signed with the FP_PUBLISHER_KEY secret and the source index with FP_INDEX_KEY, the releases already at the
-# published source are carried forward, GitHub Pages serves the new source tree and a GitHub release holds the
-# package files. Weekly, once the repository variable FP_RELEASE_ENABLED is true, the published index is re-signed
-# with a new serial and expiry.
+# This repository publishes nothing. The platform repository builds, signs and publishes every application from the commit
+# pinned in its compat/suite.json (platform PRD 0095, R-1).
 name: Release
 on:
   pull_request:
   push:
     branches: [main]
-    tags: ["v*"]
-  schedule:
-    - cron: "41 4 * * 2"
   workflow_dispatch:
 permissions: {}
 concurrency:
-  group: ${{ startsWith(github.ref, 'refs/tags/') && 'release' || format('release-{0}', github.ref) }}
+  group: release-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 env:
   FP_RELEASE_ARCHITECTURES: amd64  # fuzzypeanut/fuzzypeanut#246
-  # Where the source tree is served (tools/release.sh source-url): this repository's GitHub Pages, unless the
-  # repository variable FP_SOURCE_URL names another HTTPS location.
-  FP_SOURCE_URL: ${{ vars.FP_SOURCE_URL }}
-  PYTHON_IMAGE: python@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
 jobs:
   image:
-    if: github.event_name != 'schedule'
     strategy:
       fail-fast: false
       matrix:
@@ -59,7 +48,6 @@ jobs:
           compression-level: 0
 
   dry-run:
-    if: github.event_name == 'pull_request' || (github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/'))
     needs: image
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -128,115 +116,3 @@ jobs:
           name: install-evidence-${{ matrix.runner }}
           path: ${{ runner.temp }}/evidence
           retention-days: 14
-
-  publish:
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: image
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    permissions:
-      contents: write
-      packages: write
-    steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          pattern: image-*
-          merge-multiple: true
-          path: ${{ runner.temp }}/image
-      # Each key exists only as a mode-0600 file under RUNNER_TEMP while this job runs; the GHCR credential is in a
-      # private Docker configuration, removed with the keys.
-      - name: Write the keys and sign in to GHCR
-        env:
-          PUBLISHER_KEY: ${{ secrets.FP_PUBLISHER_KEY }}
-          INDEX_KEY: ${{ secrets.FP_INDEX_KEY }}
-          TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          [[ -n "$PUBLISHER_KEY" && -n "$INDEX_KEY" ]] ||
-            { echo '::error::Set the FP_PUBLISHER_KEY and FP_INDEX_KEY repository secrets (README, "Releasing").'; exit 1; }
-          install -d -m 700 "$RUNNER_TEMP/keys"
-          (umask 077; printf '%s\n' "$PUBLISHER_KEY" >"$RUNNER_TEMP/keys/publisher.key"; printf '%s\n' "$INDEX_KEY" >"$RUNNER_TEMP/keys/index.key")
-          echo "DOCKER_CONFIG=$RUNNER_TEMP/docker-config" >>"$GITHUB_ENV"
-          printf '%s' "$TOKEN" | DOCKER_CONFIG=$RUNNER_TEMP/docker-config docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-      - name: Fetch the published source tree
-        run: |
-          docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/src:ro" -v "$RUNNER_TEMP:/work" "$PYTHON_IMAGE" \
-            python -B /src/tools/release.py fetch "$(bash tools/release.sh source-url)" /work/previous
-      - name: Stage, sign, verify and push to GHCR
-        env:
-          FP_RELEASE_KEYS: ${{ runner.temp }}/keys
-          FP_PUBLISHER_KEY_ID: ${{ vars.FP_PUBLISHER_KEY_ID }}
-          FP_SOURCE_HOSTS: pkg-containers.githubusercontent.com
-          TAG: ${{ github.ref_name }}
-        run: |
-          [[ ! -d "$RUNNER_TEMP/previous" ]] || export FP_PREVIOUS_SOURCE=$RUNNER_TEMP/previous
-          bash tools/release.sh stage "$RUNNER_TEMP/image" "${TAG#v}" "$GITHUB_RUN_NUMBER" "$RUNNER_TEMP/release"
-      - name: Remove the keys and the registry credential
-        if: always()
-        run: rm -rf "$RUNNER_TEMP/keys" "$RUNNER_TEMP/docker-config"
-      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9
-        with:
-          path: ${{ runner.temp }}/release/site
-      - name: Publish the GitHub release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ github.ref_name }}
-        run: |
-          read -r repository digest <"$RUNNER_TEMP/release/image.txt"
-          prerelease=$([[ "$TAG" == *-* ]] && echo --prerelease || true)
-          {
-            echo "Signed FuzzyPeanut plugin package. Image: \`$repository@$digest\`."
-            echo
-            echo "Operators add the source \`$(bash tools/release.sh source-url)\` and trust the publisher key in the Administrative Shell"
-            echo '(README, "Installing") with these values:'
-            echo
-            echo '```json'
-            cat "$RUNNER_TEMP/release/operator.json"
-            echo '```'
-          } >"$RUNNER_TEMP/notes.md"
-          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --title "$TAG" $prerelease --notes-file "$RUNNER_TEMP/notes.md" \
-            $(find "$RUNNER_TEMP/release/package" -type f | sort) "$RUNNER_TEMP/release/operator.json"
-
-  resign:
-    if: github.event_name == 'schedule' && vars.FP_RELEASE_ENABLED == 'true'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-        with:
-          persist-credentials: false
-      - name: Re-sign the published index
-        env:
-          INDEX_KEY: ${{ secrets.FP_INDEX_KEY }}
-        run: |
-          install -d -m 700 "$RUNNER_TEMP/keys"
-          (umask 077; printf '%s\n' "$INDEX_KEY" >"$RUNNER_TEMP/keys/index.key")
-          docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/src:ro" -v "$RUNNER_TEMP:/work" "$PYTHON_IMAGE" \
-            python -B /src/tools/release.py fetch "$(bash tools/release.sh source-url)" /work/previous
-          FP_RELEASE_KEYS=$RUNNER_TEMP/keys bash tools/release.sh resign "$RUNNER_TEMP/previous" "$GITHUB_RUN_NUMBER" "$RUNNER_TEMP/release"
-      - name: Remove the key
-        if: always()
-        run: rm -rf "$RUNNER_TEMP/keys"
-      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9
-        with:
-          path: ${{ runner.temp }}/release/site
-
-  pages:
-    needs: [publish, resign]
-    if: always() && (needs.publish.result == 'success' || needs.resign.result == 'success')
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    environment:
-      name: github-pages
-      url: ${{ steps.deploy.outputs.page_url }}
-    # deploy-pages authenticates to Pages with an OIDC token, so this job needs id-token as well as pages.
-    permissions:
-      pages: write
-      id-token: write
-    steps:
-      - id: deploy
-        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346

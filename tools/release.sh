@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Release logic, shared by the real release (.github/workflows/release.yml, a v* tag) and its CI dry-run, so both
-# run the same steps. Formats and trust follow the platform: PRD 0040 (a two-platform OCI index by digest with SBOM
+# The release rehearsal that CI runs with test-only keys. This repository publishes nothing: the platform publishes
+# Files (platform PRD 0095, R-1). Formats and trust follow the platform: PRD 0040 (a two-platform OCI index by digest with SBOM
 # and provenance attestations, notice and Trivy referrers) and PRD 0031 (a signed source index that operators add as
 # a source). Everything runs in pinned containers; the host needs Docker with buildx, bash and git.
 # Adapted from the Rust plugin template (fuzzypeanut/plugin-template-rust): the backend image is the root Dockerfile,
@@ -24,12 +24,10 @@
 #       CI only: stage releases VERSION-dev.N and VERSION-dev.N+1 with test-only keys made here and a throwaway local
 #       registry, check the published-version and re-signing rules, mirror the result and write OUT/install.json,
 #       the values an operator confirms, for tests/install.sh. No key leaves this command.
-#   source-url
-#       Print where the source tree is served: FP_SOURCE_URL, else this GitHub repository's Pages address.
 #
 # stage reads FP_RELEASE_KEYS, a private directory holding publisher.key and index.key (Ed25519, PKCS#8 PEM), which
-# the caller creates and removes; resign needs only index.key. Optional: FP_PUSH_REPOSITORY (default: the published
-# repository below), FP_PLAIN_HTTP=1 for a plain-HTTP registry, FP_PREVIOUS_SOURCE (the published tree,
+# the caller creates and removes; resign needs only index.key. stage also needs FP_PUSH_REPOSITORY, a registry on localhost,
+# which dry-run starts. Optional: FP_PLAIN_HTTP=1 for a plain-HTTP registry, FP_PREVIOUS_SOURCE (the published tree,
 # tools/release.py fetch), FP_PUBLISHER_KEY_ID (default org.fuzzypeanut.release-1, the platform's PRD 0040 release
 # key ID), FP_SOURCE_DAYS (index validity, default 30) and FP_SOURCE_HOSTS (extra HTTPS hosts for registry
 # redirects, space-separated).
@@ -37,7 +35,7 @@ set -euo pipefail
 umask 022
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 repo=$PWD
-# The published image, its license and the version the dry run releases as VERSION-dev.N (a tag sets a real release's).
+# The published image, its license and the version the dry run releases as VERSION-dev.N.
 published=ghcr.io/fuzzypeanut/files
 license=Apache-2.0
 base=1.0.0
@@ -236,7 +234,9 @@ stage() {
     [[ ! -e "$out/site" ]] || fail "$out already holds a release"
     volume "$artifacts" ro; volume "$out"
     keys publisher.key index.key
-    push=${FP_PUSH_REPOSITORY:-$published}
+    push=${FP_PUSH_REPOSITORY:-}
+    [[ "$push" =~ ^localhost:[0-9]+/ ]] ||
+        fail 'This repository publishes nothing: FP_PUSH_REPOSITORY must name a registry on localhost (platform PRD 0095, R-1)'
     local -a archives=()
     for arch in "${architectures[@]}"; do
         archives+=("$artifacts/$arch.oci.tar")
@@ -409,10 +409,5 @@ assert after["plugins"] == before["plugins"] and after["source"]["serial"] == be
 case "${1:-}" in
     image | stage | resign | mirror) command=$1; shift; "$command" "$@" ;;
     dry-run) shift; dry_run "$@" ;;
-    source-url)
-        if [[ -n "${FP_SOURCE_URL:-}" ]]; then echo "$FP_SOURCE_URL"; else
-            : "${GITHUB_REPOSITORY:?Set FP_SOURCE_URL}"
-            echo "https://${GITHUB_REPOSITORY%%/*}.github.io/${GITHUB_REPOSITORY#*/}/" | tr '[:upper:]' '[:lower:]'
-        fi ;;
     *) sed -n '2,/^set -euo pipefail$/p' "$0" | sed '$d' >&2; exit 2 ;;
 esac
