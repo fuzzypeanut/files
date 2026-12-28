@@ -667,6 +667,78 @@ try {
     pass('an upload cancelled as the page closed was left for the next visit or its expiry')
   }
 
+  // The service stores the file before the cancel reaches it, so the page must say so, whether or not the answer arrives.
+  async function holdStored() {
+    const held = {}
+    held.stored = new Promise(resolve => { held.reached = resolve })
+    held.gate = new Promise(resolve => { held.release = resolve })
+    await tab.route(service + '/upload/complete*', async route => {
+      const response = await route.fetch()
+      held.reached(response.status())
+      if (await held.gate === 'answer') await route.fulfill({response}).catch(() => {})
+      else await route.abort('connectionreset').catch(() => {})
+    })
+    return held
+  }
+  async function remove(name) {
+    const node = (await filesApi('GET', '/nodes?parent=root')).items.find(node => node.name === name)
+    await filesApi('POST', '/nodes/trash', {ids: [node.id]})
+    await filesApi('POST', '/nodes/delete', {ids: [node.id]})
+    await back()
+  }
+  for (const [name, outcome] of [['answered.bin', 'answer'], ['unanswered.bin', 'lose']]) {
+    const held = await holdStored()
+    await chooseFiles([[name, 1024]])
+    assert.equal(await held.stored, 201)
+    await listed(name).getByRole('button', {name: 'Cancel'}).click()
+    held.release(outcome)
+    await uploaded(name, 'My files')
+    await item(name).waitFor()
+    await tab.unrouteAll({behavior: 'wait'})
+    await tab.waitForTimeout(300)
+    await uploaded(name, 'My files')
+    if (outcome === 'lose') {
+      const revised = await holdStored()
+      await rowAction(name, 'Upload new version')
+      await tab.locator('input.files-version-input').setInputFiles([{name, mimeType: 'application/octet-stream', buffer: randomBytes(2048)}])
+      assert.equal(await revised.stored, 201)
+      await listed(name).getByRole('button', {name: 'Cancel'}).click()
+      revised.release('lose')
+      await listed(name).getByText('New version uploaded').waitFor()
+      await item(name).locator('.files-col-size', {hasText: '2.0'}).waitFor()
+      await tab.unrouteAll({behavior: 'wait'})
+    }
+    await remove(name)
+    pass(outcome === 'answer' ? 'a file stored before its cancel arrived was shown as uploaded'
+      : 'a file and then a new version, stored before their cancels arrived, were shown as uploaded although the answers were lost')
+  }
+  {
+    // Without a cancel, a lost answer leaves the upload to retry or discard. Discarding must not hide the stored file.
+    const held = await holdStored()
+    await chooseFiles([['discarded.bin', 1024]])
+    await held.stored
+    held.release('lose')
+    await listed('discarded.bin').getByRole('button', {name: 'Discard'}).click()
+    await uploaded('discarded.bin', 'My files')
+    await item('discarded.bin').waitFor()
+    await tab.unrouteAll({behavior: 'wait'})
+    await remove('discarded.bin')
+    pass('discarding an upload whose file was already stored showed it as uploaded')
+  }
+  {
+    const held = await holdStored()
+    await tab.route(service + '/upload?*', route => ['GET', 'DELETE'].includes(route.request().method()) ? route.abort('connectionreset') : route.continue())
+    await chooseFiles([['unknown.bin', 1024]])
+    await held.stored
+    await listed('unknown.bin').getByRole('button', {name: 'Cancel'}).click()
+    held.release('lose')
+    await listed('unknown.bin').getByText('Check the folder to see whether the file was saved.').waitFor()
+    assert.equal(await listed('unknown.bin').getByRole('button').count(), 0)
+    await tab.unrouteAll({behavior: 'wait'})
+    await remove('unknown.bin')
+    pass('a cancel whose result could not be confirmed told the member to check the folder')
+  }
+
   // Cross-application capabilities (prds/files-capabilities.md, C-6) against the clearly identified in-memory Office
   // fixture in host.py: Documents bound and working, Spreadsheets bound but unavailable.
   const bind = ids => tab.evaluate(async ids => {

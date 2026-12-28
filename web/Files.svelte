@@ -4,7 +4,7 @@
   import {ArrowDown, ArrowUp, ChevronRight, Clock, Cloud, Copy, Download, Ellipsis, Eye, File as FileIcon, FileArchive, FileAudio, FileImage, FileText, FileVideo, FileUp,
     Folder as FolderIcon, FolderInput, FolderPlus, HardDrive, History, Info, LayoutGrid, List, Pencil, Plus, RotateCcw, Search, Settings as Gear,
     Link2, Briefcase, Share2, Star, Trash2, Upload, Users, X} from '@lucide/svelte'
-  import {Api, explain, fileSource, save, size, typeLabel, upload, when} from './api'
+  import {Api, explain, failure, fileSource, save, size, typeLabel, upload, when} from './api'
   import FolderPicker from './FolderPicker.svelte'
   import Preview from './Preview.svelte'
   import SettingsDialog from './Settings.svelte'
@@ -451,6 +451,14 @@
 
   function touch(task: Task) { tasks = tasks.map(t => t.key === task.key ? {...task} : t) }
 
+  function stored(task: Task) {
+    task.status = 'done'
+    touch(task)
+    if (view === 'files' && (folderId ?? 'root') === task.parent) void load()
+    else if (view === 'recent') void load()
+    void refreshUsage()
+  }
+
   async function start(task: Task) {
     task.status = 'uploading'
     task.error = undefined
@@ -458,13 +466,9 @@
     touch(task)
     try {
       await upload(api, task, () => touch(task))
-      task.status = 'done'
-      touch(task)
-      if (view === 'files' && (folderId ?? 'root') === task.parent) void load()
-      else if (view === 'recent') void load()
-      void refreshUsage()
+      stored(task)
     } catch (e) {
-      // cancel() has already marked the listed copy of this task, so ask the shared signal.
+      // cancel() marks the listed copy of this task and settles its result, so ask the shared signal.
       if (task.controller.signal.aborted) void refreshUsage()
       else {
         task.status = 'failed'
@@ -478,11 +482,26 @@
 
   async function cancel(task: Task) {
     task.status = 'cancelled'
+    task.error = undefined
     task.controller?.abort()
     touch(task)
-    if (task.uploadId) await api.send('DELETE', `/upload?id=${task.uploadId}`).catch(() => {})
+    if (task.uploadId) await discard(task)
     void refreshUsage()
     pump()
+  }
+
+  /** Discard a cancelled upload. The service may have stored the file first, even if its answer never arrived. */
+  async function discard(task: Task) {
+    try { await api.send('DELETE', `/upload?id=${task.uploadId}`); return } catch { /* stored, expired or unreachable */ }
+    try {
+      if ((await api.get<{completed?: Node}>('/upload', {id: task.uploadId})).completed) return stored(task)
+    } catch (e) {
+      if (failure(e).status === 404) return
+    }
+    // Not discarded. Without a completion request it only waits to expire; with one, the file may still be stored.
+    if (!task.completing || tasks.find(t => t.key === task.key)?.status !== 'cancelled') return
+    task.error = 'Files could not confirm the cancellation. Check the folder to see whether the file was saved.'
+    touch(task)
   }
 
   function retry(task: Task) { task.status = 'queued'; touch(task); pump() }
@@ -793,7 +812,7 @@
             <div class="files-task">
               <span class="files-task-name">{task.name}</span>
               <span class="files-task-state">
-                {#if task.status === 'uploading'}{percent(task)}%{:else if task.status === 'queued'}Waiting{:else if task.status === 'done'}{task.replace ? 'New version uploaded' : `Uploaded to ${task.parentName}`}{:else if task.status === 'cancelled'}Cancelled{:else}{task.error}{/if}
+                {#if task.status === 'uploading'}{percent(task)}%{:else if task.status === 'queued'}Waiting{:else if task.status === 'done'}{task.replace ? 'New version uploaded' : `Uploaded to ${task.parentName}`}{:else if task.status === 'cancelled'}{task.error ?? 'Cancelled'}{:else}{task.error}{/if}
               </span>
             </div>
             <progress max="100" value={percent(task)} aria-label={`${task.name} upload progress`}></progress>

@@ -105,6 +105,8 @@ export async function upload(api: Api, task: Task, progress: () => void): Promis
     progress()
   }
   signal.throwIfAborted()
+  task.completing = true
+  progress()
   return api.send<Node>('POST', `/upload/complete?id=${task.uploadId}`)
 }
 

@@ -34,6 +34,8 @@ export type Sort = 'name' | 'modified' | 'size'
 export type Task = {
   key: string; file: File; parent: string; parentName: string; name: string; size: number; sent: number; replace?: string
   status: 'queued' | 'uploading' | 'done' | 'failed' | 'cancelled'; error?: string; uploadId?: string; controller?: AbortController
+  /** The service was asked to store the file. */
+  completing?: boolean
 }
 export type Revision = {number: number; size: number; contentType: string; createdAt: string; byMe: boolean; current: boolean}
 type ShareLabel = {displayName?: string; disambiguator?: string}
