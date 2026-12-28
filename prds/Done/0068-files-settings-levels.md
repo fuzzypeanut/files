@@ -1,6 +1,6 @@
 # PRD 0068 — Files: settings levels
 
-Status: **In progress.** Applies [server, organization and personal settings (0066)](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/prds/Todo/0066-settings-levels.md) to Files. The [Files PRD](../Done/0013-files-native.md) holds the shared context.
+Status: **Done on 2026-12-28** in [Files #26](https://github.com/fuzzypeanut/files/pull/26). The [service and browser suites](https://github.com/fuzzypeanut/files/actions/runs/52167687139) and the [signed installation](https://github.com/fuzzypeanut/files/actions/runs/52167687130) passed on AMD64. Applies [server, organization and personal settings (0066)](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/prds/Todo/0066-settings-levels.md) to Files. The [Files PRD](0013-files-native.md) holds the shared context.
 
 ## Current state
 
@@ -225,5 +225,14 @@ packages, inventory unchanged) passed. The suites passed with these PASS lines.
 | Mixed versions | 3 | F-6 |
 | Browser | 41 | F-3, F-4 |
 
-The signed installation on this pin runs in the Release workflow of the pull
-request. The PRD stays in Todo until it passes.
+The [signed installation](https://github.com/fuzzypeanut/files/actions/runs/52167687130)
+on this pin passed at `5963b23`. It covers the live deletion review, the applied
+settings and a member's choice at the organization maximum.
+
+## Shared settings requirements (platform PRD 0066)
+
+| Requirement | Files | Check |
+| --- | --- | --- |
+| S-9 | Files settings states that administrators with diagnostic access can view these settings. | Browser suite |
+| S-10 | Requests and a cleanup pass that is already running use a changed limit within five seconds. | `FP_TEST_SUITE=policy-races` |
+| S-11 | One account keeps separate choices in two organizations, and an administrator of one is refused in the other. | Service and policy suites |

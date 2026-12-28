@@ -4,7 +4,7 @@ Product requirements for Files. They were moved here from the [platform reposito
 
 ## Open
 
-- [0068 Files: settings levels](Todo/0068-files-settings-levels.md)
+None.
 
 ## Done
 
@@ -13,6 +13,7 @@ Product requirements for Files. They were moved here from the [platform reposito
 - [0013 Native Files](Done/0013-files-native.md)
 - [0047 Files storage and administration follow-ups](Done/0047-files-storage-and-administration.md)
 - [0048 Files increment 4: interoperability](Done/0048-files-interoperability.md)
+- [0068 Files: settings levels](Done/0068-files-settings-levels.md)
 
 ## Conventions
 

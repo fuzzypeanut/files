@@ -170,6 +170,7 @@
     {/if}
     <p id="{id}-age" class="files-share-hint">{limits(age)}</p>
     <p class="files-share-hint">The current version of a file is always kept.</p>
+    <p class="files-share-hint">Administrators with diagnostic access can view these settings.</p>
     </fieldset>
     {#if error}<p class="files-dialog-error" role="alert">{error}</p>{/if}
     {#if notice}<p class="files-notice" role="status">{notice}</p>{/if}

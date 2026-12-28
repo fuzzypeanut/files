@@ -381,6 +381,7 @@ try {
   await settings.getByText('Server maximum 20. Organization no limit. Effective setting 20 (your server).').waitFor()
   await settings.getByText('Every version is kept for at least 14 days, even beyond this count.').waitFor()
   await settings.getByText(/storage, set by your organization/).waitFor()
+  await settings.getByText('Administrators with diagnostic access can view these settings.').waitFor()
   assert.equal(await settings.getByLabel('Versions to keep for each file').inputValue(), '25')
   await settings.getByRole('button', {name: 'Close'}).click()
   await tab.getByRole('button', {name: 'Dismiss notice'}).click()
