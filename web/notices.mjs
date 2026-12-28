@@ -94,7 +94,10 @@ function reviewed(name, version, directories) {
   const found = directories.map(directory => path.join(directory, `${name.replace('/', '__')}-${version}.txt`)).find(existsSync);
   if (!found) return null;
   const [preamble, ...sections] = read(found).split(RULE + '\n');
-  const exports = preamble.match(/^Reviewed exports: ([^.]+)\./m)?.[1].split(/,\s*/);
+  const exports = preamble.match(/^Reviewed exports: ([^.]+)\.\s*$/m)?.[1].split(/,\s*/);
+  if (exports ? !exports.every(name => /^[\w$]+$/.test(name)) : /reviewed exports?\b/i.test(preamble)) {
+    throw new Error(`${found}: expected "Reviewed exports: a, b." with a comma after each name and a period at the end`);
+  }
   return sections.map(section => {
     const heading = section.match(/^(\S+) (\S+) \((.+)\)\n/);
     if (!heading) throw new Error(`${found}: a section needs a line "name version (license)"`);
