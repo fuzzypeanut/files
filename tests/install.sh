@@ -58,14 +58,8 @@ docker build -q -t fp-ci-browser:local -f "$platform/components/shell/tests/Dock
 
 step 'Installing the platform with its own installer (Compose)'
 started=$(date +%s)
-# CI logs are public, and the installer ends with the first administrator's one-time enrollment invitation. The log gets
-# the output without any line that is only such a 43-character token; the check fails if the invitation shows anyway.
-bash "$platform/tools/installer/suite.sh" install 2>&1 | tee "$work/install.out" |
-    sed -u -E '/^[[:space:]]*[A-Za-z0-9_-]{43}[[:space:]]*$/d' | tee "$work/install.log"
-shown=0
-grep -qF -f "$FP_HOME/runtime/credentials/enrollment-invitation" "$work/install.log" || shown=$?
-[[ -s "$FP_HOME/runtime/credentials/enrollment-invitation" && $shown == 1 ]] ||
-    { echo 'FAIL the log shows the enrollment invitation, or that could not be checked' >&2; exit 1; }
+source tests/withhold.sh
+run_withheld "$work/install.out" bash "$platform/tools/installer/suite.sh" install
 echo "PASS the platform installed in $(( $(date +%s) - started )) s"
 # The installation's object-storage credential, which the operator gives Files (the installer's own Files receives it as
 # an operator input; an administrator enters it when installing from a source). Only the storage service's user reads it.

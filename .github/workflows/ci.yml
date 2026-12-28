@@ -20,6 +20,8 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
+      - name: The installer's output is printed without the invitation
+        run: bash tests/withhold-test.sh
       - name: Build the workload and module images
         run: |
           docker build -t fp-files:ci .
