@@ -34,26 +34,51 @@ function comments(source) {
 const texts = (directory, pattern) => readdirSync(directory).filter(name => pattern.test(name)).sort()
   .map(name => read(directory, name).trim()).filter(Boolean).join('\n\n') || null;
 
+/** Wording that only the license itself has. A copyright line, a license name or a link is not its text. */
+const WORDING = new RegExp([
+  'permission is hereby granted', // MIT, BSL-1.0, OFL-1.1, Unicode
+  'permission to use, copy, modify,? (and|and/or|&) ?(or )?distribute', // ISC, 0BSD
+  'permission is granted to anyone to use this software', // Zlib
+  'redistribution and use in source and binary forms', // BSD
+  'terms and conditions for use, reproduction, and distribution', // Apache-2.0
+  'mozilla public license.* covered software', // MPL-2.0
+  'this is free and unencumbered software', // Unlicense
+  'creative commons.*(affirmer|licensed material)', // CC0-1.0, CC-BY
+  'each contributor licenses you', // BlueOak-1.0.0
+  'data recipient may use, modify, and share', // CDLA-Permissive-2.0
+  'gnu (lesser |affero )?general public license.*terms and conditions', // GPL, LGPL, AGPL
+].join('|'), 'i');
+const licensing = text => WORDING.test(text.replace(/[\s>*#"]+/g, ' '));
+
 /** The attribution of a package. It never stands for the license. */
 const noticeText = directory => texts(directory, /^notice([.-].*)?$/i);
 
-/** The license files of a package, or the license section of its README. */
+/** The license files of a package, or the license section of its README. Null when neither has a license's wording. */
 export function licenseText(directory) {
-  const files = texts(directory, /^(licen[cs]e|copying|ofl)([.-].*)?$/i);
-  if (files) return files;
+  const files = texts(directory, /^(licen[cs]e|copying|ofl)([.-].*)?(?<!\.([cm]?[jt]sx?|json|map|css))$/i);
+  if (files && licensing(files)) return files;
   const readme = readdirSync(directory).sort().find(name => /^readme(\.|$)/i.test(name));
   const section = readme && read(directory, readme).split(/^#+ *licen[cs]e.*$/im)[1]?.trim();
-  // A bare license name or link is not its text.
-  return section && /permission is hereby granted/i.test(section) ? section : null;
+  return section && licensing(section) ? section : null;
 }
 
-/** Whether a script at `file`, or in that directory, imports the package `name`. */
-function usedIn(file, name) {
-  if (!existsSync(file) || path.basename(file) === 'node_modules') return false;
-  if (statSync(file).isDirectory()) return readdirSync(file).some(entry => usedIn(path.join(file, entry), name));
+/** The script at `file`, or in that directory, that imports the package `name`. */
+function user(file, name) {
+  if (!existsSync(file) || path.basename(file) === 'node_modules') return null;
+  if (statSync(file).isDirectory()) {
+    for (const entry of readdirSync(file).sort()) {
+      const found = user(path.join(file, entry), name);
+      if (found) return found;
+    }
+    return null;
+  }
   return /(^[^.]+|(?<!\.d)\.([cm]?[jt]s|svelte))$/.test(path.basename(file)) &&
-    new RegExp(`(?:from|import|require)\\s*\\(?\\s*['"\`]${name.replaceAll('.', '\\.')}[/'"\`]`).test(readFileSync(file, 'utf8'));
+    new RegExp(`(?:from|import|require)\\s*\\(?\\s*['"\`]${name.replaceAll('.', '\\.')}[/'"\`]`).test(readFileSync(file, 'utf8')) ? file : null;
 }
+
+/** Print each line once: several chunks and plugins may ask about the same package. */
+const printed = new Set();
+const warn = line => { if (!printed.has(line)) { printed.add(line); console.warn(line); } };
 
 /** The sections of a reviewed file: `name version (license)` and the text. */
 function reviewed(name, version, directories) {
@@ -69,7 +94,7 @@ function reviewed(name, version, directories) {
 /**
  * Every package in the chunk: { name, version, license, text, notice, comments, location, embeddedIn }. `text`, its
  * license, and `notice`, its attribution, are null when there is none. Throws when a source map names a package that
- * no reviewed file covers.
+ * no reviewed file covers. A reviewed text for a package itself wins over its files.
  */
 export function bundled(chunk, imports, directories, root = process.cwd()) {
   const rendered = new Map();
@@ -96,7 +121,7 @@ export function bundled(chunk, imports, directories, root = process.cwd()) {
   const describe = (location, extra) => {
     const { name, version, license } = JSON.parse(read(root, location, 'package.json'));
     const own = reviewed(name, version, directories)?.find(section => section.name === name);
-    return { name, version, license, text: licenseText(path.join(root, location)) ?? own?.text ?? null,
+    return { name, version, license, text: own?.text ?? licenseText(path.join(root, location)),
       notice: noticeText(path.join(root, location)), comments: [], location, ...extra };
   };
 
@@ -136,14 +161,21 @@ export function bundled(chunk, imports, directories, root = process.cwd()) {
     // it may still contain another one, unless that is plainly for other parts of the package: a command line tool or a
     // script in the same directory imports it, as Svelte's compiler does. An @types package has no code.
     const own = path.join(root, location);
-    const { bin = {} } = JSON.parse(read(own, 'package.json'));
-    const parts = [...files].map(file => path.relative(own, file).split('/')[0]).concat(Object.values(bin));
+    const { bin } = JSON.parse(read(own, 'package.json'));
+    const tools = typeof bin === 'string' ? [bin] : Object.values(bin ?? {});
+    const parts = [...new Set([...files].map(file => path.relative(own, file).split('/')[0]).concat(tools))];
+    const skipped = [];
     const declared = runtime(location);
     const queue = !declared.some(dependency => imported.has(dependency)) ? declared : declared.filter(dependency => {
       const name = nameIn(dependency.slice(dependency.lastIndexOf('node_modules/') + 'node_modules/'.length));
-      return !imported.has(dependency) && !name.startsWith('@types/') &&
-        ![...new Set(parts)].some(part => usedIn(path.join(own, part), name));
+      if (imported.has(dependency) || name.startsWith('@types/')) return false;
+      const script = parts.map(part => user(path.join(own, part), name)).find(Boolean);
+      if (script) skipped.push(`${name} (${path.relative(own, script)})`);
+      return !script;
     });
+    if (skipped.length) {
+      warn(`Notices of ${host.name} ${host.version}: not listed, because another script of the package imports them: ${skipped.join(', ')}`);
+    }
     while (queue.length) {
       const next = queue.shift();
       if (rendered.has(next) || closures.has(next)) continue;
