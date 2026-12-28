@@ -20,14 +20,16 @@
   let error = $state('')
   let notice = $state('')
 
-  const gib = (bytes: number) => Math.round(bytes / GiB * 100) / 100
+  const gib = (bytes: number) => bytes / GiB
+  const stored = (row: MemberQuota) => gib(row.override ?? row.quota)
+  const capped = (row: MemberQuota) => row.override !== null && row.override > row.quota
 
   function remember(rows: MemberQuota[], replace = false) {
     const known = replace ? [] : [...members]
     for (const row of rows) {
       const index = known.findIndex(item => item.member === row.member)
       if (index >= 0) known[index] = row; else known.push(row)
-      drafts[row.member] = gib(row.quota)
+      drafts[row.member] = stored(row)
     }
     members = known
   }
@@ -75,9 +77,11 @@
     } catch (e) { error = explain(e, 'Check the limit and try again.') } finally { working = false }
   }
 
-  function save(event: SubmitEvent, member: string) {
+  function save(event: SubmitEvent, row: MemberQuota) {
     event.preventDefault()
+    const member = row.member
     const value = drafts[member]
+    if (row.override !== null && value === stored(row)) return
     if (!(value > 0)) { error = 'Enter a limit greater than zero.'; return }
     void change(member, Math.round(value * GiB))
   }
@@ -100,14 +104,23 @@
           <th scope="row"><code>{row.member}</code></th>
           <td>{size(row.used)}{#if row.reserved} · {size(row.reserved)} uploading{/if}</td>
           <td>
-            <form id="{id}-{row.member}" onsubmit={event => save(event, row.member)}>
-              <input class="fp-input" type="number" min="0.01" step="0.01" required bind:value={drafts[row.member]}
+            <form id="{id}-{row.member}" onsubmit={event => save(event, row)}>
+              <input class="fp-input" type="number" min={1 / GiB} step="any" required
+                max={capped(row) ? gib(row.quota) : undefined}
+                aria-describedby="{id}-source-{row.member}" bind:value={drafts[row.member]}
                 aria-label={`Limit in GiB for ${row.member}`} disabled={working}/>
             </form>
-            <small>{row.override === null ? 'Default' : 'Custom'}</small>
+            <small id="{id}-source-{row.member}">
+              {#if capped(row)}
+                Server limit of {gib(row.quota)} GiB applies. Your saved limit is unchanged.
+              {:else}
+                {row.override === null ? 'Default' : 'Custom'}
+              {/if}
+            </small>
           </td>
           <td class="files-admin-actions">
-            <button type="submit" form="{id}-{row.member}" class="fp-button files-button" disabled={working}
+            <button type="submit" form="{id}-{row.member}" class="fp-button files-button"
+              disabled={working || (row.override !== null && drafts[row.member] === stored(row))}
               aria-label={`Save limit for ${row.member}`}>Save</button>
             {#if row.override !== null}
               <button type="button" class="fp-button files-button" disabled={working} aria-label={`Use the default for ${row.member}`}
