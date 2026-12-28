@@ -1,99 +1,159 @@
-// Puts the license texts of the npm packages in a bundle, fonts included, inside the bundle itself (platform PRD 0061,
-// N-1 to N-5), so every copy of the module carries them. The list is what Vite rendered, not a hand-maintained one, and
-// the build fails when a bundled package has no license text.
+// The third-party code in a frontend bundle and its license texts (platform PRD 0061, N-1 to N-5). `notices()` is a Vite
+// plugin that puts the texts inside the bundle, so every copy carries them, and fails the build when one is missing.
+// Nothing here is a hand-maintained list of packages. The sources are:
+//   - the modules Vite rendered, and for each package its license and notice files;
+//   - copyright and license comments in those files and in the sources their source maps carry;
+//   - for a pre-built file, the packages its source map names. The licenses directory beside this file must name each of
+//     them in PACKAGE-VERSION.txt, reviewed for exactly that version. Without a source map or such a file, the runtime
+//     dependencies in package-lock.json are taken instead.
+// Vendored code that has no comment, no source map and no dependency entry cannot be found this way.
+// The platform repository's tools/distribution/notices/notices.mjs is the original; the applications carry copies.
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
-const lock = () => JSON.parse(readFileSync('package-lock.json', 'utf8')).packages;
+const RULE = '-'.repeat(78);
+const read = (...parts) => readFileSync(path.join(...parts), 'utf8');
+const nameIn = rest => rest.split('/').slice(0, rest.startsWith('@') ? 2 : 1).join('/');
 
-/** The directory of the package a module belongs to, named as package-lock.json names it. */
-function packageOf(id) {
+/** The file of a module, and the directory of its package as package-lock.json names it. */
+function locate(id, root) {
   const file = id.replace(/^\0/, '').split('?')[0];
-  const at = file.lastIndexOf('/node_modules/');
-  if (at < 0) return null; // first-party source
-  const parts = file.slice(at + '/node_modules/'.length).split('/');
-  const name = parts.slice(0, parts[0].startsWith('@') ? 2 : 1).join('/');
-  return path.relative(process.cwd(), file.slice(0, at) + '/node_modules/' + name);
+  const at = file.lastIndexOf('/node_modules/') + '/node_modules/'.length;
+  if (at < '/node_modules/'.length) return null; // first-party source
+  return { file, location: path.relative(root, file.slice(0, at) + nameIn(file.slice(at))) };
 }
 
-/** The packages of the rendered modules, each with the packages its own modules import. */
-function rendered(chunk, imports) {
-  const found = new Map();
+/** Comments that name a copyright or a license. */
+function comments(source) {
+  return [...source.matchAll(/\/\*[\s\S]*?\*\/|(?:^[ \t]*\/\/.*(?:\n|$))+/gm)].map(match => match[0].trim())
+    .filter(text => text.length < 20000 && /copyright|licen[cs]ed?\b|©|\(c\)/i.test(text));
+}
+
+/** The license and notice files of a package, or the license section of its README. */
+export function licenseText(directory) {
+  const names = readdirSync(directory).sort();
+  const texts = names.filter(name => /^(licen[cs]e|copying|notice|ofl)([.-].*)?$/i.test(name)).map(name => read(directory, name).trim());
+  if (texts.length) return texts.join('\n\n');
+  const readme = names.find(name => /^readme(\.|$)/i.test(name));
+  const section = readme && read(directory, readme).split(/^#+ *licen[cs]e.*$/im)[1]?.trim();
+  // A bare license name or link is not its text.
+  return section && /permission is hereby granted/i.test(section) ? section : null;
+}
+
+/** The sections of a reviewed file: `name version (license)` and the text. */
+function reviewed(name, version, directories) {
+  const found = directories.map(directory => path.join(directory, `${name.replace('/', '__')}-${version}.txt`)).find(existsSync);
+  if (!found) return null;
+  return read(found).split(RULE + '\n').slice(1).map(section => {
+    const heading = section.match(/^(\S+) (\S+) \((.+)\)\n/);
+    if (!heading) throw new Error(`${found}: a section needs a line "name version (license)"`);
+    return { name: heading[1], version: heading[2], license: heading[3], text: section.slice(heading[0].length).trim() };
+  });
+}
+
+/**
+ * Every package in the chunk: { name, version, license, text, comments, location, embeddedIn }. `text` is null when
+ * there is none. Throws when a source map names a package that no reviewed file covers.
+ */
+export function bundled(chunk, imports, directories, root = process.cwd()) {
+  const rendered = new Map();
   for (const [id, module] of Object.entries(chunk.modules)) {
-    const location = packageOf(id);
+    const at = locate(id, root);
     // The JavaScript of a stylesheet is empty, but its content, for example a font, is in the bundle.
-    if (!location || !(module.renderedLength > 0 || /\.css($|\?)/.test(id))) continue;
-    if (!found.has(location)) found.set(location, new Set());
-    for (const imported of imports(id)) found.get(location).add(packageOf(imported));
+    if (!at || !(module.renderedLength > 0 || /\.css($|\?)/.test(id))) continue;
+    if (!rendered.has(at.location)) rendered.set(at.location, { files: new Set(), imported: new Set() });
+    rendered.get(at.location).files.add(at.file);
+    for (const imported of imports(id)) rendered.get(at.location).imported.add(locate(imported, root)?.location);
   }
-  return found;
-}
-
-/** Adds what a pre-built package, one that imports none of its dependencies, already contains. */
-function withEmbedded(found, packages) {
+  const lock = JSON.parse(read(root, 'package-lock.json')).packages;
+  // Node resolution over the lock file: the nearest node_modules directory that holds the dependency.
   const resolve = (from, name) => {
     for (let base = from; ; base = base.slice(0, Math.max(base.lastIndexOf('/node_modules/'), 0))) {
       const candidate = (base ? base + '/' : '') + 'node_modules/' + name;
-      if (packages[candidate] && existsSync(candidate)) return candidate;
+      if (lock[candidate] && existsSync(path.join(root, candidate))) return candidate;
       if (!base) return null;
     }
   };
-  const runtime = location => Object.keys({ ...packages[location]?.dependencies, ...packages[location]?.optionalDependencies })
-    // A package limited to an operating system or processor is a native Node addon, which no bundle contains.
-    .map(name => resolve(location, name)).filter(found => found && !packages[found].cpu && !packages[found].os);
-  const all = new Set(found.keys());
-  for (const [location, imported] of found) {
+  // A package limited to an operating system or processor is a native Node addon, which no bundle contains.
+  const runtime = location => Object.keys({ ...lock[location]?.dependencies, ...lock[location]?.optionalDependencies })
+    .map(name => resolve(location, name)).filter(found => found && !lock[found].cpu && !lock[found].os);
+  const describe = (location, extra) => {
+    const { name, version, license } = JSON.parse(read(root, location, 'package.json'));
+    const own = reviewed(name, version, directories)?.find(section => section.name === name);
+    return { name, version, license, text: licenseText(path.join(root, location)) ?? own?.text ?? null, comments: [], location, ...extra };
+  };
+
+  const packages = [];
+  const closures = new Map();
+  for (const [location, { files, imported }] of [...rendered].sort()) {
+    const host = describe(location);
+    packages.push(host);
+    const found = new Set();
+    const named = new Set();
+    for (const file of files) {
+      const sources = [readFileSync(file, 'utf8')];
+      if (existsSync(file + '.map')) {
+        const map = JSON.parse(readFileSync(file + '.map', 'utf8'));
+        sources.push(...(map.sourcesContent ?? []).filter(Boolean));
+        for (const source of map.sources) {
+          const vendored = source.match(/^.*(?:^|\/)(?:node_modules|external)\/(.+)$/)?.[1];
+          // A dependency compiled from its own repository may appear as only its src directory.
+          if (vendored?.includes('/') && !vendored.startsWith('src/')) named.add(nameIn(vendored));
+        }
+      }
+      for (const source of sources) for (const text of comments(source)) found.add(text);
+    }
+    host.comments = [...found];
+    named.delete(host.name);
+    const sections = (reviewed(host.name, host.version, directories) ?? []).filter(section => section.name !== host.name);
+    const unnamed = [...named].filter(name => !sections.some(section => section.name === name)).sort();
+    if (unnamed.length) {
+      throw new Error(`${host.name} ${host.version} contains ${unnamed.join(', ')}. Name them, with their license texts, in ` +
+        `${host.name.replace('/', '__')}-${host.version}.txt in the licenses directory`);
+    }
+    if (sections.length) {
+      packages.push(...sections.map(section => ({ ...section, comments: [], embeddedIn: host.name })));
+      continue;
+    }
+    // A package whose modules import none of its dependencies may be pre-built and contain them.
     const queue = runtime(location);
     if (queue.some(dependency => imported.has(dependency))) continue;
     while (queue.length) {
       const next = queue.shift();
-      if (all.has(next)) continue;
-      all.add(next);
+      if (rendered.has(next) || closures.has(next)) continue;
+      closures.set(next, host.name);
       queue.push(...runtime(next));
     }
   }
-  return all;
+  for (const [location, embeddedIn] of closures) packages.push(describe(location, { embeddedIn }));
+  return packages;
 }
 
-/** The license and notice files of a package, or the license section of its README. For a package that publishes
- *  neither, licenses/NAME-VERSION.txt holds its upstream text, so another version needs another look. */
-export function licenseText(directory, reviewed) {
-  const names = readdirSync(directory).sort();
-  const texts = names.filter(name => /^(licen[cs]e|copying|notice|ofl)([.-].*)?$/i.test(name))
-    .map(name => readFileSync(path.join(directory, name), 'utf8').trim());
-  if (texts.length) return texts.join('\n\n');
-  const readme = names.find(name => /^readme(\.|$)/i.test(name));
-  const section = readme && readFileSync(path.join(directory, readme), 'utf8').split(/^#+ *licen[cs]e.*$/im)[1]?.trim();
-  // A bare license name or link is not its text.
-  if (section && /permission is hereby granted/i.test(section)) return section;
-  return reviewed && existsSync(reviewed) ? readFileSync(reviewed, 'utf8').trim() : null;
-}
+/** The imports of a module, from inside a Rollup or Rolldown hook. */
+export const importsOf = context => id => {
+  const module = context.getModuleInfo(id);
+  return module ? [...module.importedIds, ...module.dynamicallyImportedIds] : [];
+};
 
-export function notices() {
+export function notices(directories = [fileURLToPath(new URL('./licenses', import.meta.url))], root = process.cwd()) {
   return {
     name: 'license-notices',
     enforce: 'post',
     generateBundle(_options, bundle) {
-      const packages = lock();
-      const imports = id => {
-        const module = this.getModuleInfo(id);
-        return module ? [...module.importedIds, ...module.dynamicallyImportedIds] : [];
-      };
       for (const chunk of Object.values(bundle)) {
         if (chunk.type !== 'chunk') continue;
-        const users = new Map();
-        const missing = [];
-        for (const location of [...withEmbedded(rendered(chunk, imports), packages)].sort()) {
-          const { name, version, license } = JSON.parse(readFileSync(path.join(location, 'package.json'), 'utf8'));
-          const text = licenseText(location, `licenses/${name.replace('/', '__')}-${version}.txt`);
-          if (!text) missing.push(`${name} ${version} (${license})`);
-          else users.set(text, (users.get(text) ?? new Set()).add(`${name} ${version} (${license})`));
-        }
+        const packages = bundled(chunk, importsOf(this), directories, root);
+        const missing = packages.filter(entry => !entry.text).map(entry => `${entry.name} ${entry.version} (${entry.license})`);
         if (missing.length) throw new Error('No license text for bundled ' + missing.join(', '));
-        if (!users.size) continue;
+        if (!packages.length) continue;
+        const users = new Map();
+        const add = (text, user) => users.set(text, (users.get(text) ?? new Set()).add(user));
+        for (const { name, version, license, text } of packages) add(text, `${name} ${version} (${license})`);
+        for (const { name, version, comments } of packages) for (const text of comments) add(text, `In the source of ${name} ${version}`);
         const sections = [...users].map(([text, names]) => [...names].join(', ') + '\n\n' + text);
         chunk.code += '\n/*! @license\nThird-party software in this file\n\n' +
-          sections.join('\n\n' + '-'.repeat(78) + '\n\n').replaceAll('*/', '* /') + '\n*/\n';
+          sections.join(`\n\n${RULE}\n\n`).replaceAll('*/', '* /') + '\n*/\n';
       }
     },
   };
