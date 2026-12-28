@@ -310,7 +310,8 @@ def verified(previous, index_key):
     """The earlier tree's index, whose signature must verify with this index key."""
     document = json.loads((Path(previous) / "index.json").read_text(encoding="utf-8"))
     if document["signingKey"]["publicKey"] != public_key(index_key):
-        fail("the published index was signed with another index key; see README, Rotating keys")
+        fail("the published index was signed with another index key; see "
+             "https://github.com/fuzzypeanut/fuzzypeanut/blob/main/docs/release-keys.md")
     signature = document["integrity"]["signature"]
     with tempfile.TemporaryDirectory() as work:
         Path(work, "payload").write_bytes(canonical(document))

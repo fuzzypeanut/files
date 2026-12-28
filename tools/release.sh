@@ -200,7 +200,7 @@ no_key_material() {
         fail 'Key material found in the release output'
 }
 
-# The values an operator confirms when adding the source and trusting the publisher (README, "Installing").
+# The values an operator confirms when adding the source and trusting the publisher, as in tests/install.sh.
 operator_values() {
     py -c 'import hashlib, json, subprocess, sys
 from base64 import urlsafe_b64encode
