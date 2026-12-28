@@ -97,6 +97,7 @@ if [[ "$suites" == all || "$suites" == service ]]; then
     step "Service suite against Authorization and the PostgreSQL deployment at $commit"
     bash tests/run.sh
     FP_TEST_SUITE=restored bash tests/run.sh
+    FP_TEST_SUITE=overlap bash tests/run.sh
     FP_TEST_SUITE=administration bash tests/run.sh
     FP_TEST_SUITE=policy bash tests/run.sh
     FP_TEST_SUITE=policy-races bash tests/run.sh

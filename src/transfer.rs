@@ -321,7 +321,7 @@ async fn readable(app: &App, who: &Actor, id: Uuid, revision: Option<i32>) -> Re
 /// A backup can hold the database from before a consolidation and the storage from after it, or the reverse. What is
 /// missing where the restored database expects it is then read from the other place, with the same check.
 pub async fn verified(app: &App, organization: &str, blob: Uuid, seq: i32) -> Result<Bytes, Fault> {
-    let mut retried = false;
+    let (mut retried, mut restored) = (false, false);
     loop {
         let (digest, size, chunk_size, layout, store): (Vec<u8>, i32, i32, String, Option<String>) = sqlx::query_as(
             "SELECT c.sha256, c.size, b.chunk_size, b.layout, b.store FROM chunk c JOIN blob b ON b.id=c.blob WHERE c.blob=$1 AND c.seq=$2")
@@ -337,12 +337,17 @@ pub async fn verified(app: &App, organization: &str, blob: Uuid, seq: i32) -> Re
         let data = match read {
             Err(object_store::Error::NotFound { .. }) if layout == "chunks" && !retried => { retried = true; continue }
             Err(object_store::Error::NotFound { .. }) if layout == "chunks" => content.get_range(organization, blob, start, end).await?,
-            Err(object_store::Error::NotFound { .. }) => content.get(organization, blob, seq).await?,
+            Err(object_store::Error::NotFound { .. }) => { restored = true; content.get(organization, blob, seq).await? }
             other => other?,
         };
         if data.len() != size as usize || Sha256::digest(&data).as_slice() != digest.as_slice() {
             eprintln!("files: integrity check failed for blob {blob} chunk {seq}");
             return Err(CORRUPT);
+        }
+        if restored {
+            // Consolidation then finds the object missing, and writes it again from the chunks.
+            sqlx::query("UPDATE blob SET stale_chunks=true WHERE id=$1 AND layout='object' AND state='ready' AND NOT stale_chunks")
+                .bind(blob).execute(&app.db).await?;
         }
         return Ok(data);
     }

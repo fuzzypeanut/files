@@ -22,7 +22,7 @@ compose() { docker compose -p "$project" -f "$platform/components/deploy/compose
 as_owner() { compose exec -T postgres sh -ec 'PGPASSWORD="$(cat /fixture/second-migration)" psql -X -Atq -U fp_files_m -d fp_files -v ON_ERROR_STOP=1'; }
 as_runtime() { compose exec -T postgres sh -ec 'PGPASSWORD="$(cat /fixture/second-runtime)" psql -X -Atq -U fp_files_r -d "${1:-fp_files}" -v ON_ERROR_STOP=1' sh "$@"; }
 cleanup() {
-    docker rm -f "$project-files" "$project-authorization" "$project-storage" "$project-host" "$project-identity" >/dev/null 2>&1 || true
+    docker rm -f "$project-files" "$project-files-second" "$project-authorization" "$project-storage" "$project-host" "$project-identity" >/dev/null 2>&1 || true
     compose down --volumes >/dev/null 2>&1 || true
     docker volume rm "$volume" >/dev/null 2>&1 || true
     docker run --rm --network none -v "$root:/fixture" --entrypoint sh "$postgres" -ec 'find /fixture -mindepth 1 -delete'
@@ -131,8 +131,9 @@ SQL
     echo 'PASS upgrading a populated database preserves personal choices (including defaults), quotas and tenant isolation'
 fi
 docker run --rm --network "$network" -v "$root/client:/fixture:ro" -e FP_DATABASE_URL_FILE=/fixture/files-migration "$files" migrate
+# start_files [SUFFIX]: another instance on the same database and storage, which gets no requests.
 start_files() {
-    docker run -d --name "$project-files" --network "$network" --network-alias client \
+    docker run -d --name "$project-files${1:-}" --network "$network" --network-alias "client${1:-}" \
         --read-only --cap-drop ALL --security-opt no-new-privileges --memory 256m --cpus 1 \
         -v "$root/client:/run/fp/workload:ro" \
         -v "$root/client/files-storage-credential:/run/fp/application/secrets/files-storage-credential:ro" \
@@ -155,13 +156,12 @@ check_contract() {
 if [ "${FP_TEST_SUITE:-api}" = restored ]; then
     run_phase mismatched
     as_owner <<'SQL'
-UPDATE blob SET layout='chunks', consolidate_after=clock_timestamp()+interval '1 hour' FROM node
-    WHERE node.blob=blob.id AND node.name LIKE 'early-%';
+UPDATE blob SET layout='chunks' FROM node WHERE node.blob=blob.id AND node.name LIKE 'early-%';
+UPDATE blob SET consolidate_after=clock_timestamp()+interval '1 hour';
 SQL
     run_phase rescued
     as_owner <<'SQL'
-UPDATE blob SET consolidate_after=NULL FROM node WHERE node.blob=blob.id AND node.name LIKE 'early-%';
-UPDATE blob SET stale_chunks=true FROM node WHERE node.blob=blob.id AND node.name LIKE 'late-%';
+UPDATE blob SET consolidate_after=NULL;
 SQL
     for _ in {1..60}; do
         waiting=$(echo "SELECT count(*) FROM blob WHERE layout='chunks' OR stale_chunks;" | as_owner)
@@ -170,6 +170,14 @@ SQL
     done
     [[ $waiting == 0 ]] || { on_failure; echo "FAIL $waiting blobs were not consolidated" >&2; exit 1; }
     run_phase healed
+    exit 0
+fi
+
+# Two instances on one database and storage, as while a Pod is replaced.
+if [ "${FP_TEST_SUITE:-api}" = overlap ]; then
+    start_files -second
+    run_phase overlap
+    docker logs "$project-files-second" 2>&1 | grep -v 'already being consolidated' | tail -5
     exit 0
 fi
 

@@ -41,15 +41,18 @@ async fn run(app: &App, sweep: bool) -> anyhow::Result<()> {
     sqlx::query("DELETE FROM retention_protection WHERE until_at <= now()").execute(&app.db).await?;
     crate::retention::apply_retention(app).await.map_err(|fault| anyhow::anyhow!(fault.1))?;
     // Content of an external destination the operator withdrew (PRD 0048) waits until it is approved again.
-    let doomed: Vec<(Uuid, String, i32, bool, Option<String>, Option<String>)> = sqlx::query_as("SELECT id, organization, chunks,
-            layout='chunks' OR stale_chunks, multipart, store FROM blob WHERE state='deleting' AND (store IS NULL OR store = ANY($1))
+    let doomed: Vec<(Uuid, String, i32, Option<String>, Option<String>)> = sqlx::query_as("SELECT id, organization, chunks,
+            multipart, store FROM blob WHERE state='deleting' AND (store IS NULL OR store = ANY($1))
         ORDER BY store IS NOT NULL, created_at LIMIT 50").bind(app.stores()).fetch_all(&app.db).await?;
-    for (blob, organization, chunks, has_chunks, multipart, store) in doomed {
+    for (blob, organization, chunks, multipart, store) in doomed {
         let Ok(content) = app.store(store.as_deref()) else { continue };
-        // The complete object (PRD 0047 R2), any chunks not yet removed, and an unfinished multipart upload.
+        // Whoever still writes this content removes what it wrote; the rest waits for the next pass.
+        let Some(_claim) = crate::consolidate::claim(app, blob).await? else { continue };
+        // The complete object (PRD 0047 R2), an unfinished multipart upload and the chunks. A restored record can say
+        // that there are no chunks although they are there.
         let mut removed = content.delete_object(&organization, blob).await.is_ok();
         if let Some(id) = multipart { removed &= content.abort_object(&organization, blob, &id).await.is_ok() }
-        if has_chunks { removed &= crate::consolidate::remove_chunks(app, store.as_deref(), &organization, blob, chunks).await.is_ok() }
+        removed &= crate::consolidate::remove_chunks(app, store.as_deref(), &organization, blob, chunks).await.is_ok();
         if removed {
             sqlx::query("DELETE FROM blob WHERE id=$1 AND state='deleting'").bind(blob).execute(&app.db).await?;
         }

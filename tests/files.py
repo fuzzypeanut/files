@@ -4,6 +4,7 @@ All identities and files are synthetic. Each phase prints PASS lines for the evi
 import base64
 import concurrent.futures
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
@@ -357,11 +358,41 @@ def consolidation():
     wait(lambda: not stored(copy_dir) and not any(stored(d) for d in dirs), "removal of deleted files' complete objects", 120)
     print("PASS deleting consolidated files permanently removes their objects")
 
+def overlap():
+    """Two instances consolidate and delete on one database and storage: no content that is still used is removed."""
+    ready()
+    for turn in range(3):
+        before = blobs()
+        names = [f"overlap-{turn}-{number}" for number in range(300)]
+        with concurrent.futures.ThreadPoolExecutor(8) as pool:
+            nodes = dict(zip(names, pool.map(lambda name: upload(name, name.encode())["id"], names)))
+        gone = [nodes.pop(name) for name in names[::10]]
+        for start in range(0, len(gone), 10):
+            api("POST", "/nodes/trash", dict(ids=gone[start:start + 10]))
+            api("POST", "/nodes/delete", dict(ids=gone[start:start + 10]))
+        done = lambda: len(blobs() - before) == len(nodes) and all(stored(blob) == ["object"] for blob in blobs() - before)
+        deadline = time.time() + 150
+        while not done() and time.time() < deadline:
+            time.sleep(1)
+        # A late deletion by the slower instance.
+        time.sleep(3)
+        with concurrent.futures.ThreadPoolExecutor(8) as pool:
+            lost = [name for name, right in pool.map(lambda item: (item[0], _reads(*item)), nodes.items()) if not right]
+        assert not lost, f"{len(lost)} of {len(nodes)} files lost their content: {lost[:5]}"
+        assert done(), "not every file was consolidated, or deleted content is left"
+    print("PASS two instances consolidate 900 single-chunk files and delete some: every remaining file is complete, and nothing else is left")
+
+def _reads(name, node):
+    try:
+        return download(node) == name.encode()
+    except (AssertionError, OSError, http.client.HTTPException):
+        return False
+
 def mismatched():
     """Backups that hold the database from before a consolidation and the storage from after it (early), or the reverse (late)."""
     ready()
     contents = {}
-    for when in ("early", "late"):
+    for when in ("early", "late", "late-unread"):
         for name, data in (("large", os.urandom(2 * CHUNK + 777)), ("small", b"one chunk of text")):
             before = blobs()
             node = upload(f"{when}-{name}.bin", data)
@@ -384,6 +415,11 @@ def _identical(contents):
 
 def rescued():
     contents = load_state()["contents"]
+    unread = {name: contents.pop(name) for name in list(contents) if name.startswith("late-unread")}
+    save_state(contents=contents, unread=unread)
+    ids = [content["id"] for content in unread.values()]
+    api("POST", "/nodes/trash", dict(ids=ids))
+    api("POST", "/nodes/delete", dict(ids=ids))
     _identical(contents)
     for when in ("early", "late"):
         node, data = contents[f"{when}-large"]["id"], (root / f"{when}-large").read_bytes()
@@ -411,6 +447,9 @@ def healed():
     wait(lambda: all(stored(c["blob"]) == ["object"] for c in contents.values()), "consolidation of rescued content", 60)
     _identical(contents)
     print("PASS rescued content is consolidated again; chunks that are the only copy are not deleted as leftovers")
+    unread = load_state()["unread"]
+    wait(lambda: not any(stored(c["blob"]) for c in unread.values()), "removal of deleted content", 120)
+    print("PASS permanent deletion removes chunks that the restored record does not name")
     lost = contents["early-small"]
     (namespace("org-first") / lost["blob"] / "object").unlink()
     assert api("GET", "/content/chunk", params=dict(id=lost["id"], seq=0), expected=503)["code"] == "STORAGE_UNAVAILABLE"
@@ -1564,7 +1603,7 @@ def external():
     wait(lambda: not external_objects(), "removal of the deleted external folder's content", 120)
     print("PASS E-15 deleting an external folder removes its grants and items, and its content leaves the bucket")
 
-phases = dict(expired_receipt=expired_receipt, personal_retention=personal_retention, personal_withdrawn=personal_withdrawn, external=external, administration=administration, administration_withdrawn=administration_withdrawn, consolidation=consolidation, mismatched=mismatched, rescued=rescued, healed=healed, capabilities=capabilities, capabilities_withdrawn=capabilities_withdrawn, used_bytes=used_bytes, sharing=sharing, groups=groups, groups_withdrawn=groups_withdrawn, revisions=revisions, retention=retention,
+phases = dict(expired_receipt=expired_receipt, personal_retention=personal_retention, personal_withdrawn=personal_withdrawn, external=external, administration=administration, administration_withdrawn=administration_withdrawn, consolidation=consolidation, mismatched=mismatched, overlap=overlap, rescued=rescued, healed=healed, capabilities=capabilities, capabilities_withdrawn=capabilities_withdrawn, used_bytes=used_bytes, sharing=sharing, groups=groups, groups_withdrawn=groups_withdrawn, revisions=revisions, retention=retention,
               retention_applied=retention_applied, quota_override=quota_override, quota_default=quota_default, archives=archives, ui_seed=ui_seed, ui_verify=ui_verify, prepare=prepare, setup=setup, transfer=transfer, structure=structure, isolation=isolation, quota=quota,
               interrupted=interrupted, resumed=resumed, expiring=expiring, expired=expired, performance=performance,
               outage=outage, recovered=recovered, withdrawn=withdrawn, webdav=webdav, webdav_quota=webdav_quota,
