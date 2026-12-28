@@ -8,7 +8,7 @@
 //     dependencies in package-lock.json are taken instead.
 // Vendored code that has no comment, no source map and no dependency entry cannot be found this way.
 // The platform repository's tools/distribution/notices/notices.mjs is the original; the applications carry copies.
-import { existsSync, readFileSync, readdirSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -30,15 +30,29 @@ function comments(source) {
     .filter(text => text.length < 20000 && /copyright|licen[cs]ed?\b|©|\(c\)/i.test(text));
 }
 
-/** The license and notice files of a package, or the license section of its README. */
+/** The texts of the package's files whose names match. */
+const texts = (directory, pattern) => readdirSync(directory).filter(name => pattern.test(name)).sort()
+  .map(name => read(directory, name).trim()).filter(Boolean).join('\n\n') || null;
+
+/** The attribution of a package. It never stands for the license. */
+const noticeText = directory => texts(directory, /^notice([.-].*)?$/i);
+
+/** The license files of a package, or the license section of its README. */
 export function licenseText(directory) {
-  const names = readdirSync(directory).sort();
-  const texts = names.filter(name => /^(licen[cs]e|copying|notice|ofl)([.-].*)?$/i.test(name)).map(name => read(directory, name).trim());
-  if (texts.length) return texts.join('\n\n');
-  const readme = names.find(name => /^readme(\.|$)/i.test(name));
+  const files = texts(directory, /^(licen[cs]e|copying|ofl)([.-].*)?$/i);
+  if (files) return files;
+  const readme = readdirSync(directory).sort().find(name => /^readme(\.|$)/i.test(name));
   const section = readme && read(directory, readme).split(/^#+ *licen[cs]e.*$/im)[1]?.trim();
   // A bare license name or link is not its text.
   return section && /permission is hereby granted/i.test(section) ? section : null;
+}
+
+/** Whether a script at `file`, or in that directory, imports the package `name`. */
+function usedIn(file, name) {
+  if (!existsSync(file) || path.basename(file) === 'node_modules') return false;
+  if (statSync(file).isDirectory()) return readdirSync(file).some(entry => usedIn(path.join(file, entry), name));
+  return /(^[^.]+|(?<!\.d)\.([cm]?[jt]s|svelte))$/.test(path.basename(file)) &&
+    new RegExp(`(?:from|import|require)\\s*\\(?\\s*['"\`]${name.replaceAll('.', '\\.')}[/'"\`]`).test(readFileSync(file, 'utf8'));
 }
 
 /** The sections of a reviewed file: `name version (license)` and the text. */
@@ -53,8 +67,9 @@ function reviewed(name, version, directories) {
 }
 
 /**
- * Every package in the chunk: { name, version, license, text, comments, location, embeddedIn }. `text` is null when
- * there is none. Throws when a source map names a package that no reviewed file covers.
+ * Every package in the chunk: { name, version, license, text, notice, comments, location, embeddedIn }. `text`, its
+ * license, and `notice`, its attribution, are null when there is none. Throws when a source map names a package that
+ * no reviewed file covers.
  */
 export function bundled(chunk, imports, directories, root = process.cwd()) {
   const rendered = new Map();
@@ -81,7 +96,8 @@ export function bundled(chunk, imports, directories, root = process.cwd()) {
   const describe = (location, extra) => {
     const { name, version, license } = JSON.parse(read(root, location, 'package.json'));
     const own = reviewed(name, version, directories)?.find(section => section.name === name);
-    return { name, version, license, text: licenseText(path.join(root, location)) ?? own?.text ?? null, comments: [], location, ...extra };
+    return { name, version, license, text: licenseText(path.join(root, location)) ?? own?.text ?? null,
+      notice: noticeText(path.join(root, location)), comments: [], location, ...extra };
   };
 
   const packages = [];
@@ -116,9 +132,18 @@ export function bundled(chunk, imports, directories, root = process.cwd()) {
       packages.push(...sections.map(section => ({ ...section, comments: [], embeddedIn: host.name })));
       continue;
     }
-    // A package whose modules import none of its dependencies may be pre-built and contain them.
-    const queue = runtime(location);
-    if (queue.some(dependency => imported.has(dependency))) continue;
+    // A package whose modules import none of its dependencies may be pre-built and contain them. If they import some,
+    // it may still contain another one, unless that is plainly for other parts of the package: a command line tool or a
+    // script in the same directory imports it, as Svelte's compiler does. An @types package has no code.
+    const own = path.join(root, location);
+    const { bin = {} } = JSON.parse(read(own, 'package.json'));
+    const parts = [...files].map(file => path.relative(own, file).split('/')[0]).concat(Object.values(bin));
+    const declared = runtime(location);
+    const queue = !declared.some(dependency => imported.has(dependency)) ? declared : declared.filter(dependency => {
+      const name = nameIn(dependency.slice(dependency.lastIndexOf('node_modules/') + 'node_modules/'.length));
+      return !imported.has(dependency) && !name.startsWith('@types/') &&
+        ![...new Set(parts)].some(part => usedIn(path.join(own, part), name));
+    });
     while (queue.length) {
       const next = queue.shift();
       if (rendered.has(next) || closures.has(next)) continue;
@@ -149,7 +174,9 @@ export function notices(directories = [fileURLToPath(new URL('./licenses', impor
         if (!packages.length) continue;
         const users = new Map();
         const add = (text, user) => users.set(text, (users.get(text) ?? new Set()).add(user));
-        for (const { name, version, license, text } of packages) add(text, `${name} ${version} (${license})`);
+        for (const { name, version, license, text, notice } of packages) {
+          add([text, notice].filter(Boolean).join('\n\n'), `${name} ${version} (${license})`);
+        }
         for (const { name, version, comments } of packages) for (const text of comments) add(text, `In the source of ${name} ${version}`);
         const sections = [...users].map(([text, names]) => [...names].join(', ') + '\n\n' + text);
         chunk.code += '\n/*! @license\nThird-party software in this file\n\n' +
