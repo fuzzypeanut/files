@@ -269,7 +269,8 @@ async fn main() -> Result<()> {
     let bundle = Path::new(BUNDLE);
     let config: Config = serde_json::from_slice(&fs::read(bundle.join("application.json"))?)?;
     let ca_path = bundle.join("gateway-ca.crt");
-    let options = config.database_url.parse::<PgConnectOptions>()?.ssl_mode(PgSslMode::VerifyFull).ssl_root_cert(&ca_path);
+    let options = config.database_url.parse::<PgConnectOptions>()?.ssl_mode(PgSslMode::VerifyFull).ssl_root_cert(&ca_path)
+        .options([("fp.retention_policy", "v1")]);
     let db = PgPoolOptions::new().max_connections(16).connect_with(options).await?;
     let authorization = Client::new(&config.authorization_origin, &fs::read(&ca_path)?)
         .map_err(|_| anyhow::anyhow!("invalid Authorization configuration"))?;
@@ -323,9 +324,13 @@ async fn main() -> Result<()> {
         // PRD 0048 increment 2: external folders on operator-approved destinations.
         .route(&route("/admin/external"), get(external::list).post(external::create).put(external::update).delete(external::remove))
         .route(&route("/admin/external/access"), put(external::grant).delete(external::revoke))
+        .route(&route("/retention"), get(retention::summary))
+        .route(&route("/retention/notice"), put(retention::acknowledge))
         .route(&route("/settings"), get(retention::settings).put(retention::save_settings))
+        .route(&route("/settings/{level}"), get(retention::managed::get_policy).put(retention::managed::put_policy))
         .route(&route("/settings/personal"), get(retention::personal).put(retention::write_personal))
         .route(&route("/settings/effective"), get(retention::effective))
+        .route(&route("/settings/diagnosis/{member}"), get(retention::managed::diagnose))
         .route(&route("/shared"), get(nodes::shared))
         .route(&route("/shares"), get(nodes::shares).post(nodes::share).delete(nodes::unshare))
         .route(&route("/shares/recipients"),
@@ -373,8 +378,19 @@ async fn quota_command(args: Vec<String>) -> Result<()> {
         ["set", organization, member, bytes] => {
             let bytes: i64 = bytes.parse()?;
             ensure!(bytes > 0, "quota must be positive");
+            // Serialize with server policy changes just as the administration route does.
+            // The CLI has database access only. The configured server maximum has
+            // already been checked against the storage profile when it was saved.
+            let mut tx = db.begin().await?;
+            retention::limits::share(&mut tx).await.map_err(|fault| anyhow::anyhow!("{}", fault.2))?;
+            let limits = retention::limits::load(&mut tx, organization).await
+                .map_err(|fault| anyhow::anyhow!("{}", fault.2))?;
+            if let Some(cap) = limits.server_quota_limit() {
+                ensure!(bytes <= cap, "quota exceeds the server maximum of {cap} bytes");
+            }
             sqlx::query("INSERT INTO quota (organization,owner,bytes) VALUES ($1,$2,$3) ON CONFLICT (organization,owner) DO UPDATE SET bytes=excluded.bytes")
-                .bind(organization).bind(Uuid::parse_str(member)?).bind(bytes).execute(&db).await?;
+                .bind(organization).bind(Uuid::parse_str(member)?).bind(bytes).execute(&mut *tx).await?;
+            tx.commit().await?;
             println!("{}", json!({"organization": organization, "member": member, "bytes": bytes}));
         }
         _ => anyhow::bail!("usage: quota show ORG | quota set ORG MEMBER BYTES|default"),

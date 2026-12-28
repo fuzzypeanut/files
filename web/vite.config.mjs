@@ -1,5 +1,6 @@
 import {defineConfig} from 'vite'
 import {svelte, vitePreprocess} from '@sveltejs/vite-plugin-svelte'
+import {notices} from './notices.mjs'
 
 // The signed entry carries its stylesheet as a constructable sheet: the Shell CSP forbids inline <style>.
 export default defineConfig({
@@ -13,7 +14,7 @@ export default defineConfig({
       entry.code += '\nconst filesStyles = ' + JSON.stringify(String(css[0].source)) + ';\n'
       delete bundle[css[0].fileName]
     }
-  }],
+  }, notices()],
   build:{
     target:'es2022',
     minify:'esbuild',
