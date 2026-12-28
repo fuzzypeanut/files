@@ -189,12 +189,20 @@ The owner confirmed these on 2026-12-27.
 | F-2 and F-3 | A member who keeps one version under a 60-day minimum loses a version only after 60 days. With a server and an organization minimum, the stricter one applies, and removing it leaves the other. Warnings count exactly the versions released by a lower count or a removed minimum. An external folder keeps 25 versions and is in no warning. | `FP_TEST_SUITE=policy-floor bash tests/run.sh` |
 | F-6 | A dev.10 worker cannot delete a younger version by count either. | Mixed suite, with a member who keeps one version |
 
-## Known limitation
+## Known limitations
 
 Any change to the affected versions or trash between the warning and the
 confirmation returns `STALE_CONFIRMATION`, so an administrator of a busy
 organization may need to review the warning more than once. This fails safely:
 nothing is deleted.
+
+After a rollback to a release without these settings, a cleanup pass of the old
+worker stops at the first trash item or version that a minimum still covers but
+the member's own choice would delete. The rest of that pass does not run,
+including other expired items and the removal of deleted content from storage.
+Each later pass stops in the same way until the minimum no longer covers the
+item or the current release runs again. Nothing covered by the minimum is
+deleted, but storage is not released in the meantime.
 
 ## Mainline pin, 2026-12-27
 
@@ -234,5 +242,5 @@ settings and a member's choice at the organization maximum.
 | Requirement | Files | Check |
 | --- | --- | --- |
 | S-9 | Files settings states that administrators with diagnostic access can view these settings. | Browser suite |
-| S-10 | Requests and a cleanup pass that is already running use a changed limit within five seconds. | `FP_TEST_SUITE=policy-races` |
+| S-10 | New requests use a changed limit within five seconds. The wait for the next scheduled cleanup pass, 30 seconds, is not included. | `FP_TEST_SUITE=policy-races`, which also times a cleanup pass that is already running |
 | S-11 | One account keeps separate choices in two organizations, and an administrator of one is refused in the other. | Service and policy suites |
