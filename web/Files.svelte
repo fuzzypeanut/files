@@ -464,7 +464,9 @@
       else if (view === 'recent') void load()
       void refreshUsage()
     } catch (e) {
-      if ((task.status as Task['status']) !== 'cancelled') {
+      // cancel() has already marked the listed copy of this task, so ask the shared signal.
+      if (task.controller.signal.aborted) void refreshUsage()
+      else {
         task.status = 'failed'
         task.error = explain(e, 'The upload stopped. Retry to continue where it left off.')
         touch(task)

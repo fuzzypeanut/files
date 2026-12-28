@@ -87,6 +87,11 @@ export async function upload(api: Api, task: Task, progress: () => void): Promis
   } else {
     const begun = await api.send<{id: string; received: number}>('POST', '/uploads',
       {parent: task.parent, name: task.name, size: task.size, ...(task.replace ? {replace: task.replace} : {})})
+    if (signal.aborted) {
+      // Cancelled before the service named the upload, so only this call can discard it. If that fails, the upload expires.
+      await api.send('DELETE', `/upload?id=${begun.id}`).catch(() => {})
+      signal.throwIfAborted()
+    }
     task.uploadId = begun.id
     task.sent = begun.received
   }
@@ -99,6 +104,7 @@ export async function upload(api: Api, task: Task, progress: () => void): Promis
     task.sent = stored.received
     progress()
   }
+  signal.throwIfAborted()
   return api.send<Node>('POST', `/upload/complete?id=${task.uploadId}`)
 }
 

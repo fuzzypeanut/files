@@ -521,18 +521,158 @@ try {
   assert.equal(await item('cancel-me.bin').count(), 0)
   pass('an upload in progress was cancelled')
 
-  // Cross-application capabilities (prds/files-capabilities.md, C-6) against the clearly identified in-memory Office
-  // fixture in host.py: Documents bound and working, Spreadsheets bound but unavailable.
-  const bind = ids => tab.evaluate(async ids => {
-    await fetch('/fixture/providers', {method: 'POST', body: JSON.stringify(ids)})
-    window.__editors(ids)
-  }, ids)
+  // A cancel can arrive before the service has answered with the upload's id. The routes below hold real requests and
+  // answers at that moment; the service itself is unchanged.
   const back = async () => { await tab.goto(origin + '/'); await tab.locator('html[data-mounted=true]').waitFor(); await settled() }
   const filesApi = (method, path, body) => tab.evaluate(async ([method, path, body]) => {
     const response = await fetch('/api/v1/plugins/org.fuzzypeanut.files' + path, {method, headers: {'X-FP-Organization': 'org-first', 'Content-Type': 'application/json'},
       body: body ? JSON.stringify(body) : undefined})
     return response.json()
   }, [method, path, body])
+  const service = origin + '/api/v1/plugins/org.fuzzypeanut.files'
+  const chooseFiles = files => tab.locator('input[type=file][multiple]').setInputFiles(files.map(([name, size]) => ({name, mimeType: 'application/octet-stream', buffer: randomBytes(size)})))
+  const listed = name => tab.getByRole('region', {name: 'Uploads'}).locator('li', {hasText: name})
+  const open = async () => (await filesApi('GET', '/uploads')).items.map(upload => upload.name).sort()
+  const reserved = async () => (await filesApi('GET', '/usage')).reserved
+  async function eventually(check, text) {
+    for (let i = 0; i < 100; i++) { if (await check()) return; await tab.waitForTimeout(100) }
+    assert.fail(text)
+  }
+  // Let the service create the named uploads but keep its answers: 'answer' delivers one, 'lose' drops the connection.
+  async function holdCreate(...names) {
+    const held = Object.fromEntries(names.map(name => {
+      const entry = {}
+      entry.created = new Promise(resolve => { entry.reached = resolve })
+      entry.gate = new Promise(resolve => { entry.release = resolve })
+      return [name, entry]
+    }))
+    await tab.route(service + '/uploads', async route => {
+      const entry = route.request().method() === 'POST' && held[route.request().postDataJSON().name]
+      if (!entry) return route.continue()
+      const response = await route.fetch()
+      entry.reached((await response.json()).id)
+      if (await entry.gate === 'answer') await route.fulfill({response}).catch(() => {})
+      else await route.abort('connectionreset').catch(() => {})
+    })
+    return held
+  }
+  async function cancelled(name) {
+    await listed(name).getByText('Cancelled', {exact: true}).waitFor()
+    assert.equal(await listed(name).getByRole('button').count(), 0, `${name} offers no further action`)
+    assert.equal(await tab.locator('[role=alert]').count(), 0, 'no error is shown')
+    assert.equal(await item(name).count(), 0, `${name} was not stored`)
+  }
+  // An upload the page could not discard stays listed by the service until it expires, and the next visit offers to discard it.
+  async function discardLeftover(name) {
+    assert.deepEqual(await open(), [name])
+    await tab.unrouteAll({behavior: 'ignoreErrors'})
+    await back()
+    await tab.getByText('1 unfinished upload from an earlier session', {exact: false}).waitFor()
+    await tab.locator('.files-banner').getByRole('button', {name: 'Discard'}).click()
+    await eventually(async () => !(await open()).length && await reserved() === 0, 'the leftover upload was discarded')
+  }
+  const sent = []
+  tab.on('request', request => { if (request.url().startsWith(service + '/upload?') || request.url().startsWith(service + '/upload/')) sent.push(request.method() + ' ' + request.url().slice(service.length)) })
+
+  {
+    const held = await holdCreate('early.bin', 'other.bin')
+    await chooseFiles([['early.bin', 5 * 1024 * 1024], ['other.bin', 5 * 1024 * 1024]])
+    const early = await held['early.bin'].created
+    await held['other.bin'].created
+    await listed('early.bin').getByRole('button', {name: 'Cancel'}).click()
+    held['early.bin'].release('answer')
+    await eventually(async () => (await open()).join() === 'other.bin', 'the cancelled upload was discarded once its id arrived')
+    assert.equal(await reserved(), 5 * 1024 * 1024, 'only the other upload keeps its reservation')
+    assert.deepEqual(sent, [`DELETE /upload?id=${early}`])
+    await cancelled('early.bin')
+    held['other.bin'].release('answer')
+    await uploaded('other.bin', 'My files')
+    await tab.unrouteAll({behavior: 'wait'})
+    await item('other.bin').waitFor()
+    await cancelled('early.bin')
+    assert.equal(await reserved(), 0)
+    const stored = (await filesApi('GET', '/nodes?parent=root')).items.find(node => node.name === 'other.bin')
+    await filesApi('POST', '/nodes/trash', {ids: [stored.id]})
+    await filesApi('POST', '/nodes/delete', {ids: [stored.id]})
+    await back()
+    pass('an upload cancelled before the service named it was discarded, and the upload beside it finished')
+  }
+  {
+    const held = await holdCreate('empty.bin')
+    await chooseFiles([['empty.bin', 0]])
+    await held['empty.bin'].created
+    await listed('empty.bin').getByRole('button', {name: 'Cancel'}).click()
+    held['empty.bin'].release('answer')
+    await eventually(async () => !(await open()).length, 'the empty upload was discarded')
+    await tab.unrouteAll({behavior: 'wait'})
+    await back()
+    assert.equal(await item('empty.bin').count(), 0, 'an empty file cancelled early was not stored')
+    pass('an empty file cancelled before the service named its upload was not stored')
+  }
+  {
+    // The service has every byte, but the cancel reaches it before the request to complete the upload.
+    let reached, release
+    const waiting = new Promise(resolve => { reached = resolve })
+    const gate = new Promise(resolve => { release = resolve })
+    await tab.route(service + '/upload/complete*', async route => { reached(); await gate; await route.continue() })
+    await chooseFiles([['late.bin', 1024]])
+    await waiting
+    await listed('late.bin').getByRole('button', {name: 'Cancel'}).click()
+    await eventually(async () => !(await open()).length, 'the late upload was discarded')
+    const refused = tab.waitForResponse(response => response.url().startsWith(service + '/upload/complete'))
+    release()
+    assert.equal((await refused).status(), 404, 'a cancelled upload cannot be completed')
+    await tab.unrouteAll({behavior: 'wait'})
+    await tab.waitForTimeout(300)
+    await cancelled('late.bin')
+    pass('an upload cancelled just before completion was refused by the service and shown as cancelled')
+  }
+  {
+    const held = await holdCreate('undeleted.bin')
+    let refusals = 0
+    await tab.route(service + '/upload?*', route => {
+      if (route.request().method() !== 'DELETE') return route.continue()
+      refusals++
+      return route.fulfill({status: 503, contentType: 'application/json', body: '{"code":"FILES_UNAVAILABLE"}'})
+    })
+    await chooseFiles([['undeleted.bin', 1024]])
+    await held['undeleted.bin'].created
+    await listed('undeleted.bin').getByRole('button', {name: 'Cancel'}).click()
+    held['undeleted.bin'].release('answer')
+    await eventually(() => refusals > 0, 'the page tried to discard the upload')
+    await tab.waitForTimeout(300)
+    await cancelled('undeleted.bin')
+    await discardLeftover('undeleted.bin')
+    pass('a cancelled upload that could not be discarded showed no error and was left for the next visit or its expiry')
+  }
+  {
+    const held = await holdCreate('lost.bin')
+    await chooseFiles([['lost.bin', 1024]])
+    await held['lost.bin'].created
+    await listed('lost.bin').getByRole('button', {name: 'Cancel'}).click()
+    held['lost.bin'].release('lose')
+    await tab.waitForTimeout(300)
+    await cancelled('lost.bin')
+    await discardLeftover('lost.bin')
+    pass('an upload cancelled as the connection dropped showed no error and was left for the next visit or its expiry')
+  }
+  {
+    const held = await holdCreate('closed.bin')
+    await chooseFiles([['closed.bin', 1024]])
+    await held['closed.bin'].created
+    await listed('closed.bin').getByRole('button', {name: 'Cancel'}).click()
+    await back()
+    held['closed.bin'].release('lose')
+    await discardLeftover('closed.bin')
+    pass('an upload cancelled as the page closed was left for the next visit or its expiry')
+  }
+
+  // Cross-application capabilities (prds/files-capabilities.md, C-6) against the clearly identified in-memory Office
+  // fixture in host.py: Documents bound and working, Spreadsheets bound but unavailable.
+  const bind = ids => tab.evaluate(async ids => {
+    await fetch('/fixture/providers', {method: 'POST', body: JSON.stringify(ids)})
+    window.__editors(ids)
+  }, ids)
   const fixture = () => tab.evaluate(async () => (await fetch('/fixture/office')).json())
   const opened = path => tab.waitForURL(url => url.pathname === '/apps/org-first/org.fuzzypeanut.documents' + path)
   assert.equal(await tab.getByRole('navigation', {name: 'File views'}).getByRole('button', {name: 'Office'}).count(), 0, 'no Office view while unbound')
