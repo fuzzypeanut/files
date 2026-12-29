@@ -57,8 +57,7 @@ impl Drop for Unfinished {
         if self.finished { return }
         let (app, blob) = (self.app.clone(), self.blob);
         tokio::spawn(async move {
-            let queued = sqlx::query("UPDATE blob SET state='deleting', chunks=(SELECT count(*) + 1 FROM chunk WHERE blob=$1)
-                    WHERE id=$1 AND state='uploading'")
+            let queued = sqlx::query("UPDATE blob SET state='deleting' WHERE id=$1 AND state='uploading'")
                 .bind(blob).execute(&app.db).await;
             if queued.is_err() { eprintln!("files: an unfinished archive is left to the reconciler") }
         });

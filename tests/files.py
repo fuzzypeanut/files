@@ -1800,6 +1800,11 @@ def purge_seed():
         part = os.urandom(CHUNK)
         api("PUT", "/upload", raw=part, params=dict(id=begun["id"], offset=0, sha256=sha(part)), **where)
     assert len(blobs()) == len(blobs("org-second")) == 5, (len(blobs()), len(blobs("org-second")))
+    # An archive that the service did not finish; run.sh writes its record, which says that it has no chunks.
+    for seq in range(2):
+        chunk = namespace("org-first") / ("a" * 32) / f"{seq:08}"
+        chunk.parent.mkdir(exist_ok=True)
+        chunk.write_bytes(b"part of an archive")
     print("PASS two organizations have content, versions, shares, trash, an archive and an unfinished upload")
 
 def purge_done():

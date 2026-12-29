@@ -89,8 +89,8 @@ pub async fn remove_marked(db: &PgPool, storage: &Storage, organization: &str) -
 /// Removes up to 50 marked contents from storage, and each record after its content. Returns how many were removed.
 async fn remove_content(db: &PgPool, storage: &Storage, organization: Option<&str>) -> anyhow::Result<usize> {
     let mut done = 0;
-    let doomed: Vec<(Uuid, String, i32, Option<String>, Option<String>)> = sqlx::query_as("SELECT id, organization, chunks,
-            multipart, store FROM blob WHERE state='deleting' AND (store IS NULL OR store = ANY($1))
+    let doomed: Vec<(Uuid, String, i32, Option<String>, Option<String>)> = sqlx::query_as("SELECT id, organization,
+            greatest(chunks, (SELECT count(*)::int4 + 1 FROM chunk WHERE chunk.blob=blob.id)), multipart, store FROM blob WHERE state='deleting' AND (store IS NULL OR store = ANY($1))
             AND ($2::text IS NULL OR organization=$2)
         ORDER BY store IS NOT NULL, created_at LIMIT 50").bind(storage.approved()).bind(organization).fetch_all(db).await?;
     for (blob, organization, chunks, multipart, store) in doomed {
@@ -98,7 +98,8 @@ async fn remove_content(db: &PgPool, storage: &Storage, organization: Option<&st
         // Whoever still writes this content removes what it wrote; the rest waits for the next pass.
         let Some(_claim) = crate::consolidate::claim(db, blob).await? else { continue };
         // The complete object (PRD 0047 R2), an unfinished multipart upload and the chunks. A restored record can say
-        // that there are no chunks although they are there.
+        // that there are no chunks although they are there. An archive gets its number of chunks when it is finished;
+        // before, it has those with a record, and perhaps one that was stored without.
         let mut removed = content.delete_object(&organization, blob).await.is_ok();
         if let Some(id) = multipart { removed &= content.abort_object(&organization, blob, &id).await.is_ok() }
         removed &= crate::consolidate::remove_chunks(content, &organization, blob, chunks).await.is_ok();

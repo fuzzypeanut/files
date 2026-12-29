@@ -262,6 +262,11 @@ SQL
     echo 'PASS a table that the purge does not know, an empty organization and another organization stop it before any deletion'
     # After the last organization's uninstallation no service runs.
     docker stop "$project-files" >/dev/null
+    echo "INSERT INTO blob (id,organization,owner,size,chunk_size,chunks,state,purpose,created_at) VALUES ('$(printf 'a%.0s' {1..32})',
+            'org-first',gen_random_uuid(),0,1,0,'uploading','archive',clock_timestamp()-interval '2 days');
+        INSERT INTO chunk VALUES ('$(printf 'a%.0s' {1..32})',0,18,sha256('part of an archive'));
+        -- As the service marks it after a day.
+        UPDATE blob SET state='deleting' WHERE organization='org-first' AND state='uploading' AND purpose='archive';" | as_owner >/dev/null
     remove_content() {
         docker run --rm --name "$project-remove" --network "$network" --read-only --cap-drop ALL --security-opt no-new-privileges \
             -v "$root/client:/fixture:ro" -e FP_DATABASE_URL_FILE=/fixture/files-runtime \
@@ -269,7 +274,8 @@ SQL
             -v "$root/client/files-object-storage.json:/run/fp/application/egress/files-object-storage.json:ro" \
             "$files" remove-content "$1"
     }
-    [ "$(remove_content org-first)" = '{"left":0,"organization":"org-first","removed":0}' ] || { echo "FAIL content was removed without a purge"; exit 1; }
+    # Only that archive: a purge has not marked anything yet. All of its chunks must go (purge_done).
+    [ "$(remove_content org-first)" = '{"left":0,"organization":"org-first","removed":1}' ] || { echo "FAIL content was removed without a purge"; exit 1; }
     answer=$(purge 1 org-first)
     [[ "$answer" == fp.retained-purge.v1/waiting/5 ]] || { echo "FAIL answer while content is in storage: $answer"; exit 1; }
     if rows org-first | grep -v '^blob|' | grep -vE '\|0$'; then echo "FAIL rows of the purged organization remain"; exit 1; fi

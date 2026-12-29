@@ -114,11 +114,7 @@ BEGIN
 
     -- Nothing can be read any more. The content itself is removed by `remove-content` or a running Files service, which
     -- then deletes its record.
-    -- Content that was being written can have one more chunk in storage than was recorded.
-    UPDATE public.blob SET state = 'deleting',
-            chunks = greatest(chunks, (SELECT count(*) + 1 FROM public.chunk WHERE chunk.blob = blob.id))
-        WHERE organization = org AND state = 'uploading';
-    UPDATE public.blob SET state = 'deleting' WHERE organization = org AND state = 'ready';
+    UPDATE public.blob SET state = 'deleting' WHERE organization = org AND state <> 'deleting';
 
     -- Nothing of the organization may remain in any purged table.
     FOREACH relation IN ARRAY organization_tables LOOP
