@@ -641,7 +641,9 @@ docker restart "$project-files" >/dev/null
 run_phase resumed
 # Expired uploads: age one in the metadata and let the reconciler remove its content and reservation.
 run_phase expiring
-echo "UPDATE upload SET expires_at = clock_timestamp() - interval '1 minute';" | as_owner >/dev/null
+# It also corrects a reservation that an interrupted copy left behind.
+echo "UPDATE upload SET expires_at = clock_timestamp() - interval '1 minute';
+      UPDATE usage SET reserved = reserved + 12345, reserved_at = clock_timestamp() - interval '1 hour';" | as_owner >/dev/null
 run_phase expired
 ( while docker stats --no-stream --format '{{.Name}} {{.CPUPerc}} {{.MemUsage}}' "$project-files" "$project-storage" 2>/dev/null; do sleep 2; done ) > "$root/stats" &
 sampler=$!

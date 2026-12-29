@@ -30,6 +30,13 @@ async fn run(app: &App, sweep: bool) -> anyhow::Result<()> {
     // Copies interrupted before their metadata was committed.
     sqlx::query("UPDATE blob b SET state='deleting' WHERE state='uploading' AND created_at < clock_timestamp() - interval '1 day'
         AND NOT EXISTS (SELECT FROM upload u WHERE u.blob=b.id)").execute(&app.db).await?;
+    // What is reserved belongs to uploads. A copy that is going on has content without an upload; one that was
+    // interrupted with the service leaves its reservation behind.
+    sqlx::query("UPDATE usage u SET reserved=t.size FROM (SELECT u.organization, u.owner, coalesce(sum(p.size),0)::int8 AS size
+                FROM usage u LEFT JOIN upload p ON p.organization=u.organization AND p.owner=u.owner GROUP BY u.organization, u.owner) t
+            WHERE u.organization=t.organization AND u.owner=t.owner AND u.reserved<>t.size AND u.reserved_at < clock_timestamp() - interval '10 minutes'
+            AND NOT EXISTS (SELECT FROM blob b WHERE b.organization=u.organization AND b.owner=u.owner AND b.state='uploading' AND b.purpose='content'
+                AND NOT EXISTS (SELECT FROM upload p WHERE p.blob=b.id))").execute(&app.db).await?;
     // Keep a week of retry receipts. The monotonic revision still prevents
     // an expired retry from applying a second time. Leave audit untouched.
     sqlx::query("DELETE FROM retention_request WHERE ctid IN (

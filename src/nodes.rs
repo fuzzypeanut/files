@@ -478,26 +478,19 @@ pub async fn copy_as(app: &App, who: &Actor, ids: &[Uuid], parent: Option<Uuid>,
     let total: i64 = rows.iter().map(|r| r.5).sum();
     // The destination's store: content copied into or out of an external folder moves between stores.
     let store = crate::external::store_of(app, &who.organization, owner).await?;
-    crate::transfer::reserve(app, &who.organization, owner, total).await?;
+    let mut reserved = crate::transfer::Reserved::new(app, &who.organization, owner, total).await?;
     let mut copies = std::collections::HashMap::new();
-    let result: Result<(), Fault> = async {
-        for row in rows.iter().filter(|r| r.4.is_some()) {
-            let source = row.4.unwrap_or_default();
-            let target = Uuid::new_v4();
-            sqlx::query_scalar::<_, Uuid>("INSERT INTO blob (id,organization,owner,size,chunk_size,chunks,checksum,state,store)
-                SELECT $2,organization,$3,size,chunk_size,chunks,checksum,'uploading',$4 FROM blob WHERE id=$1 AND state='ready' RETURNING id")
-                .bind(source).bind(target).bind(owner).bind(&store).fetch_optional(&app.db).await?.ok_or(MISSING)?;
-            let layout = crate::transfer::copy_content(app, &who.organization, source, target, store.as_deref()).await?;
-            sqlx::query("UPDATE blob SET layout=$2 WHERE id=$1").bind(target).bind(layout).execute(&app.db).await?;
-            sqlx::query("INSERT INTO chunk (blob,seq,size,sha256) SELECT $2,seq,size,sha256 FROM chunk WHERE blob=$1")
-                .bind(source).bind(target).execute(&app.db).await?;
-            copies.insert(row.0, target);
-        }
-        Ok(())
-    }.await;
-    if let Err(error) = result {
-        crate::transfer::release(app, &who.organization, owner, total).await?;
-        return Err(error);
+    for row in rows.iter().filter(|r| r.4.is_some()) {
+        let source = row.4.unwrap_or_default();
+        let target = Uuid::new_v4();
+        sqlx::query_scalar::<_, Uuid>("INSERT INTO blob (id,organization,owner,size,chunk_size,chunks,checksum,state,store)
+            SELECT $2,organization,$3,size,chunk_size,chunks,checksum,'uploading',$4 FROM blob WHERE id=$1 AND state='ready' RETURNING id")
+            .bind(source).bind(target).bind(owner).bind(&store).fetch_optional(&app.db).await?.ok_or(MISSING)?;
+        let layout = crate::transfer::copy_content(app, &who.organization, source, target, store.as_deref()).await?;
+        sqlx::query("UPDATE blob SET layout=$2 WHERE id=$1").bind(target).bind(layout).execute(&app.db).await?;
+        sqlx::query("INSERT INTO chunk (blob,seq,size,sha256) SELECT $2,seq,size,sha256 FROM chunk WHERE blob=$1")
+            .bind(source).bind(target).execute(&app.db).await?;
+        copies.insert(row.0, target);
     }
     let mut tx = app.db.begin().await?;
     writable_folder(&mut tx, who, parent).await?;
@@ -506,9 +499,7 @@ pub async fn copy_as(app: &App, who: &Actor, ids: &[Uuid], parent: Option<Uuid>,
     for row in &rows {
         let id = Uuid::new_v4();
         let (target_parent, name) = if row.7 == 0 {
-            let numbered = free_name(&mut tx, &who.organization, owner, parent, name.unwrap_or(row.3.as_str()), name.is_none()).await;
-            if numbered.is_err() { crate::transfer::release(app, &who.organization, owner, total).await?; }
-            (parent, numbered?)
+            (parent, free_name(&mut tx, &who.organization, owner, parent, name.unwrap_or(row.3.as_str()), name.is_none()).await?)
         } else {
             (Some(*mapped.get(&row.1.unwrap_or_default()).ok_or(MISSING)?), row.3.clone())
         };
@@ -519,10 +510,7 @@ pub async fn copy_as(app: &App, who: &Actor, ids: &[Uuid], parent: Option<Uuid>,
             .bind(blob).bind(row.5).bind(&row.6).bind(&row.8).bind(&row.9).bind(row.10).bind(&row.11).bind(&row.12).execute(&mut *tx).await?;
         if let Some(blob) = blob {
             // A copy that took more than a day is being removed already.
-            if sqlx::query("UPDATE blob SET state='ready' WHERE id=$1 AND state='uploading'").bind(blob).execute(&mut *tx).await?.rows_affected() != 1 {
-                crate::transfer::release(app, &who.organization, owner, total).await?;
-                return Err(crate::UNAVAILABLE);
-            }
+            if sqlx::query("UPDATE blob SET state='ready' WHERE id=$1 AND state='uploading'").bind(blob).execute(&mut *tx).await?.rows_affected() != 1 { return Err(crate::UNAVAILABLE) }
             sqlx::query("INSERT INTO revision (node,number,blob,size,content_type,created_by) VALUES ($1,1,$2,$3,$4,$5)")
                 .bind(id).bind(blob).bind(row.5).bind(&row.6).bind(who.id).execute(&mut *tx).await?;
         }
@@ -532,6 +520,7 @@ pub async fn copy_as(app: &App, who: &Actor, ids: &[Uuid], parent: Option<Uuid>,
     sqlx::query("UPDATE usage SET reserved=greatest(reserved-$3,0) WHERE organization=$1 AND owner=$2")
         .bind(&who.organization).bind(owner).bind(total).execute(&mut *tx).await?;
     tx.commit().await?;
+    reserved.committed = true;
     audit(&app.db, who, "node.copy", None, &rows.len().to_string()).await?;
     Ok(top)
 }

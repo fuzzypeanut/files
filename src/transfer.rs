@@ -38,23 +38,39 @@ pub(crate) async fn totals(conn: &mut sqlx::PgConnection, organization: &str, ow
 }
 
 /// Reserve quota on `owner` for content about to be stored.
-pub async fn reserve(app: &App, organization: &str, owner: Uuid, bytes: i64) -> Result<(), Fault> {
-    let mut tx = app.db.begin().await?;
+async fn reserve(tx: &mut sqlx::PgConnection, app: &App, organization: &str, owner: Uuid, bytes: i64) -> Result<(), Fault> {
     sqlx::query("INSERT INTO usage (organization,owner) VALUES ($1,$2) ON CONFLICT DO NOTHING")
         .bind(organization).bind(owner).execute(&mut *tx).await?;
     sqlx::query("SELECT 1 FROM usage WHERE organization=$1 AND owner=$2 FOR UPDATE").bind(organization).bind(owner).execute(&mut *tx).await?;
-    let (used, reserved, quota) = standing(&mut tx, organization, owner, app.quota).await?;
+    let (used, reserved, quota) = standing(&mut *tx, organization, owner, app.quota).await?;
     if used.saturating_add(reserved).saturating_add(bytes) > quota { return Err(QUOTA) }
-    sqlx::query("UPDATE usage SET reserved=reserved+$3 WHERE organization=$1 AND owner=$2")
+    sqlx::query("UPDATE usage SET reserved=reserved+$3, reserved_at=clock_timestamp() WHERE organization=$1 AND owner=$2")
         .bind(organization).bind(owner).bind(bytes).execute(&mut *tx).await?;
-    tx.commit().await?;
     Ok(())
 }
 
-pub async fn release(app: &App, organization: &str, owner: Uuid, bytes: i64) -> Result<(), Fault> {
-    sqlx::query("UPDATE usage SET reserved=greatest(reserved-$3,0) WHERE organization=$1 AND owner=$2")
-        .bind(organization).bind(owner).bind(bytes).execute(&app.db).await?;
-    Ok(())
+/// Quota reserved for a copy. Unless the copy commits, dropping it (an error, or the client going away) releases it.
+pub struct Reserved { db: sqlx::PgPool, organization: String, owner: Uuid, bytes: i64, pub committed: bool }
+
+impl Reserved {
+    pub async fn new(app: &App, organization: &str, owner: Uuid, bytes: i64) -> Result<Self, Fault> {
+        let mut tx = app.db.begin().await?;
+        reserve(&mut tx, app, organization, owner, bytes).await?;
+        tx.commit().await?;
+        Ok(Reserved { db: app.db.clone(), organization: organization.into(), owner, bytes, committed: false })
+    }
+}
+
+impl Drop for Reserved {
+    fn drop(&mut self) {
+        if self.committed { return }
+        let (db, organization, owner, bytes) = (self.db.clone(), std::mem::take(&mut self.organization), self.owner, self.bytes);
+        tokio::spawn(async move {
+            let released = sqlx::query("UPDATE usage SET reserved=greatest(reserved-$3,0) WHERE organization=$1 AND owner=$2")
+                .bind(organization).bind(owner).bind(bytes).execute(&db).await;
+            if released.is_err() { eprintln!("files: the reservation of an unfinished copy is left to the reconciler") }
+        });
+    }
 }
 
 pub async fn usage(State(app): State<Arc<App>>, headers: HeaderMap) -> Reply {
@@ -136,10 +152,10 @@ pub async fn begin(State(app): State<Arc<App>>, headers: HeaderMap, bytes: Bytes
         }
     };
     let store = crate::external::store_of(&app, &who.organization, owner).await?;
-    reserve(&app, &who.organization, owner, request.size).await?;
     let (id, blob) = (Uuid::new_v4(), Uuid::new_v4());
     let chunks = chunk_count(request.size) as i32;
     let mut tx = app.db.begin().await?;
+    reserve(&mut tx, &app, &who.organization, owner, request.size).await?;
     sqlx::query("INSERT INTO blob (id,organization,owner,size,chunk_size,chunks,state,store) VALUES ($1,$2,$3,$4,$5,$6,'uploading',$7)")
         .bind(blob).bind(&who.organization).bind(owner).bind(request.size).bind(CHUNK as i32).bind(chunks).bind(&store).execute(&mut *tx).await?;
     sqlx::query("INSERT INTO upload (id,organization,actor,owner,parent,replace,name,size,blob,expires_at,source_provider,source_label)
@@ -660,7 +676,7 @@ async fn store(app: &App, content: &crate::store::Content, who: &Actor, upload: 
     sqlx::query("SELECT 1 FROM usage WHERE organization=$1 AND owner=$2 FOR UPDATE").bind(&who.organization).bind(owner).execute(&mut *tx).await?;
     let (used, reserved, quota) = standing(&mut tx, &who.organization, owner, app.quota).await?;
     if used.saturating_add(reserved).saturating_add(length) > quota { return Err(QUOTA) }
-    sqlx::query("UPDATE usage SET reserved=reserved+$3 WHERE organization=$1 AND owner=$2")
+    sqlx::query("UPDATE usage SET reserved=reserved+$3, reserved_at=clock_timestamp() WHERE organization=$1 AND owner=$2")
         .bind(&who.organization).bind(owner).bind(length).execute(&mut *tx).await?;
     // The upload's size is what it holds reserved; the blob counts the chunks to remove if it is abandoned.
     let updated = sqlx::query("UPDATE upload SET size=size+$2, received=received+$2, content_type=coalesce($3,content_type),
