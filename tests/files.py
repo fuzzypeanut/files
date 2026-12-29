@@ -1780,6 +1780,17 @@ def depth():
     api("POST", "/folders", dict(parent=pair, name="inner"), expected=201)
     assert api("POST", "/nodes/copy", dict(ids=[pair], parent=parent), expected=400)["code"] == "TOO_DEEP"
     dav("MOVE", "pair", headers={"Destination": href(*map(str, range(249)), "pair", folder=True)}, expected=400)
+    # Its old folder moved down while it was in the trash, and its name was taken.
+    api("POST", "/nodes/trash", dict(ids=[pair]))
+    again = api("POST", "/folders", dict(parent="root", name="pair"), expected=201)["id"]
+    [item] = api("POST", "/nodes/restore", dict(ids=[pair]))["restored"]
+    assert item["parent"] is None and item["name"] != "pair", item
+    low = api("POST", "/folders", dict(parent=again, name="low"), expected=201)["id"]
+    api("POST", "/folders", dict(parent=low, name="lower"), expected=201)
+    api("POST", "/nodes/trash", dict(ids=[low]))
+    dav("MOVE", "pair", headers={"Destination": href(*map(str, range(248)), "pair", folder=True)}, expected=(201, 204))
+    [item] = api("POST", "/nodes/restore", dict(ids=[low]))["restored"]
+    assert item["parent"] is None, item
     print("PASS folders are limited to 250 levels, and deeper ones from before are trashed and deleted with their content")
 
 def purge_seed():

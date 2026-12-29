@@ -343,9 +343,9 @@ const MAX_DEPTH: i32 = 250;
 async fn fits(conn: &mut PgConnection, parent: Option<Uuid>, ids: &[Uuid]) -> Result<(), Fault> {
     let (above, below): (i32, i32) = sqlx::query_as(&format!("WITH RECURSIVE up(id, parent, depth) AS (SELECT id, parent, 1 FROM node WHERE id=$1
             UNION ALL SELECT n.id, n.parent, up.depth + 1 FROM node n JOIN up ON n.id = up.parent WHERE up.depth <= {MAX_DEPTH}),
-        tree(id, depth) AS (SELECT id, 1 FROM node WHERE id = ANY($2) AND kind='folder'
-            UNION ALL SELECT n.id, tree.depth + 1 FROM node n JOIN tree ON n.parent = tree.id
-                WHERE n.kind='folder' AND n.trashed_at IS NULL AND tree.depth <= {MAX_DEPTH})
+        tree(id, root, depth) AS (SELECT id, trash_root, 1 FROM node WHERE id = ANY($2) AND kind='folder'
+            UNION ALL SELECT n.id, tree.root, tree.depth + 1 FROM node n JOIN tree ON n.parent = tree.id
+                WHERE n.kind='folder' AND n.trash_root IS NOT DISTINCT FROM tree.root AND tree.depth <= {MAX_DEPTH})
         SELECT (SELECT coalesce(max(depth), 0) FROM up), (SELECT coalesce(max(depth), 0) FROM tree)"))
         .bind(parent).bind(ids).fetch_one(conn).await?;
     let new = if ids.is_empty() { 1 } else { below };
@@ -560,7 +560,7 @@ async fn owned(conn: &mut PgConnection, who: &Actor, id: Uuid) -> Result<Node, F
     Ok(node)
 }
 
-/// Restore trashed items to their folder, or to My files when that folder is gone or trashed.
+/// Restore trashed items to their folder, or to My files when that folder is gone, trashed or by now too deep for them.
 pub async fn restore(State(app): State<Arc<App>>, headers: HeaderMap, bytes: Bytes) -> Reply {
     let who = actor(&app, &headers).await?;
     let request: Ids = body(&headers, &bytes)?;
@@ -576,11 +576,19 @@ pub async fn restore(State(app): State<Arc<App>>, headers: HeaderMap, bytes: Byt
             Some(parent) => sqlx::query_scalar::<_, bool>("SELECT trashed_at IS NULL FROM node WHERE id=$1").bind(parent).fetch_one(&mut *tx).await?,
             None => true,
         };
-        let parent = if parent_live { node.parent } else { None };
+        let parent = match node.parent.filter(|_| parent_live) {
+            Some(parent) => match fits(&mut tx, Some(parent), &[node.id]).await {
+                Ok(()) => Some(parent),
+                Err(Fault(_, "TOO_DEEP", _)) => None,
+                Err(fault) => return Err(fault),
+            },
+            None => None,
+        };
         let name = free_name(&mut tx, &who.organization, who.id, parent, &node.name, true).await?;
-        sqlx::query("UPDATE node SET trashed_at=NULL, trash_root=NULL WHERE trash_root=$1").bind(node.id).execute(&mut *tx).await?;
+        // The new place and name first: the old ones can be taken by now.
         sqlx::query("UPDATE node SET parent=$2, name=$3, name_key=$4, revision=revision+1 WHERE id=$1")
             .bind(node.id).bind(parent).bind(&name).bind(key(&name)).execute(&mut *tx).await?;
+        sqlx::query("UPDATE node SET trashed_at=NULL, trash_root=NULL WHERE trash_root=$1").bind(node.id).execute(&mut *tx).await?;
         restored.push(json!({"id": node.id, "parent": parent, "name": name}));
     }
     tx.commit().await?;
