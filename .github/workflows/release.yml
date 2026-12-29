@@ -4,8 +4,8 @@
 # Pull requests and main: build Linux AMD64, then a dry run with test-only keys and a throwaway local registry
 # (two releases, the second carrying the first forward), then install the result on the platform pinned in
 # compat/suite.json with that platform's own installer, through its signed-source path, on AMD64
-# (tests/install.sh: the installer's own Files is uninstalled with its data kept, then this release is installed in the
-# Administrative Shell). Nothing is published and no secret is used. Copied from the Rust plugin template.
+# (tests/install.sh: the installer's own Files and the editors that require it are uninstalled with their data kept, then
+# this release is installed in the Administrative Shell). Nothing is published and no secret is used. Copied from the Rust plugin template.
 #
 # This repository publishes nothing. The platform repository builds, signs and publishes every application from the commit
 # pinned in its compat/suite.json (platform PRD 0095, R-1).

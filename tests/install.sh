@@ -3,11 +3,11 @@
 # the commit pinned in compat/suite.json, then, in the Administrative Shell only, Files' signed source added by its
 # index key fingerprint and its publisher key trusted for its namespace. The installer installs its own build of Files
 # (until PRD 0052 R-6), and the Registry upgrades a plugin with a database only through recovery, so the
-# administrator disables and uninstalls that Files with its data kept, then installs this release with one
-# confirmation (fetch, verification, admission, provisioning, enrollment and activation by the platform), entering the
-# installation's object-storage credential. It then checks that Files serves through the Gateway: its route stores a
-# folder and a file in object storage and reads them back, and its module mounts in the workspace and lists the
-# folder. Chromium drives the Shells. Adapted from the Rust plugin template.
+# administrator uninstalls the three editors, which require Files, and then that Files, all with their data kept, and
+# installs this release with one confirmation (fetch, verification, admission, provisioning, enrollment and activation
+# by the platform), entering the installation's object-storage credential. It then checks that Files serves through the
+# Gateway: its route stores a folder and a file in object storage and reads them back, and its module mounts in the
+# workspace and lists the folder. Last, it installs Documents again and opens it. Chromium drives the Shells. Adapted from the Rust plugin template.
 #
 #   bash tests/install.sh SOURCE
 #
@@ -58,14 +58,8 @@ docker build -q -t fp-ci-browser:local -f "$platform/components/shell/tests/Dock
 
 step 'Installing the platform with its own installer (Compose)'
 started=$(date +%s)
-# CI logs are public, and the installer ends with the first administrator's one-time enrollment invitation. The log gets
-# the output without any line that is only such a 43-character token; the check fails if the invitation shows anyway.
-bash "$platform/tools/installer/suite.sh" install 2>&1 | tee "$work/install.out" |
-    sed -u -E '/^[[:space:]]*[A-Za-z0-9_-]{43}[[:space:]]*$/d' | tee "$work/install.log"
-shown=0
-grep -qF -f "$FP_HOME/runtime/credentials/enrollment-invitation" "$work/install.log" || shown=$?
-[[ -s "$FP_HOME/runtime/credentials/enrollment-invitation" && $shown == 1 ]] ||
-    { echo 'FAIL the log shows the enrollment invitation, or that could not be checked' >&2; exit 1; }
+source tests/withhold.sh
+run_withheld "$work/install.out" bash "$platform/tools/installer/suite.sh" install
 echo "PASS the platform installed in $(( $(date +%s) - started )) s"
 # The installation's object-storage credential, which the operator gives Files (the installer's own Files receives it as
 # an operator input; an administrator enters it when installing from a source). Only the storage service's user reads it.
@@ -99,7 +93,7 @@ browser() {
     browser_run \
         -e FP_APP_ORIGIN=https://fp-app.localhost:8443 -e FP_ADMIN_ORIGIN=https://fp-admin.localhost:8444 \
         -e FP_ORGANIZATION=household -v "$state:/state" -v "$evidence:/evidence" \
-        -v "$1:/fixture-test/test.mjs:ro" -- /fixture-test/test.mjs "${@:2}"
+        -v "$PWD/tests/settings-lists.mjs:/fixture-test/settings-lists.mjs:ro" -v "$1:/fixture-test/test.mjs:ro" -- /fixture-test/test.mjs "${@:2}"
 }
 
 step 'Enrolling the first administrator (the platform'"'"'s own browser test)'

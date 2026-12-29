@@ -20,6 +20,12 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
+      - name: The installer's output is printed without the invitation
+        run: bash tests/withhold-test.sh
+      - name: A failed settings test reports the application lists and ends
+        run: |
+          docker run --rm --network none -v "$PWD/tests:/tests:ro" \
+            node@sha256:49f7adaf9f1574bc45c20ea317139b39a59d7e758d0e93745e112fd85cb42623 node --test /tests/settings-lists-test.mjs
       - name: Build the workload and module images
         run: |
           docker build -t fp-files:ci .
