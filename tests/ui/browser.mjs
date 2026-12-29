@@ -853,7 +853,31 @@ try {
   const fixture = () => tab.evaluate(async () => (await fetch('/fixture/office')).json())
   const opened = path => tab.waitForURL(url => url.pathname === '/apps/org-first/org.fuzzypeanut.documents' + path)
   assert.equal(await tab.getByRole('navigation', {name: 'File views'}).getByRole('button', {name: 'Office'}).count(), 0, 'no Office view while unbound')
-  await bind(['org.fuzzypeanut.documents', 'org.fuzzypeanut.spreadsheets'])
+  {
+    // The host's first answer, read before the test binds providers, arrives after that and must not replace them.
+    let release
+    const gate = new Promise(resolve => { release = resolve })
+    let read
+    const held = new Promise(resolve => { read = resolve })
+    await tab.route('**/providers.json', async route => {
+      const response = await route.fetch()
+      assert.deepEqual(await response.json(), [])
+      read()
+      await gate
+      await route.fulfill({response})
+    }, {times: 1})
+    await tab.reload()
+    await tab.locator('html[data-mounted=true]').waitFor()
+    await held
+    await bind(['org.fuzzypeanut.documents', 'org.fuzzypeanut.spreadsheets'])
+    const office = tab.getByRole('navigation', {name: 'File views'}).getByRole('button', {name: 'Office'})
+    await office.waitFor()
+    const late = tab.waitForResponse('**/providers.json')
+    release()
+    await (await late).finished()
+    await tab.evaluate(() => new Promise(resolve => setTimeout(resolve, 200)))
+    assert.equal(await office.count(), 1, 'a late first answer must not replace the providers that are set')
+  }
   await view('Office')
   const documents = tab.getByRole('region', {name: 'Documents'})
   await documents.getByRole('button', {name: 'Budget notes', exact: true}).waitFor()
