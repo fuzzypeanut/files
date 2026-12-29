@@ -34,3 +34,7 @@ webpki-root-certs = "=1.0.12"
 
 [profile.release]
 strip = true
+
+# sqlx-core 0.8.6 with two corrected waits for a TLS connection. The platform repository has the reason and the patch.
+[patch.crates-io]
+sqlx-core = { git = "https://github.com/fuzzypeanut/fuzzypeanut", rev = "bae858275b6a4452104481158291e9ec7065533c" }
