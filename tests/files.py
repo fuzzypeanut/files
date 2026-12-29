@@ -1753,6 +1753,29 @@ def begin_raw(method, target, who, headers, device=None):
 
 crowd = [other, carol]
 
+def depth_seed():
+    ready()
+    upload("bottom.txt", b"a file from an earlier version")
+
+def depth():
+    """run.sh wrote a folder "old" with 300 levels, as an earlier version allowed, and a file at the bottom."""
+    old = [item for item in children()[0] if item["name"] == "old"][0]["id"]
+    before = blobs()
+    api("POST", "/nodes/trash", dict(ids=[old]))
+    api("POST", "/nodes/delete", dict(ids=[old]))
+    wait(lambda: len(blobs()) < len(before), "removal of the content at the bottom of the old folder", 90)
+    assert api("GET", "/usage")["used"] == 0 and not children()[0]
+    parent = "root"
+    for level in range(250):
+        parent = api("POST", "/folders", dict(parent=parent, name=f"{level}"), expected=201)["id"]
+    assert api("POST", "/folders", dict(parent=parent, name="deeper"), expected=400)["code"] == "TOO_DEEP"
+    upload("bottom.txt", b"a file at the deepest level", parent=parent)
+    pair = api("POST", "/folders", dict(parent="root", name="pair"), expected=201)["id"]
+    api("POST", "/folders", dict(parent=pair, name="inner"), expected=201)
+    assert api("POST", "/nodes/copy", dict(ids=[pair], parent=parent), expected=400)["code"] == "TOO_DEEP"
+    dav("MOVE", "pair", headers={"Destination": href(*map(str, range(249)), "pair", folder=True)}, expected=400)
+    print("PASS folders are limited to 250 levels, and deeper ones from before are trashed and deleted with their content")
+
 def pool():
     """More requests at once than Files has connections, while run.sh holds a lock that they need."""
     time.sleep(2)
@@ -1960,7 +1983,7 @@ def slow_line():
     attack([down for _ in range(6)] + [lambda i=i: up(i) for i in range(6)])
     print("PASS transfers over a slow line finish although others wait for their places")
 
-phases = dict(listing=listing, slow_line=slow_line, pool=pool, hostile_names=hostile_names, hostile_chunks=hostile_chunks, hostile_held=hostile_held, hostile_xml=hostile_xml,
+phases = dict(depth=depth, depth_seed=depth_seed, listing=listing, slow_line=slow_line, pool=pool, hostile_names=hostile_names, hostile_chunks=hostile_chunks, hostile_held=hostile_held, hostile_xml=hostile_xml,
               hostile_archives=hostile_archives, hostile_readers=hostile_readers, expired_receipt=expired_receipt, personal_retention=personal_retention, personal_withdrawn=personal_withdrawn, external=external, administration=administration, administration_withdrawn=administration_withdrawn, consolidation=consolidation, mismatched=mismatched, overlap=overlap, unclaimed=unclaimed, kept=kept, rescued=rescued, healed=healed, capabilities=capabilities, capabilities_withdrawn=capabilities_withdrawn, used_bytes=used_bytes, sharing=sharing, groups=groups, groups_withdrawn=groups_withdrawn, revisions=revisions, retention=retention,
               retention_applied=retention_applied, quota_override=quota_override, quota_default=quota_default, archives=archives, ui_seed=ui_seed, ui_verify=ui_verify, prepare=prepare, setup=setup, transfer=transfer, structure=structure, isolation=isolation, quota=quota,
               interrupted=interrupted, resumed=resumed, expiring=expiring, expired=expired, performance=performance,

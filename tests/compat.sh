@@ -110,6 +110,7 @@ if [[ "$suites" == all || "$suites" == service ]]; then
     FP_TEST_SUITE=policy-races bash tests/run.sh
     FP_TEST_SUITE=policy-floor bash tests/run.sh
     FP_TEST_SUITE=listing bash tests/run.sh
+    FP_TEST_SUITE=depth bash tests/run.sh
     FP_TEST_SUITE=hostile bash tests/run.sh
 
     step "Mixed-version cleanup with the previous Files worker"

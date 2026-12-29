@@ -188,6 +188,28 @@ SQL
     exit 0
 fi
 
+# Folders within folders: the limit, and deeper ones from before there was one.
+if [ "${FP_TEST_SUITE:-api}" = depth ]; then
+    run_phase depth_seed
+    as_owner >/dev/null <<'SQL'
+DO $$
+DECLARE
+    above uuid;
+    here uuid;
+BEGIN
+    FOR level IN 1..300 LOOP
+        here := gen_random_uuid();
+        INSERT INTO node (organization,owner,id,parent,kind,name,name_key)
+            VALUES ('org-first','bffffa2f-48e8-4113-9d7c-d0c24c34b64e',here,above,'folder','old','old');
+        above := here;
+    END LOOP;
+    UPDATE node SET parent=above WHERE organization='org-first' AND name='bottom.txt';
+END $$;
+SQL
+    run_phase depth
+    exit 0
+fi
+
 # Many hostile requests at once, within the memory that the package declares (package.py: memoryMiB).
 if [ "${FP_TEST_SUITE:-api}" = hostile ]; then
     limit=$(sed -n 's/.*"memoryMiB": \([0-9]*\).*/\1/p' package.py)

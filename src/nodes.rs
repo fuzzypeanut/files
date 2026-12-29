@@ -151,7 +151,7 @@ pub async fn access(conn: &mut PgConnection, who: &Actor, id: Uuid) -> Result<(N
     if node.owner == who.id { return Ok((node, Level::Owner)) }
     if node.trashed_at.is_some() { return Err(MISSING) }
     let role: Option<i32> = sqlx::query_scalar("WITH RECURSIVE up(id, parent, depth) AS (SELECT id, parent, 0 FROM node WHERE id=$1
-            UNION ALL SELECT n.id, n.parent, up.depth + 1 FROM node n JOIN up ON n.id = up.parent WHERE up.depth < 256)
+            UNION SELECT n.id, n.parent, 0 FROM node n JOIN up ON n.id = up.parent)
         SELECT max(CASE role WHEN 'editor' THEN 2 ELSE 1 END) FROM (
             SELECT g.role FROM node_grant g JOIN up ON g.node = up.id WHERE g.actor = $2
             UNION ALL SELECT gg.role FROM node_group_grant gg JOIN up ON gg.node = up.id WHERE gg.group_id = ANY($3)) grants")
@@ -315,6 +315,7 @@ pub async fn create_folder_as(app: &App, who: &Actor, parent: Option<Uuid>, name
     let name = valid_name(name)?;
     let mut tx = app.db.begin().await?;
     let owner = writable_folder(&mut tx, who, parent).await?;
+    fits(&mut tx, parent, &[]).await?;
     free_name(&mut tx, &who.organization, owner, parent, &name, false).await?;
     let id = Uuid::new_v4();
     sqlx::query("INSERT INTO node (organization,owner,id,parent,kind,name,name_key) VALUES ($1,$2,$3,$4,'folder',$5,$6)")
@@ -325,11 +326,30 @@ pub async fn create_folder_as(app: &App, who: &Actor, parent: Option<Uuid>, name
     Ok((node, level))
 }
 
+/// Folders within folders. Archives, copies and breadcrumbs follow 256 levels, so nothing may lie deeper.
+const MAX_DEPTH: i32 = 250;
+
+/// Refuses a place for the folders ID (none: one new folder) in PARENT where one of them would lie too deep.
+async fn fits(conn: &mut PgConnection, parent: Option<Uuid>, ids: &[Uuid]) -> Result<(), Fault> {
+    let (above, below): (i32, i32) = sqlx::query_as(&format!("WITH RECURSIVE up(id, parent, depth) AS (SELECT id, parent, 1 FROM node WHERE id=$1
+            UNION ALL SELECT n.id, n.parent, up.depth + 1 FROM node n JOIN up ON n.id = up.parent WHERE up.depth <= {MAX_DEPTH}),
+        tree(id, depth) AS (SELECT id, 1 FROM node WHERE id = ANY($2) AND kind='folder'
+            UNION ALL SELECT n.id, tree.depth + 1 FROM node n JOIN tree ON n.parent = tree.id
+                WHERE n.kind='folder' AND n.trashed_at IS NULL AND tree.depth <= {MAX_DEPTH})
+        SELECT (SELECT coalesce(max(depth), 0) FROM up), (SELECT coalesce(max(depth), 0) FROM tree)"))
+        .bind(parent).bind(ids).fetch_one(conn).await?;
+    let new = if ids.is_empty() { 1 } else { below };
+    if new > 0 && above + new > MAX_DEPTH {
+        return Err(Fault(StatusCode::BAD_REQUEST, "TOO_DEEP", "Folders can be at most 250 levels deep."));
+    }
+    Ok(())
+}
+
 /// Whether `destination` is `id` or lies inside it.
 async fn inside(conn: &mut PgConnection, id: Uuid, destination: Option<Uuid>) -> Result<bool, Fault> {
     let Some(destination) = destination else { return Ok(false) };
     Ok(sqlx::query_scalar("WITH RECURSIVE up(id, parent, depth) AS (SELECT id, parent, 0 FROM node WHERE id=$1
-            UNION ALL SELECT n.id, n.parent, up.depth + 1 FROM node n JOIN up ON n.id = up.parent WHERE up.depth < 256)
+            UNION SELECT n.id, n.parent, 0 FROM node n JOIN up ON n.id = up.parent)
         SELECT EXISTS (SELECT FROM up WHERE id=$2)").bind(destination).bind(id).fetch_one(&mut *conn).await?)
 }
 
@@ -347,6 +367,7 @@ pub(crate) async fn relocate(tx: &mut Transaction<'_, Postgres>, who: &Actor, no
         if inside(tx, node.id, parent).await? {
             return Err(Fault(StatusCode::BAD_REQUEST, "INVALID_MOVE", "A folder cannot be moved into itself."));
         }
+        fits(tx, parent, &[node.id]).await?;
     }
     if parent != node.parent || key(name) != key(&node.name) { free_name(tx, &who.organization, node.owner, parent, name, false).await?; }
     sqlx::query("UPDATE node SET parent=$2, name=$3, name_key=$4, revision=revision+1, updated_at=clock_timestamp() WHERE id=$1")
@@ -432,6 +453,7 @@ pub async fn copy_as(app: &App, who: &Actor, ids: &[Uuid], parent: Option<Uuid>,
                 return Err(Fault(StatusCode::BAD_REQUEST, "INVALID_MOVE", "A folder cannot be copied into itself."));
             }
         }
+        fits(&mut conn, parent, ids).await?;
         writable_folder(&mut conn, who, parent).await?
     };
     let rows: Vec<CopyRow> = sqlx::query_as("WITH RECURSIVE tree(id, depth) AS (
@@ -526,8 +548,8 @@ pub(crate) async fn trash_one(tx: &mut PgConnection, who: &Actor, id: Uuid) -> R
     if node.trashed_at.is_some() { return Err(MISSING) }
     if !can_detach(tx, who, &node).await? { return Err(FORBIDDEN) }
     if node.external { return Err(NO_TRASH) }
-    sqlx::query("WITH RECURSIVE tree(id, depth) AS (SELECT $1::uuid, 0 UNION ALL
-            SELECT n.id, tree.depth + 1 FROM node n JOIN tree ON n.parent = tree.id WHERE n.trashed_at IS NULL AND tree.depth < 256)
+    sqlx::query("WITH RECURSIVE tree(id) AS (SELECT $1::uuid UNION
+            SELECT n.id FROM node n JOIN tree ON n.parent = tree.id WHERE n.trashed_at IS NULL)
         UPDATE node SET trashed_at=clock_timestamp(), trash_root=$1 WHERE id IN (SELECT id FROM tree)")
         .bind(node.id).execute(&mut *tx).await?;
     Ok(())
@@ -569,12 +591,12 @@ pub async fn restore(State(app): State<Arc<App>>, headers: HeaderMap, bytes: Byt
 
 /// Permanently delete a trashed subtree. Every revision's content and partial uploads into it are queued for removal.
 pub async fn purge(conn: &mut PgConnection, organization: &str, owner: Uuid, id: Uuid) -> Result<(), Fault> {
-    sqlx::query("WITH RECURSIVE tree(id, depth) AS (SELECT $1::uuid, 0 UNION ALL
-            SELECT n.id, tree.depth + 1 FROM node n JOIN tree ON n.parent = tree.id WHERE tree.depth < 256)
+    sqlx::query("WITH RECURSIVE tree(id) AS (SELECT $1::uuid UNION
+            SELECT n.id FROM node n JOIN tree ON n.parent = tree.id)
         UPDATE blob SET state='deleting' WHERE id IN (SELECT r.blob FROM revision r JOIN tree ON r.node = tree.id) AND state='ready'")
         .bind(id).execute(&mut *conn).await?;
-    let pending: Option<i64> = sqlx::query_scalar("WITH RECURSIVE tree(id, depth) AS (SELECT $1::uuid, 0 UNION ALL
-            SELECT n.id, tree.depth + 1 FROM node n JOIN tree ON n.parent = tree.id WHERE tree.depth < 256),
+    let pending: Option<i64> = sqlx::query_scalar("WITH RECURSIVE tree(id) AS (SELECT $1::uuid UNION
+            SELECT n.id FROM node n JOIN tree ON n.parent = tree.id),
         ended AS (DELETE FROM upload WHERE parent IN (SELECT id FROM tree) OR replace IN (SELECT id FROM tree) RETURNING blob, size),
         queued AS (UPDATE blob SET state='deleting' WHERE id IN (SELECT blob FROM ended))
         SELECT sum(size)::int8 FROM ended").bind(id).fetch_one(&mut *conn).await?;
