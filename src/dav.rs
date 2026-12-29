@@ -10,6 +10,7 @@ use std::sync::Arc;
 use axum::{body::{Body, Bytes, to_bytes}, extract::{Request, State}, http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response}};
 use chrono::{DateTime, Utc};
+use futures::StreamExt;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use quick_xml::{NsReader, events::Event, name::ResolveResult};
 use serde_json::json;
@@ -21,6 +22,13 @@ use crate::{Actor, App, Fault, PREFIX, Reply, audit, body, nodes, ok, single, st
 const PUBLIC: &str = "/dav/webdav/";
 const ALLOW: &str = "OPTIONS, PROPFIND, PROPPATCH, GET, HEAD, PUT, DELETE, MKCOL, COPY, MOVE, LOCK, UNLOCK";
 const XML_LIMIT: usize = 64 * 1024;
+/// The properties one request may name, and their total length with their namespaces: the answer repeats them for
+/// every item.
+const MAX_NAMES: usize = 128;
+const MAX_NAMES_LENGTH: usize = 8 * 1024;
+/// A listing is read from the database in pages of this many items and sent in pieces of about this many bytes.
+const PAGE: i64 = 200;
+const PIECE: usize = 64 * 1024;
 /// Path segments are encoded except for unreserved characters.
 const SEGMENT: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'.').remove(b'_').remove(b'~');
 
@@ -45,6 +53,7 @@ struct Entry {
     id: Uuid,
     kind: String,
     name: String,
+    name_key: String,
     size: i64,
     content_type: String,
     created_at: DateTime<Utc>,
@@ -52,7 +61,7 @@ struct Entry {
     checksum: Option<Vec<u8>>,
 }
 
-const ENTRY: &str = "n.id, n.kind, n.name, n.size, n.content_type, n.created_at, n.updated_at, b.checksum
+const ENTRY: &str = "n.id, n.kind, n.name, n.name_key, n.size, n.content_type, n.created_at, n.updated_at, b.checksum
     FROM node n LEFT JOIN blob b ON b.id = n.blob";
 
 impl Entry {
@@ -70,11 +79,14 @@ async fn child(conn: &mut PgConnection, who: &Actor, parent: Option<Uuid>, name:
         .map_err(Fault::from)?)
 }
 
-async fn children(conn: &mut PgConnection, who: &Actor, parent: Option<Uuid>) -> Result<Vec<Entry>, StatusCode> {
+/// The next items of a folder after the item AFTER, in the order of the folder's index.
+async fn children(conn: &mut PgConnection, who: &Actor, parent: Option<Uuid>, after: Option<&Entry>) -> Result<Vec<Entry>, StatusCode> {
     let place = if parent.is_some() { "n.parent = $3" } else { "n.parent IS NULL AND $3::uuid IS NULL" };
+    let (kind, key) = after.map_or((String::new(), String::new()), |entry| (entry.kind.clone(), entry.name_key.clone()));
     Ok(sqlx::query_as(&format!("SELECT {ENTRY} WHERE n.organization=$1 AND n.owner=$2 AND {place}
-            AND n.trashed_at IS NULL AND n.kind IN ('folder','file') ORDER BY n.kind DESC, n.name_key"))
-        .bind(&who.organization).bind(who.id).bind(parent).fetch_all(&mut *conn).await.map_err(Fault::from)?)
+            AND n.trashed_at IS NULL AND n.kind IN ('folder','file') AND (n.kind, n.name_key) > ($4, $5)
+            ORDER BY n.kind, n.name_key LIMIT $6"))
+        .bind(&who.organization).bind(who.id).bind(parent).bind(kind).bind(key).bind(PAGE).fetch_all(&mut *conn).await.map_err(Fault::from)?)
 }
 
 /// The item at SEGMENTS: `Ok(None)` for the root, 404 when any step is missing or a file is walked through.
@@ -141,10 +153,10 @@ fn http_date(time: &DateTime<Utc>) -> String { time.format("%a, %d %b %Y %H:%M:%
 
 fn xml(text: &str) -> String { quick_xml::escape::escape(text).into_owned() }
 
-fn multistatus(body: String) -> Response {
-    (StatusCode::MULTI_STATUS, [(header::CONTENT_TYPE, "application/xml; charset=utf-8")],
-        format!("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<D:multistatus xmlns:D=\"DAV:\">{body}</D:multistatus>"))
-        .into_response()
+const MULTISTATUS: (&str, &str) = ("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<D:multistatus xmlns:D=\"DAV:\">", "</D:multistatus>");
+
+fn multistatus(body: Body) -> Response {
+    (StatusCode::MULTI_STATUS, [(header::CONTENT_TYPE, "application/xml; charset=utf-8")], body).into_response()
 }
 
 fn status(code: u16, body: Option<&str>) -> Response {
@@ -179,12 +191,12 @@ const QUOTA: [&str; 2] = ["quota-used-bytes", "quota-available-bytes"];
 #[derive(Debug, PartialEq)]
 enum Find { All, Names, Props(Vec<Name>) }
 
-/// The root element of a request body and the properties it names (inside `prop`, at any depth below the root).
+/// The root element of a request body and the different properties it names (inside `prop`, at any depth below the root).
 fn parse(body: &[u8]) -> Result<(String, Vec<Name>, Vec<String>), StatusCode> {
     let mut reader = NsReader::from_reader(body);
     reader.config_mut().trim_text(true);
     let (mut root, mut names, mut locals, mut stack) = (String::new(), Vec::new(), Vec::new(), Vec::<String>::new());
-    let mut count = 0usize;
+    let (mut count, mut length) = (0usize, 0usize);
     loop {
         let (namespace, event) = reader.read_resolved_event().map_err(|_| StatusCode::BAD_REQUEST)?;
         let namespace = match namespace {
@@ -202,7 +214,12 @@ fn parse(body: &[u8]) -> Result<(String, Vec<Name>, Vec<String>), StatusCode> {
                     root = local.clone();
                 }
                 if stack.last().map(String::as_str) == Some("prop") {
-                    names.push(Name { namespace: namespace.clone(), local: local.clone() });
+                    let name = Name { namespace: namespace.clone(), local: local.clone() };
+                    if !names.contains(&name) {
+                        length += name.namespace.len() + name.local.len();
+                        if names.len() == MAX_NAMES || length > MAX_NAMES_LENGTH { return Err(StatusCode::BAD_REQUEST) }
+                        names.push(name);
+                    }
                 }
                 if namespace == "DAV:" { locals.push(local.clone()) }
                 if matches!(event, Event::Start(_)) { stack.push(if namespace == "DAV:" { local } else { String::new() }) }
@@ -308,7 +325,7 @@ async fn handle(app: Arc<App>, request: Request) -> Dav {
     let headers = &parts.headers;
     match parts.method.as_str() {
         "OPTIONS" => Ok((StatusCode::OK, [("dav", "1, 2"), ("allow", ALLOW), ("ms-author-via", "DAV")]).into_response()),
-        "PROPFIND" => find(&app, &who, &path, headers, body).await,
+        "PROPFIND" => find(app.clone(), who, path, headers, body).await,
         "PROPPATCH" => patch(&app, &who, &path, body).await,
         "GET" | "HEAD" => get(app.clone(), &who, &path, headers, parts.method.as_str() == "HEAD").await,
         "PUT" => put(app.clone(), &who, &path, headers, body).await,
@@ -325,26 +342,50 @@ async fn handle(app: Arc<App>, request: Request) -> Dav {
     }
 }
 
-async fn find(app: &App, who: &Actor, path: &[String], headers: &HeaderMap, body: Body) -> Dav {
+/// The rest of a listing: the items that are read and not sent yet, and where to read on.
+struct Listing { app: Arc<App>, who: Actor, path: Vec<String>, find: Find, quota: (i64, i64), folder: Option<Uuid>,
+    items: std::vec::IntoIter<Entry>, last: Option<Entry>, complete: bool }
+
+impl Listing {
+    /// The next piece of the answer. A client that reads slowly holds one page and one piece, and no connection.
+    async fn piece(mut self) -> Result<Option<(String, Self)>, std::io::Error> {
+        let failed = || std::io::Error::other("listing unavailable");
+        let mut out = String::new();
+        while out.len() < PIECE && !self.complete {
+            let Some(item) = self.items.next() else {
+                let mut conn = self.app.db.acquire().await.map_err(|_| failed())?;
+                let page = children(&mut conn, &self.who, self.folder, self.last.as_ref()).await.map_err(|_| failed())?;
+                self.complete = page.is_empty();
+                if self.complete { out.push_str(MULTISTATUS.1) }
+                self.last = page.last().cloned().or(self.last);
+                self.items = page.into_iter();
+                continue;
+            };
+            self.path.push(item.name.clone());
+            out.push_str(&response(&self.path, Some(&item), &self.find, self.quota));
+            self.path.pop();
+        }
+        Ok((!out.is_empty()).then_some((out, self)))
+    }
+}
+
+async fn find(app: Arc<App>, who: Actor, path: Vec<String>, headers: &HeaderMap, body: Body) -> Dav {
     let depth = match single(headers, "depth") {
         Some("0") => 0,
         Some("1") => 1,
         _ => return Ok(status(403, Some("<D:error xmlns:D=\"DAV:\"><D:propfind-finite-depth/></D:error>"))),
     };
     let find = propfind(&read_small(body).await?)?;
-    let mut conn = app.db.acquire().await.map_err(Fault::from)?;
-    let entry = resolve(&mut conn, who, path).await?;
-    let quota = standing(app, who).await?;
-    let mut out = response(path, entry.as_ref(), &find, quota);
-    if depth == 1 && entry.as_ref().is_none_or(Entry::folder) {
-        let mut child_path = path.to_vec();
-        for item in children(&mut conn, who, entry.as_ref().map(|e| e.id)).await? {
-            child_path.push(item.name.clone());
-            out.push_str(&response(&child_path, Some(&item), &find, quota));
-            child_path.pop();
-        }
+    // One connection at a time: requests that each hold one and wait for another would stop one another.
+    let entry = { resolve(&mut *app.db.acquire().await.map_err(Fault::from)?, &who, &path).await? };
+    let quota = standing(&app, &who).await?;
+    let first = format!("{}{}", MULTISTATUS.0, response(&path, entry.as_ref(), &find, quota));
+    if depth == 0 || entry.as_ref().is_some_and(|entry| !entry.folder()) {
+        return Ok(multistatus(Body::from(first + MULTISTATUS.1)));
     }
-    Ok(multistatus(out))
+    let listing = Listing { app, who, path, find, quota, folder: entry.map(|entry| entry.id), items: Vec::new().into_iter(), last: None, complete: false };
+    let first = futures::stream::once(std::future::ready(Ok(first)));
+    Ok(multistatus(Body::from_stream(first.chain(futures::stream::try_unfold(listing, Listing::piece)))))
 }
 
 /// Files keeps no dead properties: every change is refused per property (RFC 4918 §9.2).
@@ -353,9 +394,9 @@ async fn patch(app: &App, who: &Actor, path: &[String], body: Body) -> Dav {
     if root != "propertyupdate" { return Err(StatusCode::BAD_REQUEST) }
     let entry = resolve(&mut *app.db.acquire().await.map_err(Fault::from)?, who, path).await?;
     let props: String = names.iter().enumerate().map(|(index, name)| name.element(index)).collect();
-    Ok(multistatus(format!("<D:response><D:href>{}</D:href><D:propstat><D:prop>{props}</D:prop>\
-        <D:status>HTTP/1.1 403 Forbidden</D:status></D:propstat></D:response>",
-        xml(&href(path, entry.as_ref().is_none_or(Entry::folder))))))
+    Ok(multistatus(Body::from(format!("{}<D:response><D:href>{}</D:href><D:propstat><D:prop>{props}</D:prop>\
+        <D:status>HTTP/1.1 403 Forbidden</D:status></D:propstat></D:response>{}",
+        MULTISTATUS.0, xml(&href(path, entry.as_ref().is_none_or(Entry::folder))), MULTISTATUS.1))))
 }
 
 async fn get(app: Arc<App>, who: &Actor, path: &[String], headers: &HeaderMap, head: bool) -> Dav {
@@ -542,9 +583,20 @@ mod tests {
     }
 
     #[test]
+    fn requested_properties_are_bounded() {
+        let ask = |props: String, namespace: String| propfind(format!("<D:propfind xmlns:D=\"DAV:\" xmlns:x=\"{namespace}\"><D:prop>{props}</D:prop></D:propfind>").as_bytes());
+        let many = |count: usize| (0..count).map(|index| format!("<x:p{index}/>")).collect::<String>();
+        assert!(matches!(ask(many(MAX_NAMES), "urn:x".into()), Ok(Find::Props(names)) if names.len() == MAX_NAMES));
+        assert_eq!(ask(many(MAX_NAMES + 1), "urn:x".into()), Err(StatusCode::BAD_REQUEST));
+        assert_eq!(ask(many(9), "n".repeat(MAX_NAMES_LENGTH / 8)), Err(StatusCode::BAD_REQUEST));
+        // Naming a property again does not repeat it in the answer.
+        assert_eq!(ask("<D:getetag/>".repeat(1000), "urn:x".into()), Ok(Find::Props(vec![Name::dav("getetag")])));
+    }
+
+    #[test]
     fn responses_list_found_and_missing_properties() {
         let now = Utc::now();
-        let file = Entry { id: Uuid::nil(), kind: "file".into(), name: "a & b.txt".into(), size: 5, content_type: "text/plain".into(),
+        let file = Entry { id: Uuid::nil(), kind: "file".into(), name: "a & b.txt".into(), name_key: "a & b.txt".into(), size: 5, content_type: "text/plain".into(),
             created_at: now, updated_at: now, checksum: Some(vec![0xab; 32]) };
         let folder = Entry { kind: "folder".into(), checksum: None, ..file.clone() };
         let path = ["a & b.txt".to_owned()];

@@ -11,6 +11,7 @@ from pathlib import Path
 import statistics
 import subprocess
 import sys
+import threading
 import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
@@ -1623,7 +1624,103 @@ def external():
     wait(lambda: not external_objects(), "removal of the deleted external folder's content", 120)
     print("PASS E-15 deleting an external folder removes its grants and items, and its content leaves the bucket")
 
-phases = dict(expired_receipt=expired_receipt, personal_retention=personal_retention, personal_withdrawn=personal_withdrawn, external=external, administration=administration, administration_withdrawn=administration_withdrawn, consolidation=consolidation, mismatched=mismatched, overlap=overlap, unclaimed=unclaimed, kept=kept, rescued=rescued, healed=healed, capabilities=capabilities, capabilities_withdrawn=capabilities_withdrawn, used_bytes=used_bytes, sharing=sharing, groups=groups, groups_withdrawn=groups_withdrawn, revisions=revisions, retention=retention,
+# ---- Many hostile requests at once ----------------------------------------------------------------------------------
+
+HOSTILE = 48
+
+class Member:
+    """An ordinary member who works while others attack: every request must be answered, correctly and in time."""
+    def __enter__(self):
+        self.rounds, self.slowest, self.failure, self.stop = 0, 0.0, None, threading.Event()
+        self.thread = threading.Thread(target=self.work)
+        self.thread.start()
+        return self
+
+    def work(self):
+        data = b"an ordinary file " * 4096
+        def answered(call):
+            begun = time.monotonic()
+            try:
+                result, seconds = timed(call)
+            except AssertionError as error:
+                raise AssertionError(f"after {time.monotonic() - begun:.1f} s") from error
+            self.slowest = max(self.slowest, seconds)
+            assert seconds < 30, f"an ordinary request took {seconds:.0f} s"
+            return result
+        try:
+            while not self.stop.is_set() or self.rounds == 0:
+                answered(lambda: api("GET", "/usage"))
+                begun = answered(lambda: api("POST", "/uploads", dict(parent="root", name="ordinary.txt", size=len(data)), expected=201))
+                answered(lambda: api("PUT", "/upload", raw=data, params=dict(id=begun["id"], offset=0, sha256=sha(data))))
+                node = answered(lambda: api("POST", "/upload/complete", params=dict(id=begun["id"]), expected=201))
+                assert answered(lambda: download(node["id"])) == data
+                answered(lambda: propfind("", ["resourcetype"], depth="0"))
+                answered(lambda: api("POST", "/nodes/trash", dict(ids=[node["id"]])))
+                self.rounds += 1
+        except Exception as error:
+            self.failure = error
+
+    def __exit__(self, kind, *_):
+        self.stop.set()
+        self.thread.join()
+        if self.failure is not None:
+            raise AssertionError(f"an ordinary member was not served: {self.failure!r}, {self.failure.__cause__!r}")
+        if kind is None:
+            print(f"MEASURE an ordinary member finished {self.rounds} rounds during the attack, the slowest answer after {self.slowest:.1f} s")
+
+def attack(calls):
+    """Runs CALLS, HOSTILE at a time, and returns their results."""
+    with concurrent.futures.ThreadPoolExecutor(HOSTILE) as pool:
+        return [call.result() for call in [pool.submit(call) for call in calls]]
+
+def begin_raw(method, target, who, headers, device=None):
+    """A request whose body the caller sends, or whose answer the caller reads, as slowly as it likes."""
+    link = http.client.HTTPSConnection("client", 8080, context=tls(), timeout=60)
+    link.putrequest(method, target)
+    for name, value in {"Authorization": "Bearer " + token("org-first", who, device=device), **headers}.items():
+        link.putheader(name, value)
+    link.endheaders()
+    return link
+
+crowd = [other, carol]
+
+def hostile_xml():
+    ready()
+    for who in crowd:
+        dav("MKCOL", "many", who=who, expected=201)
+        attack([lambda i=i: dav("MKCOL", f"many/{i}", who=who, expected=201) for i in range(250)])  # more than one page
+    def find(inner, names=""):
+        return f'<?xml version="1.0"?><D:propfind xmlns:D="DAV:"{names}><D:prop>{inner}</D:prop></D:propfind>'.encode()
+    refused = [find("<a>" * 8000 + "</a>" * 8000), find("<a/>" * 15000), b"<a>" * 20000,
+               b'<!DOCTYPE x [<!ENTITY a "aaaaaaaaaa"><!ENTITY b "&a;&a;&a;&a;&a;&a;">]>' + find("<a>&b;</a>"), find("x" * 1024 * 1024)]
+    # Within every limit of the request, but each property repeats the namespace in the answer for each item.
+    large = [find("<x:a/>" * 1000, f' xmlns:x="urn:{"n" * 55_000}"'), find("<x:a/>" * 1000, f' xmlns:x="{"&amp;" * 11_000}"'),
+             find("<D:supportedlock/>" * 1000), find("<a " + "".join(f"a{i}='' " for i in range(6000)) + "/>")]
+    def one(i):
+        who, body, expected = crowd[i % 2], refused[i // 4 % 5], (400, 413, 503)
+        method = ("PROPFIND", "PROPPATCH")[i // 2 % 2]
+        if i % 4 >= 2:
+            method, body, expected = "PROPFIND", large[i // 4 % 4], (207, 400, 413, 503, 507)
+        link = begin_raw(method, "/api/v1/plugins/org.fuzzypeanut.files/dav/many", who, {"Depth": "1", "Content-Length": str(len(body))}, device="webdav")
+        try:
+            try:
+                link.sock.sendall(body)
+            except OSError:
+                assert len(body) > 1024 * 1024  # refused before all of it was sent
+                return
+            answer = link.getresponse()
+            assert answer.status in expected, (method, i, answer.status)
+            while answer.read(1024 * 1024):
+                pass
+        finally:
+            link.close()
+    with Member():
+        attack([lambda i=i: one(i) for i in range(4 * HOSTILE)])
+    for who in crowd:
+        assert len(propfind("many", ["displayname"], who=who)) == 251
+    print(f"PASS {HOSTILE} deep, wide, oversized or multiplying XML requests at once are refused or answered")
+
+phases = dict(hostile_xml=hostile_xml, expired_receipt=expired_receipt, personal_retention=personal_retention, personal_withdrawn=personal_withdrawn, external=external, administration=administration, administration_withdrawn=administration_withdrawn, consolidation=consolidation, mismatched=mismatched, overlap=overlap, unclaimed=unclaimed, kept=kept, rescued=rescued, healed=healed, capabilities=capabilities, capabilities_withdrawn=capabilities_withdrawn, used_bytes=used_bytes, sharing=sharing, groups=groups, groups_withdrawn=groups_withdrawn, revisions=revisions, retention=retention,
               retention_applied=retention_applied, quota_override=quota_override, quota_default=quota_default, archives=archives, ui_seed=ui_seed, ui_verify=ui_verify, prepare=prepare, setup=setup, transfer=transfer, structure=structure, isolation=isolation, quota=quota,
               interrupted=interrupted, resumed=resumed, expiring=expiring, expired=expired, performance=performance,
               outage=outage, recovered=recovered, withdrawn=withdrawn, webdav=webdav, webdav_quota=webdav_quota,

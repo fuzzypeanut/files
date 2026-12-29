@@ -135,7 +135,7 @@ docker run --rm --network "$network" -v "$root/client:/fixture:ro" -e FP_DATABAS
 # start_files [SUFFIX]: another instance on the same database and storage, which gets no requests.
 start_files() {
     docker run -d --name "$project-files${1:-}" --network "$network" --network-alias "client${1:-}" \
-        --read-only --cap-drop ALL --security-opt no-new-privileges --memory 256m --cpus 1 \
+        --read-only --cap-drop ALL --security-opt no-new-privileges --memory 256m --memory-swap 256m --cpus 1 \
         -v "$root/client:/run/fp/workload:ro" \
         -v "$root/client/files-storage-credential:/run/fp/application/secrets/files-storage-credential:ro" \
         -v "$root/client/files-object-storage.json:/run/fp/application/egress/files-object-storage.json:ro" \
@@ -171,6 +171,20 @@ SQL
     done
     [[ $waiting == 0 ]] || { on_failure; echo "FAIL $waiting blobs were not consolidated" >&2; exit 1; }
     run_phase healed
+    exit 0
+fi
+
+# Many hostile requests at once, within the memory that the package declares (package.py: memoryMiB).
+if [ "${FP_TEST_SUITE:-api}" = hostile ]; then
+    limit=$(sed -n 's/.*"memoryMiB": \([0-9]*\).*/\1/p' package.py)
+    [[ "$(docker inspect "$project-files" --format '{{.HostConfig.Memory}} {{.HostConfig.MemorySwap}}')" == "$((limit * 1048576)) $((limit * 1048576))" ]] \
+        || { echo "FAIL the test container does not have the declared limit of $limit MiB" >&2; exit 1; }
+    for wave in xml; do
+        run_phase "hostile_$wave"
+        [[ "$(docker inspect "$project-files" --format '{{.State.Running}} {{.State.OOMKilled}} {{.RestartCount}}')" == "true false 0" ]] \
+            || { on_failure; echo "FAIL Files did not survive hostile_$wave" >&2; exit 1; }
+        docker stats --no-stream --format "MEASURE Files holds {{.MemUsage}} after hostile_$wave" "$project-files"
+    done
     exit 0
 fi
 
