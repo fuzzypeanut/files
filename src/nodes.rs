@@ -460,8 +460,8 @@ pub async fn copy_as(app: &App, who: &Actor, ids: &[Uuid], parent: Option<Uuid>,
             SELECT id, 0 FROM node WHERE organization=$1 AND id = ANY($2) AND trashed_at IS NULL
             UNION ALL SELECT n.id, tree.depth + 1 FROM node n JOIN tree ON n.parent = tree.id WHERE n.trashed_at IS NULL AND tree.depth < 256)
         SELECT n.id, n.parent, n.kind, n.name, n.blob, n.size, n.content_type, t.depth,
-            n.target_provider, n.target_id, n.target_revision, n.source_provider, n.source_label FROM tree t JOIN node n ON n.id = t.id ORDER BY t.depth, n.id")
-        .bind(&who.organization).bind(ids).fetch_all(&app.db).await?;
+            n.target_provider, n.target_id, n.target_revision, n.source_provider, n.source_label FROM tree t JOIN node n ON n.id = t.id ORDER BY t.depth, n.id LIMIT $3")
+        .bind(&who.organization).bind(ids).bind(MAX_COPY_NODES + 1).fetch_all(&app.db).await?;
     if rows.len() as i64 > MAX_COPY_NODES {
         return Err(Fault(StatusCode::BAD_REQUEST, "COPY_TOO_LARGE", "Copy at most 2,000 items at a time."));
     }
