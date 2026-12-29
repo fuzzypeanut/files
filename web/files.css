@@ -44,6 +44,8 @@
 .files-header { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem .75rem; margin-bottom: .9rem; }
 .files-header h1 { flex: 1 1 auto; margin: 0; font-size: clamp(1.4rem, 2.2vw, 1.8rem); font-weight: 700; line-height: 1.2; overflow-wrap: anywhere; }
 .files-header-actions { display: flex; gap: .5rem; }
+/* A name in another writing direction does not reorder what stands next to it. */
+.files-name, .files-task-name, .files-crumbs button, .files-crumbs span { unicode-bidi: isolate; }
 .files-crumbs { flex: 1 0 100%; }
 .files-crumbs ol { display: flex; flex-wrap: wrap; align-items: center; gap: .1rem; margin: 0; padding: 0; list-style: none; color: var(--muted); }
 .files-crumbs li { display: inline-flex; align-items: center; gap: .1rem; min-width: 0; }

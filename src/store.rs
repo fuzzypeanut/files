@@ -81,6 +81,21 @@ struct ExternalDestination {
 /// An operator-approved external destination: its display name and its store.
 pub struct External { pub name: String, pub content: Content }
 
+/// The primary store and the operator-approved external destinations by ID (PRD 0048 increment 2).
+pub struct Storage { pub content: Content, pub external: std::collections::BTreeMap<String, External> }
+
+impl Storage {
+    /// The primary store, or an external destination that is still approved.
+    pub fn get(&self, store: Option<&str>) -> Option<&Content> {
+        match store {
+            None => Some(&self.content),
+            Some(id) => self.external.get(id).map(|external| &external.content),
+        }
+    }
+
+    pub fn approved(&self) -> Vec<String> { self.external.keys().cloned().collect() }
+}
+
 /// A destination ID: lower-case letters, digits and hyphens, at most 40 characters, as migration 0007 checks.
 pub fn valid_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 40 && !id.starts_with('-')

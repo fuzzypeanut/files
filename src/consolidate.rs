@@ -37,8 +37,8 @@ struct Work { id: Uuid, organization: String, chunks: i32, store: Option<String>
 /// replaced) do not work on the same one. `None`: another has it. The claim ends with the transaction, also when this
 /// process or its connection does. What may be removed therefore never depends on the claim alone: content only if its
 /// record is `deleted`, chunks of a live record only while its complete object is in storage.
-pub async fn claim(app: &App, blob: Uuid) -> sqlx::Result<Option<sqlx::Transaction<'static, sqlx::Postgres>>> {
-    let mut claim = app.db.begin().await?;
+pub async fn claim(db: &sqlx::PgPool, blob: Uuid) -> sqlx::Result<Option<sqlx::Transaction<'static, sqlx::Postgres>>> {
+    let mut claim = db.begin().await?;
     let claimed: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(hashtextextended('files-blob:' || $1::text, 0))")
         .bind(blob).fetch_one(&mut *claim).await?;
     Ok(claimed.then_some(claim))
@@ -57,7 +57,7 @@ async fn next(app: &App, condition: &str, order: &str) -> anyhow::Result<Option<
     let candidates: Vec<Uuid> = sqlx::query_scalar(&format!("SELECT id FROM blob
         WHERE {condition} AND (store IS NULL OR store = ANY($1)) ORDER BY {order} LIMIT 20")).bind(&stores).fetch_all(&app.db).await?;
     for blob in candidates {
-        let Some(claim) = claim(app, blob).await? else { continue };
+        let Some(claim) = claim(&app.db, blob).await? else { continue };
         // Another instance can have finished it before the claim.
         let work: Option<Work> = sqlx::query_as(&format!("SELECT id, organization, chunks, store, multipart FROM blob WHERE id=$1 AND {condition}"))
             .bind(blob).fetch_optional(&app.db).await?;
@@ -80,7 +80,7 @@ async fn step(app: &App) -> anyhow::Result<bool> {
                 .bind(work.id).execute(&app.db).await?;
             return Ok(true);
         }
-        remove_chunks(app, work.store.as_deref(), &work.organization, work.id, work.chunks).await?;
+        remove_chunks(content, &work.organization, work.id, work.chunks).await?;
         sqlx::query("UPDATE blob SET stale_chunks=false WHERE id=$1 AND layout='object'").bind(work.id).execute(&app.db).await?;
         return Ok(true);
     }
@@ -163,8 +163,7 @@ async fn write_object(app: &App, content: &Content, organization: &str, blob: Uu
     Ok(())
 }
 
-pub async fn remove_chunks(app: &App, store: Option<&str>, organization: &str, blob: Uuid, chunks: i32) -> anyhow::Result<()> {
-    let content = app.store(store).map_err(|fault| anyhow::anyhow!(fault.1))?;
+pub async fn remove_chunks(content: &Content, organization: &str, blob: Uuid, chunks: i32) -> anyhow::Result<()> {
     let removed = futures::stream::iter(0..chunks).map(|seq| content.delete(organization, blob, seq))
         .buffer_unordered(8).collect::<Vec<_>>().await;
     removed.into_iter().collect::<Result<Vec<_>, _>>()?;

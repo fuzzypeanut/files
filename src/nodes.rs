@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::{PgConnection, Postgres, Transaction};
 use uuid::Uuid;
-use crate::{Query, App, Actor, Fault, INVALID, MISSING, Reply, STALE, TAKEN, actor, audit, body, created, if_match, ok};
+use crate::{Query, App, Actor, Fault, INVALID, MISSING, Reply, STALE, TAKEN, actor, audit, audit_access, body, created, if_match, ok};
 
 pub const MAX_BATCH: usize = 500;
 const MAX_COPY_NODES: i64 = 2000;
@@ -119,8 +119,18 @@ pub fn valid_source(source: Option<Source>) -> Result<(Option<String>, Option<St
     Ok((Some(source.provider), Some(label)))
 }
 
-/// Names are a single path segment: no separators, controls, `.` or `..`, at most 255 bytes, trimmed.
+/// A new name is a valid segment without characters that change the direction of the text around them: they are
+/// invisible, and a file could seem to have another ending. The marks that right-to-left names use are allowed.
 pub fn valid_name(name: &str) -> Result<String, Fault> {
+    let name = segment(name)?;
+    if name.contains(|c| matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')) {
+        return Err(Fault(StatusCode::BAD_REQUEST, "INVALID_NAME", "This name contains invisible characters that change the direction of text."));
+    }
+    Ok(name)
+}
+
+/// Names are a single path segment: no separators, controls, `.` or `..`, at most 255 bytes, trimmed.
+pub fn segment(name: &str) -> Result<String, Fault> {
     let name = name.trim();
     let bad = Fault(StatusCode::BAD_REQUEST, "INVALID_NAME", "Names cannot be empty, contain / or \\, or be . or ..");
     if name.is_empty() || name.len() > 255 || name == "." || name == ".." || name.chars().any(|c| c == '/' || c == '\\' || c.is_control()) {
@@ -151,7 +161,7 @@ pub async fn access(conn: &mut PgConnection, who: &Actor, id: Uuid) -> Result<(N
     if node.owner == who.id { return Ok((node, Level::Owner)) }
     if node.trashed_at.is_some() { return Err(MISSING) }
     let role: Option<i32> = sqlx::query_scalar("WITH RECURSIVE up(id, parent, depth) AS (SELECT id, parent, 0 FROM node WHERE id=$1
-            UNION ALL SELECT n.id, n.parent, up.depth + 1 FROM node n JOIN up ON n.id = up.parent WHERE up.depth < 256)
+            UNION SELECT n.id, n.parent, 0 FROM node n JOIN up ON n.id = up.parent)
         SELECT max(CASE role WHEN 'editor' THEN 2 ELSE 1 END) FROM (
             SELECT g.role FROM node_grant g JOIN up ON g.node = up.id WHERE g.actor = $2
             UNION ALL SELECT gg.role FROM node_group_grant gg JOIN up ON gg.node = up.id WHERE gg.group_id = ANY($3)) grants")
@@ -315,6 +325,7 @@ pub async fn create_folder_as(app: &App, who: &Actor, parent: Option<Uuid>, name
     let name = valid_name(name)?;
     let mut tx = app.db.begin().await?;
     let owner = writable_folder(&mut tx, who, parent).await?;
+    fits(&mut tx, parent, &[]).await?;
     free_name(&mut tx, &who.organization, owner, parent, &name, false).await?;
     let id = Uuid::new_v4();
     sqlx::query("INSERT INTO node (organization,owner,id,parent,kind,name,name_key) VALUES ($1,$2,$3,$4,'folder',$5,$6)")
@@ -325,11 +336,30 @@ pub async fn create_folder_as(app: &App, who: &Actor, parent: Option<Uuid>, name
     Ok((node, level))
 }
 
+/// Folders within folders. Archives, copies and breadcrumbs follow 256 levels, so nothing may lie deeper.
+const MAX_DEPTH: i32 = 250;
+
+/// Refuses a place for the folders ID (none: one new folder) in PARENT where one of them would lie too deep.
+async fn fits(conn: &mut PgConnection, parent: Option<Uuid>, ids: &[Uuid]) -> Result<(), Fault> {
+    let (above, below): (i32, i32) = sqlx::query_as(&format!("WITH RECURSIVE up(id, parent, depth) AS (SELECT id, parent, 1 FROM node WHERE id=$1
+            UNION ALL SELECT n.id, n.parent, up.depth + 1 FROM node n JOIN up ON n.id = up.parent WHERE up.depth <= {MAX_DEPTH}),
+        tree(id, root, depth) AS (SELECT id, trash_root, 1 FROM node WHERE id = ANY($2) AND kind='folder'
+            UNION ALL SELECT n.id, tree.root, tree.depth + 1 FROM node n JOIN tree ON n.parent = tree.id
+                WHERE n.kind='folder' AND n.trash_root IS NOT DISTINCT FROM tree.root AND tree.depth <= {MAX_DEPTH})
+        SELECT (SELECT coalesce(max(depth), 0) FROM up), (SELECT coalesce(max(depth), 0) FROM tree)"))
+        .bind(parent).bind(ids).fetch_one(conn).await?;
+    let new = if ids.is_empty() { 1 } else { below };
+    if new > 0 && above + new > MAX_DEPTH {
+        return Err(Fault(StatusCode::BAD_REQUEST, "TOO_DEEP", "Folders can be at most 250 levels deep."));
+    }
+    Ok(())
+}
+
 /// Whether `destination` is `id` or lies inside it.
 async fn inside(conn: &mut PgConnection, id: Uuid, destination: Option<Uuid>) -> Result<bool, Fault> {
     let Some(destination) = destination else { return Ok(false) };
     Ok(sqlx::query_scalar("WITH RECURSIVE up(id, parent, depth) AS (SELECT id, parent, 0 FROM node WHERE id=$1
-            UNION ALL SELECT n.id, n.parent, up.depth + 1 FROM node n JOIN up ON n.id = up.parent WHERE up.depth < 256)
+            UNION SELECT n.id, n.parent, 0 FROM node n JOIN up ON n.id = up.parent)
         SELECT EXISTS (SELECT FROM up WHERE id=$2)").bind(destination).bind(id).fetch_one(&mut *conn).await?)
 }
 
@@ -347,6 +377,7 @@ pub(crate) async fn relocate(tx: &mut Transaction<'_, Postgres>, who: &Actor, no
         if inside(tx, node.id, parent).await? {
             return Err(Fault(StatusCode::BAD_REQUEST, "INVALID_MOVE", "A folder cannot be moved into itself."));
         }
+        fits(tx, parent, &[node.id]).await?;
     }
     if parent != node.parent || key(name) != key(&node.name) { free_name(tx, &who.organization, node.owner, parent, name, false).await?; }
     sqlx::query("UPDATE node SET parent=$2, name=$3, name_key=$4, revision=revision+1, updated_at=clock_timestamp() WHERE id=$1")
@@ -432,40 +463,34 @@ pub async fn copy_as(app: &App, who: &Actor, ids: &[Uuid], parent: Option<Uuid>,
                 return Err(Fault(StatusCode::BAD_REQUEST, "INVALID_MOVE", "A folder cannot be copied into itself."));
             }
         }
+        fits(&mut conn, parent, ids).await?;
         writable_folder(&mut conn, who, parent).await?
     };
     let rows: Vec<CopyRow> = sqlx::query_as("WITH RECURSIVE tree(id, depth) AS (
             SELECT id, 0 FROM node WHERE organization=$1 AND id = ANY($2) AND trashed_at IS NULL
             UNION ALL SELECT n.id, tree.depth + 1 FROM node n JOIN tree ON n.parent = tree.id WHERE n.trashed_at IS NULL AND tree.depth < 256)
         SELECT n.id, n.parent, n.kind, n.name, n.blob, n.size, n.content_type, t.depth,
-            n.target_provider, n.target_id, n.target_revision, n.source_provider, n.source_label FROM tree t JOIN node n ON n.id = t.id ORDER BY t.depth, n.id")
-        .bind(&who.organization).bind(ids).fetch_all(&app.db).await?;
+            n.target_provider, n.target_id, n.target_revision, n.source_provider, n.source_label FROM tree t JOIN node n ON n.id = t.id ORDER BY t.depth, n.id LIMIT $3")
+        .bind(&who.organization).bind(ids).bind(MAX_COPY_NODES + 1).fetch_all(&app.db).await?;
     if rows.len() as i64 > MAX_COPY_NODES {
         return Err(Fault(StatusCode::BAD_REQUEST, "COPY_TOO_LARGE", "Copy at most 2,000 items at a time."));
     }
     let total: i64 = rows.iter().map(|r| r.5).sum();
     // The destination's store: content copied into or out of an external folder moves between stores.
     let store = crate::external::store_of(app, &who.organization, owner).await?;
-    crate::transfer::reserve(app, &who.organization, owner, total).await?;
+    let mut reserved = crate::transfer::Reserved::new(app, &who.organization, owner, total).await?;
     let mut copies = std::collections::HashMap::new();
-    let result: Result<(), Fault> = async {
-        for row in rows.iter().filter(|r| r.4.is_some()) {
-            let source = row.4.unwrap_or_default();
-            let target = Uuid::new_v4();
-            sqlx::query_scalar::<_, Uuid>("INSERT INTO blob (id,organization,owner,size,chunk_size,chunks,checksum,state,store)
-                SELECT $2,organization,$3,size,chunk_size,chunks,checksum,'uploading',$4 FROM blob WHERE id=$1 AND state='ready' RETURNING id")
-                .bind(source).bind(target).bind(owner).bind(&store).fetch_optional(&app.db).await?.ok_or(MISSING)?;
-            let layout = crate::transfer::copy_content(app, &who.organization, source, target, store.as_deref()).await?;
-            sqlx::query("UPDATE blob SET layout=$2 WHERE id=$1").bind(target).bind(layout).execute(&app.db).await?;
-            sqlx::query("INSERT INTO chunk (blob,seq,size,sha256) SELECT $2,seq,size,sha256 FROM chunk WHERE blob=$1")
-                .bind(source).bind(target).execute(&app.db).await?;
-            copies.insert(row.0, target);
-        }
-        Ok(())
-    }.await;
-    if let Err(error) = result {
-        crate::transfer::release(app, &who.organization, owner, total).await?;
-        return Err(error);
+    for row in rows.iter().filter(|r| r.4.is_some()) {
+        let source = row.4.unwrap_or_default();
+        let target = Uuid::new_v4();
+        sqlx::query_scalar::<_, Uuid>("INSERT INTO blob (id,organization,owner,size,chunk_size,chunks,checksum,state,store)
+            SELECT $2,organization,$3,size,chunk_size,chunks,checksum,'uploading',$4 FROM blob WHERE id=$1 AND state='ready' RETURNING id")
+            .bind(source).bind(target).bind(owner).bind(&store).fetch_optional(&app.db).await?.ok_or(MISSING)?;
+        let layout = crate::transfer::copy_content(app, &who.organization, source, target, store.as_deref()).await?;
+        sqlx::query("UPDATE blob SET layout=$2 WHERE id=$1").bind(target).bind(layout).execute(&app.db).await?;
+        sqlx::query("INSERT INTO chunk (blob,seq,size,sha256) SELECT $2,seq,size,sha256 FROM chunk WHERE blob=$1")
+            .bind(source).bind(target).execute(&app.db).await?;
+        copies.insert(row.0, target);
     }
     let mut tx = app.db.begin().await?;
     writable_folder(&mut tx, who, parent).await?;
@@ -474,9 +499,7 @@ pub async fn copy_as(app: &App, who: &Actor, ids: &[Uuid], parent: Option<Uuid>,
     for row in &rows {
         let id = Uuid::new_v4();
         let (target_parent, name) = if row.7 == 0 {
-            let numbered = free_name(&mut tx, &who.organization, owner, parent, name.unwrap_or(row.3.as_str()), name.is_none()).await;
-            if numbered.is_err() { crate::transfer::release(app, &who.organization, owner, total).await?; }
-            (parent, numbered?)
+            (parent, free_name(&mut tx, &who.organization, owner, parent, name.unwrap_or(row.3.as_str()), name.is_none()).await?)
         } else {
             (Some(*mapped.get(&row.1.unwrap_or_default()).ok_or(MISSING)?), row.3.clone())
         };
@@ -487,10 +510,7 @@ pub async fn copy_as(app: &App, who: &Actor, ids: &[Uuid], parent: Option<Uuid>,
             .bind(blob).bind(row.5).bind(&row.6).bind(&row.8).bind(&row.9).bind(row.10).bind(&row.11).bind(&row.12).execute(&mut *tx).await?;
         if let Some(blob) = blob {
             // A copy that took more than a day is being removed already.
-            if sqlx::query("UPDATE blob SET state='ready' WHERE id=$1 AND state='uploading'").bind(blob).execute(&mut *tx).await?.rows_affected() != 1 {
-                crate::transfer::release(app, &who.organization, owner, total).await?;
-                return Err(crate::UNAVAILABLE);
-            }
+            if sqlx::query("UPDATE blob SET state='ready' WHERE id=$1 AND state='uploading'").bind(blob).execute(&mut *tx).await?.rows_affected() != 1 { return Err(crate::UNAVAILABLE) }
             sqlx::query("INSERT INTO revision (node,number,blob,size,content_type,created_by) VALUES ($1,1,$2,$3,$4,$5)")
                 .bind(id).bind(blob).bind(row.5).bind(&row.6).bind(who.id).execute(&mut *tx).await?;
         }
@@ -500,6 +520,7 @@ pub async fn copy_as(app: &App, who: &Actor, ids: &[Uuid], parent: Option<Uuid>,
     sqlx::query("UPDATE usage SET reserved=greatest(reserved-$3,0) WHERE organization=$1 AND owner=$2")
         .bind(&who.organization).bind(owner).bind(total).execute(&mut *tx).await?;
     tx.commit().await?;
+    reserved.committed = true;
     audit(&app.db, who, "node.copy", None, &rows.len().to_string()).await?;
     Ok(top)
 }
@@ -513,7 +534,7 @@ pub async fn trash(State(app): State<Arc<App>>, headers: HeaderMap, bytes: Bytes
     let who = actor(&app, &headers).await?;
     let request: Ids = body(&headers, &bytes)?;
     batch(&request.ids)?;
-    let mut tx = app.db.begin().await?;
+    let mut tx = crate::long(&app.db).await?;
     for id in &request.ids { trash_one(&mut tx, &who, *id).await?; }
     tx.commit().await?;
     audit(&app.db, &who, "node.trash", None, &request.ids.len().to_string()).await?;
@@ -526,8 +547,8 @@ pub(crate) async fn trash_one(tx: &mut PgConnection, who: &Actor, id: Uuid) -> R
     if node.trashed_at.is_some() { return Err(MISSING) }
     if !can_detach(tx, who, &node).await? { return Err(FORBIDDEN) }
     if node.external { return Err(NO_TRASH) }
-    sqlx::query("WITH RECURSIVE tree(id, depth) AS (SELECT $1::uuid, 0 UNION ALL
-            SELECT n.id, tree.depth + 1 FROM node n JOIN tree ON n.parent = tree.id WHERE n.trashed_at IS NULL AND tree.depth < 256)
+    sqlx::query("WITH RECURSIVE tree(id) AS (SELECT $1::uuid UNION
+            SELECT n.id FROM node n JOIN tree ON n.parent = tree.id WHERE n.trashed_at IS NULL)
         UPDATE node SET trashed_at=clock_timestamp(), trash_root=$1 WHERE id IN (SELECT id FROM tree)")
         .bind(node.id).execute(&mut *tx).await?;
     Ok(())
@@ -539,12 +560,12 @@ async fn owned(conn: &mut PgConnection, who: &Actor, id: Uuid) -> Result<Node, F
     Ok(node)
 }
 
-/// Restore trashed items to their folder, or to My files when that folder is gone or trashed.
+/// Restore trashed items to their folder, or to My files when that folder is gone, trashed or by now too deep for them.
 pub async fn restore(State(app): State<Arc<App>>, headers: HeaderMap, bytes: Bytes) -> Reply {
     let who = actor(&app, &headers).await?;
     let request: Ids = body(&headers, &bytes)?;
     batch(&request.ids)?;
-    let mut tx = app.db.begin().await?;
+    let mut tx = crate::long(&app.db).await?;
     let mut restored = Vec::new();
     for id in &request.ids {
         let node = owned(&mut tx, &who, *id).await?;
@@ -555,11 +576,19 @@ pub async fn restore(State(app): State<Arc<App>>, headers: HeaderMap, bytes: Byt
             Some(parent) => sqlx::query_scalar::<_, bool>("SELECT trashed_at IS NULL FROM node WHERE id=$1").bind(parent).fetch_one(&mut *tx).await?,
             None => true,
         };
-        let parent = if parent_live { node.parent } else { None };
+        let parent = match node.parent.filter(|_| parent_live) {
+            Some(parent) => match fits(&mut tx, Some(parent), &[node.id]).await {
+                Ok(()) => Some(parent),
+                Err(Fault(_, "TOO_DEEP", _)) => None,
+                Err(fault) => return Err(fault),
+            },
+            None => None,
+        };
         let name = free_name(&mut tx, &who.organization, who.id, parent, &node.name, true).await?;
-        sqlx::query("UPDATE node SET trashed_at=NULL, trash_root=NULL WHERE trash_root=$1").bind(node.id).execute(&mut *tx).await?;
+        // The new place and name first: the old ones can be taken by now.
         sqlx::query("UPDATE node SET parent=$2, name=$3, name_key=$4, revision=revision+1 WHERE id=$1")
             .bind(node.id).bind(parent).bind(&name).bind(key(&name)).execute(&mut *tx).await?;
+        sqlx::query("UPDATE node SET trashed_at=NULL, trash_root=NULL WHERE trash_root=$1").bind(node.id).execute(&mut *tx).await?;
         restored.push(json!({"id": node.id, "parent": parent, "name": name}));
     }
     tx.commit().await?;
@@ -569,12 +598,12 @@ pub async fn restore(State(app): State<Arc<App>>, headers: HeaderMap, bytes: Byt
 
 /// Permanently delete a trashed subtree. Every revision's content and partial uploads into it are queued for removal.
 pub async fn purge(conn: &mut PgConnection, organization: &str, owner: Uuid, id: Uuid) -> Result<(), Fault> {
-    sqlx::query("WITH RECURSIVE tree(id, depth) AS (SELECT $1::uuid, 0 UNION ALL
-            SELECT n.id, tree.depth + 1 FROM node n JOIN tree ON n.parent = tree.id WHERE tree.depth < 256)
+    sqlx::query("WITH RECURSIVE tree(id) AS (SELECT $1::uuid UNION
+            SELECT n.id FROM node n JOIN tree ON n.parent = tree.id)
         UPDATE blob SET state='deleting' WHERE id IN (SELECT r.blob FROM revision r JOIN tree ON r.node = tree.id) AND state='ready'")
         .bind(id).execute(&mut *conn).await?;
-    let pending: Option<i64> = sqlx::query_scalar("WITH RECURSIVE tree(id, depth) AS (SELECT $1::uuid, 0 UNION ALL
-            SELECT n.id, tree.depth + 1 FROM node n JOIN tree ON n.parent = tree.id WHERE tree.depth < 256),
+    let pending: Option<i64> = sqlx::query_scalar("WITH RECURSIVE tree(id) AS (SELECT $1::uuid UNION
+            SELECT n.id FROM node n JOIN tree ON n.parent = tree.id),
         ended AS (DELETE FROM upload WHERE parent IN (SELECT id FROM tree) OR replace IN (SELECT id FROM tree) RETURNING blob, size),
         queued AS (UPDATE blob SET state='deleting' WHERE id IN (SELECT blob FROM ended))
         SELECT sum(size)::int8 FROM ended").bind(id).fetch_one(&mut *conn).await?;
@@ -588,7 +617,7 @@ pub async fn delete(State(app): State<Arc<App>>, headers: HeaderMap, bytes: Byte
     let who = actor(&app, &headers).await?;
     let request: Ids = body(&headers, &bytes)?;
     batch(&request.ids)?;
-    let mut tx = app.db.begin().await?;
+    let mut tx = crate::long(&app.db).await?;
     for id in &request.ids {
         // An item in an external folder has no trash (PRD 0048): whoever may detach it deletes it permanently.
         if let Ok((node, _)) = access(&mut tx, &who, *id).await && node.external && node.trashed_at.is_none() {
@@ -610,7 +639,7 @@ pub async fn delete(State(app): State<Arc<App>>, headers: HeaderMap, bytes: Byte
 
 pub async fn empty_trash(State(app): State<Arc<App>>, headers: HeaderMap) -> Reply {
     let who = actor(&app, &headers).await?;
-    let mut tx = app.db.begin().await?;
+    let mut tx = crate::long(&app.db).await?;
     let roots: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM node WHERE organization=$1 AND owner=$2 AND id=trash_root ORDER BY id FOR UPDATE")
         .bind(&who.organization).bind(who.id).fetch_all(&mut *tx).await?;
     for id in &roots { purge(&mut tx, &who.organization, who.id, *id).await?; }
@@ -775,12 +804,15 @@ pub async fn share(State(app): State<Arc<App>>, headers: HeaderMap, Query(target
     let decision = crate::sharing_directory::directory(&app,&who,&headers,node.id,
         json!({"kind":"validate","recipient":recipient})).await?;
     if decision["eligible"] != true { return Err(crate::DENIED); }
-    match (request.grantee_id, request.group_id) {
+    let subject = request.grantee_id.map(|id| id.to_string()).or(request.group_id.clone()).unwrap_or_default();
+    let mut tx = match (request.grantee_id, request.group_id) {
         (Some(grantee), None) => {
             if grantee == who.id { return Err(INVALID) }
             if count >= MAX_GRANTS { return Err(limited) }
+            let mut tx = app.db.begin().await?;
             sqlx::query("INSERT INTO node_grant (node,actor,role) VALUES ($1,$2,$3) ON CONFLICT (node,actor) DO UPDATE SET role=excluded.role")
-                .bind(node.id).bind(grantee).bind(&request.role).execute(&app.db).await?;
+                .bind(node.id).bind(grantee).bind(&request.role).execute(&mut *tx).await?;
+            tx
         }
         (None, Some(group)) => {
             if group.is_empty() || group.len() > 128 || group.chars().any(|c| c.is_control() || c.is_whitespace()) { return Err(INVALID) }
@@ -794,25 +826,33 @@ pub async fn share(State(app): State<Arc<App>>, headers: HeaderMap, Query(target
                 crate::groups::Outcome::NotAdmitted => return Err(Fault(StatusCode::FORBIDDEN, "GROUP_NOT_ADMITTED", "This group cannot be used for sharing.")),
                 crate::groups::Outcome::Unavailable => return Err(Fault(StatusCode::SERVICE_UNAVAILABLE, "GROUP_SHARING_UNAVAILABLE", "Group sharing is temporarily unavailable.")),
             }
+            let mut tx = app.db.begin().await?;
             sqlx::query("INSERT INTO node_group_grant (node,organization,group_id,role) VALUES ($1,$2,$3,$4) ON CONFLICT (node,group_id) DO UPDATE SET role=excluded.role")
-                .bind(node.id).bind(&who.organization).bind(&group).bind(&request.role).execute(&app.db).await?;
+                .bind(node.id).bind(&who.organization).bind(&group).bind(&request.role).execute(&mut *tx).await?;
+            tx
         }
         _ => return Err(INVALID),
-    }
-    audit(&app.db, &who, "node.share", Some(node.id), "success").await?;
+    };
+    audit_access(&mut tx, &who, "node.share", node.id, &subject, Some(&request.role)).await?;
+    tx.commit().await?;
     shares(State(app), headers, Query(Target { id: target.id })).await
 }
 
 /// Withdraw a grant; the next request by the former grantee is denied.
 pub async fn unshare(State(app): State<Arc<App>>, headers: HeaderMap, Query(revoke): Query<Revoke>) -> Reply {
     let who = actor(&app, &headers).await?;
-    let node = owned(&mut *app.db.acquire().await?, &who, revoke.id).await?;
-    match (revoke.actor, revoke.group.as_deref()) {
-        (Some(actor), None) => { sqlx::query("DELETE FROM node_grant WHERE node=$1 AND actor=$2").bind(node.id).bind(actor).execute(&app.db).await?; }
-        (None, Some(group)) => { sqlx::query("DELETE FROM node_group_grant WHERE node=$1 AND group_id=$2").bind(node.id).bind(group).execute(&app.db).await?; }
+    let mut tx = app.db.begin().await?;
+    let node = owned(&mut tx, &who, revoke.id).await?;
+    let (subject, ended) = match (revoke.actor, revoke.group) {
+        (Some(actor), None) => (actor.to_string(), sqlx::query("DELETE FROM node_grant WHERE node=$1 AND actor=$2").bind(node.id).bind(actor).execute(&mut *tx).await?),
+        (None, Some(group)) => {
+            let ended = sqlx::query("DELETE FROM node_group_grant WHERE node=$1 AND group_id=$2").bind(node.id).bind(&group).execute(&mut *tx).await?;
+            (group, ended)
+        }
         _ => return Err(INVALID),
-    }
-    audit(&app.db, &who, "node.unshare", Some(node.id), "success").await?;
+    };
+    if ended.rows_affected() > 0 { audit_access(&mut tx, &who, "node.unshare", node.id, &subject, None).await?; }
+    tx.commit().await?;
     ok(json!({"withdrawn": true}))
 }
 
@@ -872,6 +912,11 @@ mod tests {
     fn names_and_numbering() {
         for bad in ["", " ", ".", "..", "a/b", "a\\b", "x\u{0}", "tab\there", &"x".repeat(256)] { assert!(valid_name(bad).is_err(), "{bad:?}") }
         assert_eq!(valid_name("  Report.pdf ").unwrap(), "Report.pdf");
+        for hidden in ["a\u{202e}fdp.exe", "\u{2066}a.txt"] {
+            assert!(valid_name(hidden).is_err());
+            assert_eq!(segment(hidden).unwrap(), hidden, "an item from before keeps its name and stays reachable");
+        }
+        assert!(valid_name("\u{200f}a.txt").is_ok());
         assert_eq!(numbered("Report.pdf", 2), "Report (2).pdf");
         assert_eq!(numbered(".bashrc", 1), ".bashrc (1)");
         assert_eq!(numbered("Archive", 3), "Archive (3)");

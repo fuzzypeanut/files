@@ -3,6 +3,7 @@
   import {Download, X} from '@lucide/svelte'
   import {content, explain, size, type Api} from './api'
   import type {Node} from './types'
+  import {decode, PREVIEW} from './pixels'
   import PdfView from './PdfView.svelte'
 
   let {api, node, signal, onclose, ondownload}: {api: Api; node: Node; signal: AbortSignal; onclose: () => void; ondownload: () => void} = $props()
@@ -35,10 +36,10 @@
       try {
         if (node.preview === 'image') {
           const parts = await content(api, node, controller.signal)
-          const bitmap = await createImageBitmap(new Blob(parts, {type: node.contentType}))
+          const bitmap = await decode(parts, node.contentType, PREVIEW, controller.signal)
           loading = false
           await tick()
-          if (!canvas) return
+          if (!canvas) { bitmap.close(); return }
           canvas.width = bitmap.width
           canvas.height = bitmap.height
           canvas.getContext('2d')?.drawImage(bitmap, 0, 0)

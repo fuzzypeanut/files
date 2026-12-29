@@ -23,7 +23,7 @@ as_owner() { compose exec -T postgres sh -ec 'PGPASSWORD="$(cat /fixture/second-
 as_admin() { compose exec -T postgres sh -ec 'PGPASSWORD="$(cat /run/fp/admin-password)" psql -X -Atq -U postgres -d fp_files -v ON_ERROR_STOP=1'; }
 as_runtime() { compose exec -T postgres sh -ec 'PGPASSWORD="$(cat /fixture/second-runtime)" psql -X -Atq -U fp_files_r -d "${1:-fp_files}" -v ON_ERROR_STOP=1' sh "$@"; }
 cleanup() {
-    docker rm -f "$project-files" "$project-files-second" "$project-authorization" "$project-storage" "$project-host" "$project-identity" >/dev/null 2>&1 || true
+    docker rm -f "$project-files" "$project-files-second" "$project-remove" "$project-authorization" "$project-storage" "$project-host" "$project-identity" >/dev/null 2>&1 || true
     compose down --volumes >/dev/null 2>&1 || true
     docker volume rm "$volume" >/dev/null 2>&1 || true
     docker run --rm --network none -v "$root:/fixture" --entrypoint sh "$postgres" -ec 'find /fixture -mindepth 1 -delete'
@@ -135,7 +135,7 @@ docker run --rm --network "$network" -v "$root/client:/fixture:ro" -e FP_DATABAS
 # start_files [SUFFIX]: another instance on the same database and storage, which gets no requests.
 start_files() {
     docker run -d --name "$project-files${1:-}" --network "$network" --network-alias "client${1:-}" \
-        --read-only --cap-drop ALL --security-opt no-new-privileges --memory 256m --cpus 1 \
+        --read-only --cap-drop ALL --security-opt no-new-privileges --memory 256m --memory-swap 256m --cpus 1 \
         -v "$root/client:/run/fp/workload:ro" \
         -v "$root/client/files-storage-credential:/run/fp/application/secrets/files-storage-credential:ro" \
         -v "$root/client/files-object-storage.json:/run/fp/application/egress/files-object-storage.json:ro" \
@@ -171,6 +171,206 @@ SQL
     done
     [[ $waiting == 0 ]] || { on_failure; echo "FAIL $waiting blobs were not consolidated" >&2; exit 1; }
     run_phase healed
+    exit 0
+fi
+
+# WebDAV listings of folders that change while they are read.
+if [ "${FP_TEST_SUITE:-api}" = listing ]; then
+    as_owner >/dev/null <<'SQL'
+WITH folder AS (INSERT INTO node (organization,owner,id,kind,name,name_key)
+    SELECT 'org-first','bffffa2f-48e8-4113-9d7c-d0c24c34b64e',gen_random_uuid(),'folder',name,name FROM unnest('{few,many}'::text[]) name RETURNING id, name),
+item AS (SELECT folder.id, 'item ' || lpad(i::text,5,'0') AS name FROM folder, generate_series(1,1500) i WHERE folder.name='few'
+    UNION ALL SELECT folder.id, repeat(U&'\+01F600',60) || lpad(i::text,5,'0') FROM folder, generate_series(1,12000) i WHERE folder.name='many')
+INSERT INTO node (organization,owner,id,parent,kind,name,name_key)
+    SELECT 'org-first','bffffa2f-48e8-4113-9d7c-d0c24c34b64e',gen_random_uuid(),id,'folder',name,name FROM item;
+SQL
+    run_phase listing
+    exit 0
+fi
+
+# Folders within folders: the limit, and deeper ones from before there was one.
+if [ "${FP_TEST_SUITE:-api}" = depth ]; then
+    run_phase depth_seed
+    as_owner >/dev/null <<'SQL'
+DO $$
+DECLARE
+    above uuid;
+    here uuid;
+BEGIN
+    FOR level IN 1..300 LOOP
+        here := gen_random_uuid();
+        INSERT INTO node (organization,owner,id,parent,kind,name,name_key)
+            VALUES ('org-first','bffffa2f-48e8-4113-9d7c-d0c24c34b64e',here,above,'folder','old','old');
+        above := here;
+    END LOOP;
+    UPDATE node SET parent=above WHERE organization='org-first' AND name='bottom.txt';
+END $$;
+SQL
+    run_phase depth
+    exit 0
+fi
+
+# maintenance/purge.sql: one organization's data, all of it, and a receipt only when its content is gone too.
+if [ "${FP_TEST_SUITE:-api}" = purge ]; then
+    run_phase purge_seed
+    # The tables that these phases left empty.
+    for organization in org-first org-second; do
+        echo "INSERT INTO node_group_grant (node,organization,group_id,role)
+                SELECT id,organization,'team','viewer' FROM node WHERE organization='$organization' AND kind='folder';
+            INSERT INTO node_grant (node,actor,role) SELECT id,gen_random_uuid(),'viewer'
+                FROM node WHERE organization='$organization' AND kind='folder';
+            INSERT INTO quota VALUES ('$organization',gen_random_uuid(),1);
+            INSERT INTO retention (organization,actor) VALUES ('$organization',gen_random_uuid());
+            INSERT INTO retention_notice VALUES ('$organization',gen_random_uuid(),clock_timestamp()+interval '1 day');
+            INSERT INTO retention_request VALUES ('$organization',gen_random_uuid(),gen_random_uuid(),'{}','{}');
+            INSERT INTO external_folder VALUES (gen_random_uuid(),'$organization','fixture-external',1,gen_random_uuid());
+            INSERT INTO retention_policy (scope) VALUES ('$organization') ON CONFLICT DO NOTHING;
+            INSERT INTO retention_protection VALUES ('$organization',1,'{}',clock_timestamp()+interval '1 day');
+            INSERT INTO retention_policy_request (scope,actor,request_id,request,response)
+                VALUES ('$organization',gen_random_uuid(),gen_random_uuid(),'{}','{}');"
+    done | as_owner >/dev/null
+    as_owner <maintenance/purge.sql >/dev/null
+    plan() { printf '%043d' "$1"; }
+    for entry in 1:org-first 2:org-second 3:; do
+        echo "INSERT INTO fp_retained.files_scope (organization,scope_id) VALUES ('${entry#*:}','scope');
+              INSERT INTO fp_retained.files_purge_grant (plan_hash,organization,scope_id) VALUES ('$(plan "${entry%%:*}")','${entry#*:}','scope');"
+    done | as_owner >/dev/null
+    purge() { echo "SELECT fp_retained.purge('$(plan "$1")','$2','org.fuzzypeanut.files','scope');" | as_owner; }
+    # Rows of each organization in every table that has a column for it.
+    rows() {
+        as_owner <<SQL
+SELECT string_agg(format('SELECT %L, count(*) FROM %I WHERE %I=%L', table_name, table_name, column_name, '$1'), ' UNION ALL ' ORDER BY table_name)
+    FROM information_schema.columns JOIN information_schema.tables USING (table_schema, table_name)
+    WHERE table_schema='public' AND table_type='BASE TABLE' AND column_name IN ('organization','scope') \gexec
+SQL
+    }
+    refused() { # EXPECTED_MESSAGE COMMAND...
+        local expected=$1 answer; shift
+        if answer=$("$@" 2>&1); then echo "FAIL the purge ran: $answer"; exit 1; fi
+        [[ "$answer" == *"$expected"* ]] || { echo "FAIL wrong refusal: $answer"; exit 1; }
+    }
+    # The test itself reads files of org-second in between, which its audit records.
+    other_rows() { rows org-second | grep -v '^files_audit|'; }
+    before=$(rows org-first) second=$(other_rows)
+    if grep -E '\|0$' <<<"$before"; then echo "FAIL these tables have no row to purge"; exit 1; fi
+    echo "CREATE TABLE later (organization text);" | as_owner >/dev/null
+    refused 'purge list is missing table later' purge 1 org-first
+    echo "DROP TABLE later;" | as_owner >/dev/null
+    refused 'purge organization must not be empty' purge 3 ''
+    refused 'purge scope or owner authorization denied' purge 1 org-second
+    [ "$(rows org-first)" = "$before" ] || { echo "FAIL a refused purge deleted rows"; exit 1; }
+    echo 'PASS a table that the purge does not know, an empty organization and another organization stop it before any deletion'
+    # After the last organization's uninstallation no service runs.
+    docker stop "$project-files" >/dev/null
+    echo "INSERT INTO blob (id,organization,owner,size,chunk_size,chunks,state,purpose,created_at) VALUES ('$(printf 'a%.0s' {1..32})',
+            'org-first',gen_random_uuid(),0,1,0,'uploading','archive',clock_timestamp()-interval '2 days');
+        INSERT INTO chunk VALUES ('$(printf 'a%.0s' {1..32})',0,18,sha256('part of an archive'));
+        -- As the service marks it after a day.
+        UPDATE blob SET state='deleting' WHERE organization='org-first' AND state='uploading' AND purpose='archive';" | as_owner >/dev/null
+    remove_content() {
+        docker run --rm --name "$project-remove" --network "$network" --read-only --cap-drop ALL --security-opt no-new-privileges \
+            -v "$root/client:/fixture:ro" -e FP_DATABASE_URL_FILE=/fixture/files-runtime \
+            -v "$root/client/files-storage-credential:/run/fp/application/secrets/files-storage-credential:ro" \
+            -v "$root/client/files-object-storage.json:/run/fp/application/egress/files-object-storage.json:ro" \
+            "$files" remove-content "$1"
+    }
+    # Only that archive: a purge has not marked anything yet. All of its chunks must go (purge_done).
+    [ "$(remove_content org-first)" = '{"left":0,"organization":"org-first","removed":1}' ] || { echo "FAIL content was removed without a purge"; exit 1; }
+    answer=$(purge 1 org-first)
+    [[ "$answer" == fp.retained-purge.v1/waiting/5 ]] || { echo "FAIL answer while content is in storage: $answer"; exit 1; }
+    if rows org-first | grep -v '^blob|' | grep -vE '\|0$'; then echo "FAIL rows of the purged organization remain"; exit 1; fi
+    # An interruption after content was removed and before its record was.
+    echo "BEGIN; SELECT FROM blob WHERE organization='org-first' FOR UPDATE; SELECT pg_sleep(30); COMMIT;" | as_owner >/dev/null &
+    lock=$!
+    sleep 3
+    remove_content org-first >/dev/null 2>&1 &
+    interrupted=$!
+    for _ in $(seq 40); do
+        waiting=$(echo "SELECT count(*) FROM pg_stat_activity WHERE usename='fp_files_r' AND wait_event_type='Lock' AND query LIKE 'DELETE FROM blob%';" | as_admin)
+        [ "$waiting" = 1 ] && break
+        sleep 0.5
+    done
+    [ "$waiting" = 1 ] || { echo "FAIL remove-content did not reach a record"; exit 1; }
+    docker kill "$project-remove" >/dev/null
+    if wait "$interrupted"; then echo "FAIL remove-content was not interrupted"; exit 1; fi
+    wait "$lock"
+    [[ "$(purge 1 org-first)" == fp.retained-purge.v1/waiting/[45] ]] || { echo "FAIL answer after an interruption"; exit 1; }
+    # Content on a destination that is not approved stays, and with it the answer.
+    echo "INSERT INTO blob (id,organization,owner,size,chunk_size,chunks,state,store)
+        VALUES (gen_random_uuid(),'org-first',gen_random_uuid(),0,1,0,'deleting','withdrawn');" | as_owner >/dev/null
+    if answer=$(remove_content org-first 2>&1); then echo "FAIL content on a withdrawn destination was passed over"; exit 1; fi
+    [[ "$answer" == *'{"left":1,"organization":"org-first","removed":'[45]'}'* && "$answer" == *'not approved: withdrawn'* ]] || { echo "FAIL answer of remove-content: $answer"; exit 1; }
+    [ "$(purge 1 org-first)" = fp.retained-purge.v1/waiting/1 ] || { echo "FAIL the purge does not wait for content on a withdrawn destination"; exit 1; }
+    echo "DELETE FROM blob WHERE store='withdrawn';" | as_owner >/dev/null
+    [ "$(remove_content org-first)" = '{"left":0,"organization":"org-first","removed":0}' ] || { echo "FAIL remove-content after everything is gone"; exit 1; }
+    answer=$(purge 1 org-first)
+    [ "$answer" = "fp.retained-purge.v1/deleted/$(plan 1)" ] || { echo "FAIL final answer: $answer"; exit 1; }
+    [ "$(purge 1 org-first)" = "$answer" ] || { echo "FAIL a lost receipt cannot be recovered"; exit 1; }
+    if rows org-first | grep -vE '\|0$'; then echo "FAIL rows of the purged organization remain"; exit 1; fi
+    [ "$(other_rows)" = "$second" ] || { echo "FAIL another organization changed"; diff <(echo "$second") <(other_rows); exit 1; }
+    [ "$(echo "SELECT count(*) > 5 FROM files_audit WHERE organization='org-second';" | as_owner)" = t ] || { echo "FAIL another organization lost audit records"; exit 1; }
+    [ "$(echo "SELECT count(*) FROM retention_policy WHERE scope='';" | as_owner)" = 1 ] || { echo "FAIL the installation's limits were deleted"; exit 1; }
+    docker start "$project-files" >/dev/null
+    run_phase purge_done
+    [[ "$(purge 2 org-second)" == fp.retained-purge.v1/waiting/5 ]] || { echo "FAIL the second purge"; exit 1; }
+    run_phase purge_running
+    if echo "SELECT fp_retained.purge('','','','');" | as_runtime >/dev/null 2>&1; then echo "FAIL the runtime role may purge"; exit 1; fi
+    echo 'PASS one organization is purged from every table, the receipt waits for its content, and nothing else changed'
+    exit 0
+fi
+
+# Every connection of the pool (src/main.rs: 16) must still be there: requests that wait for this lock use them all.
+pool_complete() {
+    as_admin >/dev/null <<'SQL' &
+DO $$
+DECLARE waiting int; most int := 0; first timestamptz; begun timestamptz := clock_timestamp();
+BEGIN
+    LOCK TABLE node IN ACCESS EXCLUSIVE MODE;
+    LOOP
+        PERFORM pg_sleep(0.1);
+        PERFORM pg_stat_clear_snapshot();
+        SELECT count(*) INTO waiting FROM pg_stat_activity WHERE usename='fp_files_r' AND wait_event_type='Lock';
+        most := greatest(most, waiting);
+        EXIT WHEN most = 16;
+        IF waiting > 0 AND first IS NULL THEN first := clock_timestamp(); END IF;
+        -- The container with the requests can start slowly. Once they are there, count before Files ends them (lock_timeout).
+        EXIT WHEN clock_timestamp() > coalesce(first + interval '8 seconds', begun + interval '2 minutes');
+    END LOOP;
+    IF first IS NULL AND most = 0 THEN RAISE EXCEPTION 'no request arrived, so the connections were not counted'; END IF;
+    IF most <> 16 THEN RAISE EXCEPTION 'only % of 16 connections are in use', most; END IF;
+END $$;
+SQL
+    local lock=$!
+    run_phase pool
+    wait "$lock"
+}
+
+# Clients that go away while their statements wait, until PostgreSQL ends the statements (src/main.rs: lock_timeout).
+if [ "${FP_TEST_SUITE:-api}" = connections ]; then
+    run_phase pool_ready
+    echo "BEGIN; LOCK TABLE node IN ACCESS EXCLUSIVE MODE; SELECT pg_sleep(60); COMMIT;" | as_admin >/dev/null &
+    lock=$!
+    run_phase given_up
+    wait "$lock"
+    pool_complete || { echo "FAIL connections are missing from the pool after requests that were given up" >&2; exit 1; }
+    echo 'PASS all connections work at the same time again after requests that were given up'
+    exit 0
+fi
+
+# Many hostile requests at once, within the memory that the package declares (package.py: memoryMiB).
+if [ "${FP_TEST_SUITE:-api}" = hostile ]; then
+    limit=$(sed -n 's/.*"memoryMiB": \([0-9]*\).*/\1/p' package.py)
+    [[ "$(docker inspect "$project-files" --format '{{.HostConfig.Memory}} {{.HostConfig.MemorySwap}}')" == "$((limit * 1048576)) $((limit * 1048576))" ]] \
+        || { echo "FAIL the test container does not have the declared limit of $limit MiB" >&2; exit 1; }
+    run_phase slow_line
+    run_phase standing_still
+    for wave in names chunks held xml listings archives readers; do
+        run_phase "hostile_$wave"
+        pool_complete || { echo "FAIL connections are missing from the pool after hostile_$wave" >&2; exit 1; }
+        [[ "$(docker inspect "$project-files" --format '{{.State.Running}} {{.State.OOMKilled}} {{.RestartCount}}')" == "true false 0" ]] \
+            || { on_failure; echo "FAIL Files did not survive hostile_$wave" >&2; exit 1; }
+        docker stats --no-stream --format "MEASURE Files holds {{.MemUsage}} after hostile_$wave" "$project-files"
+    done
     exit 0
 fi
 
@@ -569,7 +769,9 @@ docker restart "$project-files" >/dev/null
 run_phase resumed
 # Expired uploads: age one in the metadata and let the reconciler remove its content and reservation.
 run_phase expiring
-echo "UPDATE upload SET expires_at = clock_timestamp() - interval '1 minute';" | as_owner >/dev/null
+# It also corrects a reservation that an interrupted copy left behind.
+echo "UPDATE upload SET expires_at = clock_timestamp() - interval '1 minute';
+      UPDATE usage SET reserved = reserved + 12345, reserved_at = clock_timestamp() - interval '1 hour';" | as_owner >/dev/null
 run_phase expired
 ( while docker stats --no-stream --format '{{.Name}} {{.CPUPerc}} {{.MemUsage}}' "$project-files" "$project-storage" 2>/dev/null; do sleep 2; done ) > "$root/stats" &
 sampler=$!
@@ -588,7 +790,14 @@ run_phase withdrawn
 run_phase personal_withdrawn
 run_phase administration_withdrawn
 run_phase webdav_withdrawn
+[ "$(as_owner <<'SQL'
+SELECT bool_and(subject IS NOT NULL) AND bool_and((role IS NOT NULL) = (action IN ('node.share','external.grant')))
+       AND count(DISTINCT action) = 4 AND EXISTS (SELECT FROM files_audit WHERE action='file.read')
+    FROM files_audit WHERE action IN ('node.share','node.unshare','external.grant','external.revoke');
+SQL
+)" = t ] || { echo "FAIL audit records do not say who received or lost access, or miss reads by the web application"; exit 1; }
 if echo "DELETE FROM files_audit;" | as_runtime >/dev/null 2>&1; then echo "FAIL runtime role deleted audit records"; exit 1; fi
+if echo "DELETE FROM _sqlx_migrations WHERE version=0;" | as_runtime >/dev/null 2>&1; then echo "FAIL runtime role may change the applied migrations"; exit 1; fi
 if echo "SELECT 1;" | as_runtime fp_authorization >/dev/null 2>&1; then echo "FAIL runtime role reached another service database"; exit 1; fi
 [ "$(as_owner <<'SQL'
 SELECT count(*) FROM files_audit WHERE outcome !~ '^(success|[0-9]+)$' OR action !~ '^[a-z]+\.[a-z]+$';

@@ -15,7 +15,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::PgConnection;
 use uuid::Uuid;
-use crate::{App, Actor, Fault, INVALID, MISSING, Query, Reply, TAKEN, administrator, audit, body, created, nodes, ok, transfer::standing};
+use crate::{App, Actor, Fault, INVALID, MISSING, Query, Reply, TAKEN, administrator, audit, audit_access, body, created, nodes, ok, transfer::standing};
 
 /// The largest quota an administrator may set: 1 PiB, as for members.
 const MAX_QUOTA: i64 = 1 << 50;
@@ -43,7 +43,7 @@ async fn describe(app: &App, conn: &mut PgConnection, organization: &str, id: Uu
         .bind(id).fetch_all(&mut *conn).await?;
     let groups: Vec<(String, String)> = sqlx::query_as("SELECT group_id, role FROM node_group_grant WHERE node=$1 ORDER BY created_at, group_id")
         .bind(id).fetch_all(&mut *conn).await?;
-    Ok(json!({"id": id, "name": name, "destination": destination, "available": app.external.contains_key(&destination),
+    Ok(json!({"id": id, "name": name, "destination": destination, "available": app.storage.external.contains_key(&destination),
         "quota": quota, "used": used, "reserved": reserved, "createdAt": created_at,
         "people": people.iter().map(|(actor, role)| json!({"actorId": actor, "role": role})).collect::<Vec<_>>(),
         "groups": groups.iter().map(|(group, role)| json!({"groupId": group, "role": role})).collect::<Vec<_>>()}))
@@ -57,7 +57,7 @@ pub async fn list(State(app): State<Arc<App>>, headers: HeaderMap) -> Reply {
         .bind(&who.organization).bind(MAX_FOLDERS).fetch_all(&mut *conn).await?;
     let mut folders = Vec::new();
     for id in ids { folders.push(describe(&app, &mut conn, &who.organization, id).await?); }
-    let destinations: Vec<Value> = app.external.iter().map(|(id, external)| json!({"id": id, "name": external.name})).collect();
+    let destinations: Vec<Value> = app.storage.external.iter().map(|(id, external)| json!({"id": id, "name": external.name})).collect();
     ok(json!({"destinations": destinations, "folders": folders}))
 }
 
@@ -73,7 +73,7 @@ pub async fn create(State(app): State<Arc<App>>, headers: HeaderMap, bytes: Byte
     let request: NewFolder = body(&headers, &bytes)?;
     let name = nodes::valid_name(&request.name)?;
     let quota = valid_quota(request.quota_bytes)?;
-    if !app.external.contains_key(&request.destination) { return Err(UNKNOWN) }
+    if !app.storage.external.contains_key(&request.destination) { return Err(UNKNOWN) }
     let mut tx = app.db.begin().await?;
     // One administrator change at a time per organization, so the name and count checks hold.
     sqlx::query("SELECT pg_advisory_xact_lock(hashtext('files-external:' || $1))").bind(&who.organization).execute(&mut *tx).await?;
@@ -152,6 +152,7 @@ pub async fn grant(State(app): State<Arc<App>>, headers: HeaderMap, Query(target
     folder(&mut tx, &who, target.id).await?;
     let count: i64 = sqlx::query_scalar("SELECT (SELECT count(*) FROM node_grant WHERE node=$1) + (SELECT count(*) FROM node_group_grant WHERE node=$1)")
         .bind(target.id).fetch_one(&mut *tx).await?;
+    let subject = request.grantee_id.map(|id| id.to_string()).or(request.group_id.clone()).unwrap_or_default();
     match (request.grantee_id, request.group_id) {
         (Some(grantee), None) => {
             if grantee.is_nil() { return Err(INVALID) }
@@ -176,7 +177,7 @@ pub async fn grant(State(app): State<Arc<App>>, headers: HeaderMap, Query(target
         }
         _ => return Err(INVALID),
     }
-    audit(&mut *tx, &who, "external.grant", Some(target.id), "success").await?;
+    audit_access(&mut tx, &who, "external.grant", target.id, &subject, Some(&request.role)).await?;
     let folder = describe(&app, &mut tx, &who.organization, target.id).await?;
     tx.commit().await?;
     ok(folder)
@@ -191,12 +192,15 @@ pub async fn revoke(State(app): State<Arc<App>>, headers: HeaderMap, Query(revok
     let who = administrator(&app, &headers).await?;
     let mut tx = app.db.begin().await?;
     folder(&mut tx, &who, revoke.id).await?;
-    match (revoke.actor, revoke.group.as_deref()) {
-        (Some(actor), None) => { sqlx::query("DELETE FROM node_grant WHERE node=$1 AND actor=$2").bind(revoke.id).bind(actor).execute(&mut *tx).await?; }
-        (None, Some(group)) => { sqlx::query("DELETE FROM node_group_grant WHERE node=$1 AND group_id=$2").bind(revoke.id).bind(group).execute(&mut *tx).await?; }
+    let (subject, ended) = match (revoke.actor, revoke.group) {
+        (Some(actor), None) => (actor.to_string(), sqlx::query("DELETE FROM node_grant WHERE node=$1 AND actor=$2").bind(revoke.id).bind(actor).execute(&mut *tx).await?),
+        (None, Some(group)) => {
+            let ended = sqlx::query("DELETE FROM node_group_grant WHERE node=$1 AND group_id=$2").bind(revoke.id).bind(&group).execute(&mut *tx).await?;
+            (group, ended)
+        }
         _ => return Err(INVALID),
-    }
-    audit(&mut *tx, &who, "external.revoke", Some(revoke.id), "success").await?;
+    };
+    if ended.rows_affected() > 0 { audit_access(&mut tx, &who, "external.revoke", revoke.id, &subject, None).await?; }
     let folder = describe(&app, &mut tx, &who.organization, revoke.id).await?;
     tx.commit().await?;
     ok(folder)

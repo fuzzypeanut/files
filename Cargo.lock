@@ -1901,8 +1901,7 @@ dependencies = [
 [[package]]
 name = "sqlx-core"
 version = "0.8.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ee6798b1838b6a0f69c007c133b8df5866302197e404e8b6ee8ed3e3a5e68dc6"
+source = "git+https://github.com/fuzzypeanut/fuzzypeanut?rev=bae858275b6a4452104481158291e9ec7065533c#bae858275b6a4452104481158291e9ec7065533c"
 dependencies = [
  "base64 0.22.1",
  "bytes",

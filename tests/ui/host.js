@@ -43,10 +43,12 @@ async function open(location) {
     // Test-only projection of the signed editor point. Apply changes without remounting Files.
     actions: {subscribeProviders(point, listener) {
       if (point !== 'org.fuzzypeanut.files.office-editors') throw new Error('Unknown editor point')
-      const update = ids => listener(Object.freeze(ids))
+      // A list that the test sets is newer than the first answer, however late that one arrives.
+      let current = false
+      const update = ids => { current = true; listener(Object.freeze(ids)) }
       window.__editors = update
       fetch('/providers.json', {cache: 'no-store'}).then(r => r.json()).then(ids => {
-        if (window.__editors === update) update(ids)
+        if (window.__editors === update && !current) update(ids)
       })
       return () => { if (window.__editors === update) delete window.__editors }
     }},

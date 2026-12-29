@@ -3,6 +3,7 @@ mod archive;
 mod consolidate;
 mod dav;
 mod external;
+mod fair;
 mod groups;
 mod sharing_directory;
 mod nodes;
@@ -51,26 +52,29 @@ pub struct App {
     authorization: Client,
     principal: String,
     readiness: Ed25519KeyPair,
-    pub content: store::Content,
-    /// Operator-approved external destinations by ID (PRD 0048 increment 2).
-    pub external: std::collections::BTreeMap<String, store::External>,
+    pub storage: store::Storage,
     pub quota: i64,
-    /// Bounds concurrent chunk transfers so memory stays predictable.
+    /// The memory for content that arrives from clients or waits for them: a place is one chunk. It is taken before the
+    /// content is read, and given back when the client has sent or read it.
+    pub buffers: fair::Fair,
+    /// Large WebDAV listings, whose items are held until the client has read them.
+    pub listings: fair::Fair,
+    /// Bounds concurrent writes and copies in storage. Whoever needs a place in `buffers` too takes that first.
     pub transfers: tokio::sync::Semaphore,
+    /// Folder archives that members have asked for, and those being prepared.
+    pub requested_archives: archive::Requested,
+    pub preparing: fair::Fair,
 }
 
 impl App {
     /// The store holding a blob: the primary store, or an approved external destination. A destination the operator
     /// withdrew is unavailable, and nothing stored there is touched.
     pub fn store(&self, store: Option<&str>) -> Result<&store::Content, Fault> {
-        match store {
-            None => Ok(&self.content),
-            Some(id) => self.external.get(id).map(|external| &external.content).ok_or(STORAGE),
-        }
+        self.storage.get(store).ok_or(STORAGE)
     }
 
     /// The approved external destination IDs, for background work that must skip withdrawn ones.
-    pub fn stores(&self) -> Vec<String> { self.external.keys().cloned().collect() }
+    pub fn stores(&self) -> Vec<String> { self.storage.approved() }
 }
 
 #[derive(Deserialize)]
@@ -84,6 +88,7 @@ struct Claims {
 }
 
 /// The verified canonical member of a request.
+#[derive(Clone)]
 pub struct Actor {
     pub organization: String,
     pub id: Uuid,
@@ -217,6 +222,13 @@ pub async fn audit<'e>(db: impl sqlx::PgExecutor<'e>, who: &Actor, action: &str,
     Ok(())
 }
 
+/// Records whose access to an item changed, in the transaction that changes it. ROLE is what they have now, if anything.
+pub async fn audit_access(tx: &mut sqlx::PgConnection, who: &Actor, action: &str, node: Uuid, subject: &str, role: Option<&str>) -> Result<(), Fault> {
+    sqlx::query("INSERT INTO files_audit (organization,actor,action,target,outcome,subject,role) VALUES ($1,$2,$3,$4,'success',$5,$6)")
+        .bind(&who.organization).bind(who.id).bind(action).bind(node).bind(subject).bind(role).execute(tx).await?;
+    Ok(())
+}
+
 pub fn if_match(headers: &HeaderMap) -> Result<i64, Fault> {
     single(headers, "if-match").ok_or(Fault(StatusCode::PRECONDITION_REQUIRED, "REVISION_REQUIRED", "The item revision is required."))?
         .strip_prefix('"').and_then(|v| v.strip_suffix('"')).and_then(|v| v.parse::<i64>().ok()).filter(|v| *v > 0).ok_or(INVALID)
@@ -239,7 +251,7 @@ struct Challenge { challenge: Uuid }
 /// Readiness requires the database and the approved object store.
 async fn readiness(State(app): State<Arc<App>>, Json(challenge): Json<Challenge>) -> Result<Json<Value>, Fault> {
     health(State(app.clone())).await?;
-    app.content.check().await?;
+    app.storage.content.check().await?;
     let now = chrono::Utc::now().timestamp();
     let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"EdDSA","typ":"JWT"}"#);
     let claims = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&json!({
@@ -249,6 +261,36 @@ async fn readiness(State(app): State<Arc<App>>, Json(challenge): Json<Challenge>
     let message = format!("{header}.{claims}");
     let signature = URL_SAFE_NO_PAD.encode(app.readiness.sign(message.as_bytes()));
     Ok(Json(json!({"proof":format!("{message}.{signature}")})))
+}
+
+/// Prepares a connection for its next user when it comes back to the pool, also from a request that gave up at a time
+/// limit or because its client went away. It covers two faults of sqlx 0.8.6, which 0.9.1 repairs, and a habit:
+/// - A statement that fails after its request gave up leaves its error on the connection. sqlx then closes the
+///   connection, which over TLS waits for PostgreSQL to say more and may never end, and the pool counts it as taken for
+///   good. When every connection is lost, nothing is answered until a restart (issue 4449). So the error is read here.
+/// - A `begin` that is given up leaves its transaction open. The next statement without a transaction of its own runs in
+///   it, is answered as done and is never committed (issue 4393). So any open transaction is ended here. The pair does
+///   nothing on a sound connection; `ROLLBACK` alone would put a warning into PostgreSQL's log each time. In a failed
+///   transaction `BEGIN` is refused, and then only `ROLLBACK` helps.
+/// - A connection keeps its buffers at the size of the largest content it has carried. So they shrink here; the last one
+///   goes with the ping that the pool sends next.
+async fn tidy(connection: &mut sqlx::PgConnection) -> std::result::Result<bool, sqlx::Error> {
+    use sqlx::{Connection, Executor};
+    let mut result = connection.execute("BEGIN; ROLLBACK").await;
+    for _ in 0..3 {
+        if !matches!(result, Err(sqlx::Error::Database(_))) { break; }
+        result = connection.execute("ROLLBACK").await;
+    }
+    result?;
+    connection.shrink_buffers();
+    Ok(true)
+}
+
+/// A transaction whose statements may take ten minutes: for work on all files of a folder, a member or the installation.
+pub async fn long(db: &PgPool) -> sqlx::Result<sqlx::Transaction<'static, sqlx::Postgres>> {
+    let mut tx = db.begin().await?;
+    sqlx::query("SET LOCAL statement_timeout='10min'").execute(&mut *tx).await?;
+    Ok(tx)
 }
 
 fn route(path: &str) -> String { format!("{PREFIX}{path}") }
@@ -263,6 +305,12 @@ async fn main() -> Result<()> {
         sqlx::migrate!().run(&db).await?;
         return Ok(());
     }
+    if std::env::args().nth(1).as_deref() == Some("remove-content") {
+        let organization = std::env::args().nth(2).filter(|id| !id.is_empty()).context("usage: remove-content ORGANIZATION")?;
+        let options = fs::read_to_string(std::env::var("FP_DATABASE_URL_FILE")?)?.trim().parse::<PgConnectOptions>()?.ssl_mode(PgSslMode::VerifyFull);
+        let db = PgPoolOptions::new().max_connections(3).connect_with(options).await?;
+        return worker::remove_marked(&db, &storage()?.0, &organization).await;
+    }
     if std::env::args().nth(1).as_deref() == Some("quota") {
         return quota_command(std::env::args().skip(2).collect()).await;
     }
@@ -270,23 +318,17 @@ async fn main() -> Result<()> {
     let config: Config = serde_json::from_slice(&fs::read(bundle.join("application.json"))?)?;
     let ca_path = bundle.join("gateway-ca.crt");
     let options = config.database_url.parse::<PgConnectOptions>()?.ssl_mode(PgSslMode::VerifyFull).ssl_root_cert(&ca_path)
-        .options([("fp.retention_policy", "v1")]);
-    let db = PgPoolOptions::new().max_connections(16).connect_with(options).await?;
+        // A statement goes on after its request was given up, and holds its connection until one of these limits.
+        // Statements that go through many files get more time from `long`.
+        .options([("fp.retention_policy", "v1"), ("statement_timeout", "60000"), ("lock_timeout", "10000")]);
+    let db = PgPoolOptions::new().max_connections(16).after_release(|connection, _| Box::pin(tidy(connection)))
+        .connect_with(options).await?;
     let authorization = Client::new(&config.authorization_origin, &fs::read(&ca_path)?)
         .map_err(|_| anyhow::anyhow!("invalid Authorization configuration"))?;
     ensure!(config.workload_identity.starts_with("fp.workload."), "invalid workload identity");
     let readiness_key = Ed25519KeyPair::from_pkcs8_maybe_unchecked(&fs::read(bundle.join("readiness.pk8"))?)
         .map_err(|_| anyhow::anyhow!("invalid readiness key"))?;
-    // Fail closed: without the approved storage destination and credential Files does not start.
-    let destination: store::Destination = serde_json::from_slice(&fs::read(DESTINATION).context("approved storage destination unavailable")?)
-        .context("invalid storage destination")?;
-    let content = store::Content::load(&destination, &fs::read(CREDENTIAL).context("storage credential unavailable")?)?;
-    let optional = |path: &str| match fs::read(path) {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error),
-    };
-    let external = store::external(optional(EXTERNAL)?.as_deref(), optional(EXTERNAL_CREDENTIAL)?.as_deref())?;
+    let (storage, quota) = storage()?;
     let mut roots = RootCertStore::empty();
     for cert in CertificateDer::pem_file_iter(&ca_path)? { roots.add(cert?)?; }
     let client = WebPkiClientVerifier::builder(Arc::new(roots)).build()?;
@@ -294,8 +336,10 @@ async fn main() -> Result<()> {
     let key = PrivateKeyDer::from_pem_file(bundle.join("tls.key"))?;
     let tls = ServerConfig::builder().with_client_cert_verifier(client).with_single_cert(certs, key)?;
     let app = Arc::new(App {
-        db, authorization, principal: config.workload_identity, readiness: readiness_key, content, external,
-        quota: destination.member_quota_bytes, transfers: tokio::sync::Semaphore::new(8),
+        db, authorization, principal: config.workload_identity, readiness: readiness_key, storage,
+        quota, transfers: tokio::sync::Semaphore::new(8),
+        buffers: fair::Fair::new(16, 4), listings: fair::Fair::new(dav::LISTINGS.0, dav::LISTINGS.1),
+        requested_archives: archive::Requested::default(), preparing: fair::Fair::new(archive::PREPARING.0, archive::PREPARING.1),
     });
     worker::spawn(app.clone());
     consolidate::spawn(app.clone());
@@ -341,7 +385,7 @@ async fn main() -> Result<()> {
         .route(&route("/archive/chunk"), get(archive::chunk))
         .route(&route("/uploads"), get(transfer::uploads).post(transfer::begin))
         .route(&route("/upload"), get(transfer::status).delete(transfer::cancel)
-            .put(transfer::chunk).layer(DefaultBodyLimit::max(store::CHUNK)))
+            .put(transfer::chunk))
         .route(&route("/upload/complete"), post(transfer::complete))
         .route(&route("/content"), get(transfer::download))
         .route(&route("/content/chunk"), get(transfer::download_chunk))
@@ -357,6 +401,21 @@ async fn main() -> Result<()> {
     axum_server::bind_rustls(SocketAddr::from(([0, 0, 0, 0], 8080)), RustlsConfig::from_config(Arc::new(tls)))
         .serve(router.into_make_service()).await?;
     Ok(())
+}
+
+/// The operator's approved storage and the quota of each member. Fail closed: without the approved destination and
+/// credential Files does not start.
+fn storage() -> Result<(store::Storage, i64)> {
+    let destination: store::Destination = serde_json::from_slice(&fs::read(DESTINATION).context("approved storage destination unavailable")?)
+        .context("invalid storage destination")?;
+    let content = store::Content::load(&destination, &fs::read(CREDENTIAL).context("storage credential unavailable")?)?;
+    let optional = |path: &str| match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    };
+    let external = store::external(optional(EXTERNAL)?.as_deref(), optional(EXTERNAL_CREDENTIAL)?.as_deref())?;
+    Ok((store::Storage { content, external }, destination.member_quota_bytes))
 }
 
 /// Operator quota administration with the migration credentials:

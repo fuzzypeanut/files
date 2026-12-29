@@ -80,7 +80,7 @@ pub async fn apply(app: &App) -> Result<(), Fault> {
         if candidates.is_empty() { break }
         for (organization, owner, id) in candidates {
             after = id;
-            let mut tx = app.db.begin().await?;
+            let mut tx = crate::long(&app.db).await?;
             let locked: Option<bool> = sqlx::query_scalar("SELECT EXISTS (
                 SELECT FROM external_folder WHERE organization=$1 AND id=$2)
                 FROM node WHERE organization=$1 AND owner=$2 AND id=$3 AND trash_root=id FOR UPDATE")
@@ -105,7 +105,7 @@ pub async fn apply(app: &App) -> Result<(), Fault> {
     }
     // Read settings and prune under the same policy lock. Neither a new
     // personal row nor a newly installed limit can race the version delete.
-    let mut tx = app.db.begin().await?;
+    let mut tx = crate::long(&app.db).await?;
     sqlx::query("SELECT scope FROM retention_policy WHERE scope='' FOR UPDATE").fetch_one(&mut *tx).await?;
     let mut policies = Vec::new();
     let mut current = String::new();

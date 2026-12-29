@@ -21,6 +21,13 @@ use crate::{Actor, App, Fault, PREFIX, Reply, audit, body, nodes, ok, single, st
 const PUBLIC: &str = "/dav/webdav/";
 const ALLOW: &str = "OPTIONS, PROPFIND, PROPPATCH, GET, HEAD, PUT, DELETE, MKCOL, COPY, MOVE, LOCK, UNLOCK";
 const XML_LIMIT: usize = 64 * 1024;
+/// The properties one request may name, and their total length with their namespaces: the answer repeats them for
+/// every item.
+const MAX_NAMES: usize = 128;
+const MAX_NAMES_LENGTH: usize = 8 * 1024;
+/// A listing is read from the database in pages of this many items, and sent in pieces of about this many bytes.
+const PAGE: i64 = 200;
+const PIECE: usize = 64 * 1024;
 /// Path segments are encoded except for unreserved characters.
 const SEGMENT: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'.').remove(b'_').remove(b'~');
 
@@ -45,18 +52,28 @@ struct Entry {
     id: Uuid,
     kind: String,
     name: String,
+    name_key: String,
     size: i64,
     content_type: String,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
     checksum: Option<Vec<u8>>,
+    /// A hash of everything above.
+    state: i64,
 }
 
-const ENTRY: &str = "n.id, n.kind, n.name, n.size, n.content_type, n.created_at, n.updated_at, b.checksum
-    FROM node n LEFT JOIN blob b ON b.id = n.blob";
+macro_rules! state { () => {
+    "hashtextextended(concat_ws('/', n.id, n.revision, n.kind, n.size, n.content_type, n.created_at, n.updated_at, b.checksum, n.name), 0)"
+} }
+const STATE: &str = state!();
+const ENTRY: &str = concat!("n.id, n.kind, n.name, n.name_key, n.size, n.content_type, n.created_at, n.updated_at, b.checksum, ", state!(), " AS state
+    FROM node n LEFT JOIN blob b ON b.id = n.blob");
 
 impl Entry {
     fn folder(&self) -> bool { self.kind == "folder" }
+    fn memory(&self) -> usize {
+        std::mem::size_of::<Entry>() + self.kind.len() + self.name.len() + self.name_key.len() + self.content_type.len() + self.checksum.as_ref().map_or(0, Vec::len)
+    }
     /// The same strong validator the content API sends: the file's chunked SHA-256.
     fn etag(&self) -> Option<String> { self.checksum.as_deref().map(|sum| format!("\"{}\"", hex(sum))) }
 }
@@ -70,11 +87,14 @@ async fn child(conn: &mut PgConnection, who: &Actor, parent: Option<Uuid>, name:
         .map_err(Fault::from)?)
 }
 
-async fn children(conn: &mut PgConnection, who: &Actor, parent: Option<Uuid>) -> Result<Vec<Entry>, StatusCode> {
+/// The next items of a folder after the item AFTER, in the order of the folder's index.
+async fn children(conn: &mut PgConnection, who: &Actor, parent: Option<Uuid>, after: Option<&Entry>) -> Result<Vec<Entry>, StatusCode> {
     let place = if parent.is_some() { "n.parent = $3" } else { "n.parent IS NULL AND $3::uuid IS NULL" };
+    let (kind, key) = after.map_or((String::new(), String::new()), |entry| (entry.kind.clone(), entry.name_key.clone()));
     Ok(sqlx::query_as(&format!("SELECT {ENTRY} WHERE n.organization=$1 AND n.owner=$2 AND {place}
-            AND n.trashed_at IS NULL AND n.kind IN ('folder','file') ORDER BY n.kind DESC, n.name_key"))
-        .bind(&who.organization).bind(who.id).bind(parent).fetch_all(&mut *conn).await.map_err(Fault::from)?)
+            AND n.trashed_at IS NULL AND n.kind IN ('folder','file') AND (n.kind, n.name_key) > ($4, $5)
+            ORDER BY n.kind, n.name_key LIMIT $6"))
+        .bind(&who.organization).bind(who.id).bind(parent).bind(kind).bind(key).bind(PAGE).fetch_all(&mut *conn).await.map_err(Fault::from)?)
 }
 
 /// The item at SEGMENTS: `Ok(None)` for the root, 404 when any step is missing or a file is walked through.
@@ -101,7 +121,7 @@ async fn container(conn: &mut PgConnection, who: &Actor, segments: &[String]) ->
 /// not be found again under the path the client used.
 fn segment(raw: &str) -> Result<String, StatusCode> {
     let name = percent_decode_str(raw).decode_utf8().map_err(|_| StatusCode::BAD_REQUEST)?.into_owned();
-    match nodes::valid_name(&name) {
+    match nodes::segment(&name) {
         Ok(valid) if valid == name => Ok(name),
         _ => Err(StatusCode::BAD_REQUEST),
     }
@@ -141,10 +161,10 @@ fn http_date(time: &DateTime<Utc>) -> String { time.format("%a, %d %b %Y %H:%M:%
 
 fn xml(text: &str) -> String { quick_xml::escape::escape(text).into_owned() }
 
-fn multistatus(body: String) -> Response {
-    (StatusCode::MULTI_STATUS, [(header::CONTENT_TYPE, "application/xml; charset=utf-8")],
-        format!("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<D:multistatus xmlns:D=\"DAV:\">{body}</D:multistatus>"))
-        .into_response()
+const MULTISTATUS: (&str, &str) = ("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<D:multistatus xmlns:D=\"DAV:\">", "</D:multistatus>");
+
+fn multistatus(body: Body) -> Response {
+    (StatusCode::MULTI_STATUS, [(header::CONTENT_TYPE, "application/xml; charset=utf-8")], body).into_response()
 }
 
 fn status(code: u16, body: Option<&str>) -> Response {
@@ -179,12 +199,12 @@ const QUOTA: [&str; 2] = ["quota-used-bytes", "quota-available-bytes"];
 #[derive(Debug, PartialEq)]
 enum Find { All, Names, Props(Vec<Name>) }
 
-/// The root element of a request body and the properties it names (inside `prop`, at any depth below the root).
+/// The root element of a request body and the different properties it names (inside `prop`, at any depth below the root).
 fn parse(body: &[u8]) -> Result<(String, Vec<Name>, Vec<String>), StatusCode> {
     let mut reader = NsReader::from_reader(body);
     reader.config_mut().trim_text(true);
     let (mut root, mut names, mut locals, mut stack) = (String::new(), Vec::new(), Vec::new(), Vec::<String>::new());
-    let mut count = 0usize;
+    let (mut count, mut length) = (0usize, 0usize);
     loop {
         let (namespace, event) = reader.read_resolved_event().map_err(|_| StatusCode::BAD_REQUEST)?;
         let namespace = match namespace {
@@ -202,7 +222,12 @@ fn parse(body: &[u8]) -> Result<(String, Vec<Name>, Vec<String>), StatusCode> {
                     root = local.clone();
                 }
                 if stack.last().map(String::as_str) == Some("prop") {
-                    names.push(Name { namespace: namespace.clone(), local: local.clone() });
+                    let name = Name { namespace: namespace.clone(), local: local.clone() };
+                    if !names.contains(&name) {
+                        length += xml(&name.namespace).len() + name.local.len();
+                        if names.len() == MAX_NAMES || length > MAX_NAMES_LENGTH { return Err(StatusCode::BAD_REQUEST) }
+                        names.push(name);
+                    }
                 }
                 if namespace == "DAV:" { locals.push(local.clone()) }
                 if matches!(event, Event::Start(_)) { stack.push(if namespace == "DAV:" { local } else { String::new() }) }
@@ -308,7 +333,7 @@ async fn handle(app: Arc<App>, request: Request) -> Dav {
     let headers = &parts.headers;
     match parts.method.as_str() {
         "OPTIONS" => Ok((StatusCode::OK, [("dav", "1, 2"), ("allow", ALLOW), ("ms-author-via", "DAV")]).into_response()),
-        "PROPFIND" => find(&app, &who, &path, headers, body).await,
+        "PROPFIND" => find(app.clone(), who, path, headers, body).await,
         "PROPPATCH" => patch(&app, &who, &path, body).await,
         "GET" | "HEAD" => get(app.clone(), &who, &path, headers, parts.method.as_str() == "HEAD").await,
         "PUT" => put(app.clone(), &who, &path, headers, body).await,
@@ -325,26 +350,106 @@ async fn handle(app: Arc<App>, request: Request) -> Dav {
     }
 }
 
-async fn find(app: &App, who: &Actor, path: &[String], headers: &HeaderMap, body: Body) -> Dav {
+/// Bounds listings that are larger than a page: for the whole service, and for one member.
+pub const LISTINGS: (usize, usize) = (8, 2);
+/// About the memory of the items of one listing.
+const LISTING: usize = 4 * 1024 * 1024;
+
+/// A folder as one state of the database.
+struct Listing { folder: Option<Entry>, items: Vec<Entry>, complete: bool }
+
+/// Reads the folder at PATH and its items, up to about LIMIT bytes of them, in one snapshot. The connection is free
+/// before anything is sent, so it never waits for the client.
+async fn list(app: &App, who: &Actor, path: &[String], limit: usize) -> Result<Listing, StatusCode> {
+    let mut tx = app.db.begin().await.map_err(Fault::from)?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY").execute(&mut *tx).await.map_err(Fault::from)?;
+    let folder = resolve(&mut tx, who, path).await?;
+    let mut listing = Listing { items: Vec::new(), complete: folder.as_ref().is_some_and(|entry| !entry.folder()), folder };
+    let mut length = 0;
+    while !listing.complete && length < limit {
+        let page = children(&mut tx, who, listing.folder.as_ref().map(|entry| entry.id), listing.items.last()).await?;
+        listing.complete = (page.len() as i64) < PAGE;
+        length += page.iter().map(Entry::memory).sum::<usize>();
+        listing.items.extend(page);
+    }
+    Ok(listing)
+}
+
+/// Which items were sent: their number, and the combination of their states.
+#[derive(Default, PartialEq, Debug)]
+struct Sent { count: i64, states: i64 }
+
+impl Sent {
+    fn add(&mut self, entry: &Entry) { self.count += 1; self.states ^= entry.state; }
+}
+
+/// Whether PATH still leads to FOLDER, and its items are now exactly those that were sent.
+async fn unchanged(app: &App, who: &Actor, path: &[String], folder: Option<&Entry>, sent: &Sent) -> Result<bool, StatusCode> {
+    let mut tx = app.db.begin().await.map_err(Fault::from)?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY").execute(&mut *tx).await.map_err(Fault::from)?;
+    let now = resolve(&mut tx, who, path).await?;
+    if now.as_ref().map(|entry| (entry.id, entry.state)) != folder.map(|entry| (entry.id, entry.state)) { return Ok(false) }
+    let place = if folder.is_some() { "n.parent = $3" } else { "n.parent IS NULL AND $3::uuid IS NULL" };
+    let (count, states): (i64, i64) = sqlx::query_as(&format!("SELECT count(*), coalesce(bit_xor({STATE}), 0)
+            FROM node n LEFT JOIN blob b ON b.id = n.blob WHERE n.organization=$1 AND n.owner=$2 AND {place}
+            AND n.trashed_at IS NULL AND n.kind IN ('folder','file')"))
+        .bind(&who.organization).bind(who.id).bind(folder.map(|entry| entry.id)).fetch_one(&mut *tx).await.map_err(Fault::from)?;
+    Ok(*sent == Sent { count, states })
+}
+
+async fn find(app: Arc<App>, who: Actor, path: Vec<String>, headers: &HeaderMap, body: Body) -> Dav {
+    let item = |entry: &Entry, path: &[String], find: &Find, quota| {
+        let path: Vec<String> = path.iter().chain([&entry.name]).cloned().collect();
+        response(&path, Some(entry), find, quota)
+    };
     let depth = match single(headers, "depth") {
         Some("0") => 0,
         Some("1") => 1,
         _ => return Ok(status(403, Some("<D:error xmlns:D=\"DAV:\"><D:propfind-finite-depth/></D:error>"))),
     };
     let find = propfind(&read_small(body).await?)?;
-    let mut conn = app.db.acquire().await.map_err(Fault::from)?;
-    let entry = resolve(&mut conn, who, path).await?;
-    let quota = standing(app, who).await?;
-    let mut out = response(path, entry.as_ref(), &find, quota);
-    if depth == 1 && entry.as_ref().is_none_or(Entry::folder) {
-        let mut child_path = path.to_vec();
-        for item in children(&mut conn, who, entry.as_ref().map(|e| e.id)).await? {
-            child_path.push(item.name.clone());
-            out.push_str(&response(&child_path, Some(&item), &find, quota));
-            child_path.pop();
-        }
+    // One connection at a time: requests that each hold one and wait for another would stop one another.
+    let quota = standing(&app, &who).await?;
+    if depth == 0 {
+        let entry = { resolve(&mut *app.db.acquire().await.map_err(Fault::from)?, &who, &path).await? };
+        return Ok(multistatus(Body::from(format!("{}{}{}", MULTISTATUS.0, response(&path, entry.as_ref(), &find, quota), MULTISTATUS.1))));
     }
-    Ok(multistatus(out))
+    let mut listing = list(&app, &who, &path, 1).await?;
+    let mut first = format!("{}{}", MULTISTATUS.0, response(&path, listing.folder.as_ref(), &find, quota));
+    if listing.complete {
+        // As much as waits for a client anyway goes out at once.
+        for entry in &listing.items {
+            if first.len() > PIECE { break }
+            first.push_str(&item(entry, &path, &find, quota));
+        }
+        if first.len() <= PIECE { return Ok(multistatus(Body::from(first + MULTISTATUS.1))) }
+    }
+    // Every larger answer takes a place, whatever makes it large. The folder is read again as one state, as far as that
+    // fits in memory, and sent in pieces.
+    drop((listing, first));
+    let place = app.listings.place(&who).await.map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    listing = list(&app, &who, &path, LISTING).await?;
+    let first = format!("{}{}", MULTISTATUS.0, response(&path, listing.folder.as_ref(), &find, quota));
+    Ok(multistatus(transfer::pieces(move |to| async move {
+        let Listing { folder, mut items, complete } = listing;
+        let (mut out, mut sent, mut last) = (first, Sent::default(), complete);
+        loop {
+            for entry in &items {
+                sent.add(entry);
+                out.push_str(&item(entry, &path, &find, quota));
+                if out.len() >= PIECE { to.send(&place, std::mem::take(&mut out).into()).await?; }
+            }
+            if last { break }
+            let mut conn = app.db.acquire().await.ok()?;
+            items = children(&mut conn, &who, folder.as_ref().map(|entry| entry.id), items.last()).await.ok()?;
+            last = (items.len() as i64) < PAGE;
+        }
+        // Items that were read later belong to a later state. Without this check a client could take an item that was
+        // moved in between for deleted. An answer without its end is an error for the client, which asks again.
+        if !complete && !unchanged(&app, &who, &path, folder.as_ref(), &sent).await.ok()? { return None }
+        out.push_str(MULTISTATUS.1);
+        to.send(&place, out.into()).await
+    })))
 }
 
 /// Files keeps no dead properties: every change is refused per property (RFC 4918 §9.2).
@@ -353,9 +458,9 @@ async fn patch(app: &App, who: &Actor, path: &[String], body: Body) -> Dav {
     if root != "propertyupdate" { return Err(StatusCode::BAD_REQUEST) }
     let entry = resolve(&mut *app.db.acquire().await.map_err(Fault::from)?, who, path).await?;
     let props: String = names.iter().enumerate().map(|(index, name)| name.element(index)).collect();
-    Ok(multistatus(format!("<D:response><D:href>{}</D:href><D:propstat><D:prop>{props}</D:prop>\
-        <D:status>HTTP/1.1 403 Forbidden</D:status></D:propstat></D:response>",
-        xml(&href(path, entry.as_ref().is_none_or(Entry::folder))))))
+    Ok(multistatus(Body::from(format!("{}<D:response><D:href>{}</D:href><D:propstat><D:prop>{props}</D:prop>\
+        <D:status>HTTP/1.1 403 Forbidden</D:status></D:propstat></D:response>{}",
+        MULTISTATUS.0, xml(&href(path, entry.as_ref().is_none_or(Entry::folder))), MULTISTATUS.1))))
 }
 
 async fn get(app: Arc<App>, who: &Actor, path: &[String], headers: &HeaderMap, head: bool) -> Dav {
@@ -395,6 +500,7 @@ async fn put(app: Arc<App>, who: &Actor, path: &[String], headers: &HeaderMap, b
         return Err(StatusCode::PRECONDITION_FAILED);
     }
     if headers.contains_key(header::CONTENT_RANGE) { return Err(StatusCode::BAD_REQUEST) }
+    if existing.is_none() { nodes::valid_name(name)?; }
     let declared = match single(headers, "content-length") {
         Some(value) => Some(value.parse::<i64>().map_err(|_| StatusCode::BAD_REQUEST)?),
         None => None,
@@ -410,7 +516,7 @@ async fn put(app: Arc<App>, who: &Actor, path: &[String], headers: &HeaderMap, b
 
 async fn delete(app: &App, who: &Actor, path: &[String]) -> Dav {
     if path.is_empty() { return Err(StatusCode::FORBIDDEN) }
-    let mut tx = app.db.begin().await.map_err(Fault::from)?;
+    let mut tx = crate::long(&app.db).await.map_err(Fault::from)?;
     let entry = resolve(&mut tx, who, path).await?.ok_or(StatusCode::FORBIDDEN)?;
     nodes::trash_one(&mut tx, who, entry.id).await?;
     tx.commit().await.map_err(Fault::from)?;
@@ -435,7 +541,8 @@ async fn relocate(app: &App, who: &Actor, path: &[String], headers: &HeaderMap, 
     let overwrite = match single(headers, "overwrite") { None | Some("T") => true, Some("F") => false, _ => return Err(StatusCode::BAD_REQUEST) };
     if path.is_empty() { return Err(StatusCode::FORBIDDEN) }
     let (name, parent_path) = target.split_last().ok_or(StatusCode::FORBIDDEN)?;
-    let mut tx = app.db.begin().await.map_err(Fault::from)?;
+    if path.last() != Some(name) { nodes::valid_name(name)?; }
+    let mut tx = crate::long(&app.db).await.map_err(Fault::from)?;
     let source = resolve(&mut tx, who, path).await?.ok_or(StatusCode::FORBIDDEN)?;
     let parent = container(&mut tx, who, parent_path).await?;
     let existing = child(&mut tx, who, parent, name).await?;
@@ -478,6 +585,7 @@ async fn lock(app: Arc<App>, who: &Actor, path: &[String], headers: &HeaderMap, 
         Ok(entry) => (StatusCode::OK, entry.as_ref().is_none_or(Entry::folder)),
         Err(StatusCode::NOT_FOUND) if fresh => {
             let (name, parent_path) = path.split_last().ok_or(StatusCode::NOT_FOUND)?;
+            nodes::valid_name(name)?;
             let parent = container(&mut *app.db.acquire().await.map_err(Fault::from)?, who, parent_path).await?;
             let empty = futures::stream::empty::<Result<Bytes, std::convert::Infallible>>();
             transfer::receive(app.clone(), who, parent, None, name, Some(0), empty).await?;
@@ -489,8 +597,8 @@ async fn lock(app: Arc<App>, who: &Actor, path: &[String], headers: &HeaderMap, 
     let scope = if shared { "shared" } else { "exclusive" };
     let body = format!("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<D:prop xmlns:D=\"DAV:\"><D:lockdiscovery><D:activelock>\
         <D:locktype><D:write/></D:locktype><D:lockscope><D:{scope}/></D:lockscope><D:depth>{depth}</D:depth>\
-        <D:timeout>Second-3600</D:timeout><D:locktoken><D:href>{token}</D:href></D:locktoken>\
-        <D:lockroot><D:href>{}</D:href></D:lockroot></D:activelock></D:lockdiscovery></D:prop>", xml(&href(path, collection)));
+        <D:timeout>Second-3600</D:timeout><D:locktoken><D:href>{}</D:href></D:locktoken>\
+        <D:lockroot><D:href>{}</D:href></D:lockroot></D:activelock></D:lockdiscovery></D:prop>", xml(&token), xml(&href(path, collection)));
     let mut response = (code, [(header::CONTENT_TYPE, "application/xml; charset=utf-8")], body).into_response();
     if fresh { response.headers_mut().insert("lock-token", format!("<{token}>").parse().map_err(|_| StatusCode::BAD_REQUEST)?); }
     Ok(response)
@@ -542,9 +650,21 @@ mod tests {
     }
 
     #[test]
+    fn requested_properties_are_bounded() {
+        let ask = |props: String, namespace: String| propfind(format!("<D:propfind xmlns:D=\"DAV:\" xmlns:x=\"{namespace}\"><D:prop>{props}</D:prop></D:propfind>").as_bytes());
+        let many = |count: usize| (0..count).map(|index| format!("<x:p{index}/>")).collect::<String>();
+        assert!(matches!(ask(many(MAX_NAMES), "urn:x".into()), Ok(Find::Props(names)) if names.len() == MAX_NAMES));
+        assert_eq!(ask(many(MAX_NAMES + 1), "urn:x".into()), Err(StatusCode::BAD_REQUEST));
+        assert_eq!(ask(many(9), "n".repeat(MAX_NAMES_LENGTH / 8)), Err(StatusCode::BAD_REQUEST));
+        assert_eq!(ask(many(1), "&amp;".repeat(MAX_NAMES_LENGTH / 5 + 1)), Err(StatusCode::BAD_REQUEST), "the length in the answer counts");
+        // Naming a property again does not repeat it in the answer.
+        assert_eq!(ask("<D:getetag/>".repeat(1000), "urn:x".into()), Ok(Find::Props(vec![Name::dav("getetag")])));
+    }
+
+    #[test]
     fn responses_list_found_and_missing_properties() {
         let now = Utc::now();
-        let file = Entry { id: Uuid::nil(), kind: "file".into(), name: "a & b.txt".into(), size: 5, content_type: "text/plain".into(),
+        let file = Entry { id: Uuid::nil(), kind: "file".into(), name: "a & b.txt".into(), name_key: "a & b.txt".into(), state: 0, size: 5, content_type: "text/plain".into(),
             created_at: now, updated_at: now, checksum: Some(vec![0xab; 32]) };
         let folder = Entry { kind: "folder".into(), checksum: None, ..file.clone() };
         let path = ["a & b.txt".to_owned()];
