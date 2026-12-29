@@ -317,9 +317,9 @@ async fn main() -> Result<()> {
     let config: Config = serde_json::from_slice(&fs::read(bundle.join("application.json"))?)?;
     let ca_path = bundle.join("gateway-ca.crt");
     let options = config.database_url.parse::<PgConnectOptions>()?.ssl_mode(PgSslMode::VerifyFull).ssl_root_cert(&ca_path)
-        // A chunk is stored while its upload is locked, which storage can hold up for half a minute (src/store.rs).
+        // A statement goes on after its request was given up, and holds its connection until one of these limits.
         // Statements that go through many files get more time from `long`.
-        .options([("fp.retention_policy", "v1"), ("statement_timeout", "60000"), ("lock_timeout", "40000")]);
+        .options([("fp.retention_policy", "v1"), ("statement_timeout", "60000"), ("lock_timeout", "10000")]);
     let db = PgPoolOptions::new().max_connections(16).after_release(|connection, _| Box::pin(tidy(connection)))
         .connect_with(options).await?;
     let authorization = Client::new(&config.authorization_origin, &fs::read(&ca_path)?)
