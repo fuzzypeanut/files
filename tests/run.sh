@@ -179,7 +179,7 @@ if [ "${FP_TEST_SUITE:-api}" = hostile ]; then
     limit=$(sed -n 's/.*"memoryMiB": \([0-9]*\).*/\1/p' package.py)
     [[ "$(docker inspect "$project-files" --format '{{.HostConfig.Memory}} {{.HostConfig.MemorySwap}}')" == "$((limit * 1048576)) $((limit * 1048576))" ]] \
         || { echo "FAIL the test container does not have the declared limit of $limit MiB" >&2; exit 1; }
-    for wave in xml; do
+    for wave in xml archives; do
         run_phase "hostile_$wave"
         [[ "$(docker inspect "$project-files" --format '{{.State.Running}} {{.State.OOMKilled}} {{.RestartCount}}')" == "true false 0" ]] \
             || { on_failure; echo "FAIL Files did not survive hostile_$wave" >&2; exit 1; }

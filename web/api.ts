@@ -32,7 +32,7 @@ const messages: Record<string, string> = {
   GROUP_NOT_ADMITTED: 'This group cannot be used for sharing.',
   GROUP_SHARING_UNAVAILABLE: 'Group sharing is temporarily unavailable.',
   TOO_MANY_GRANTS: 'This item has reached its sharing limit.',
-  ARCHIVE_TOO_LARGE: 'Folder downloads are limited to 10,000 items and 2 GB.',
+  ARCHIVE_TOO_LARGE: 'Folder downloads are limited to 10,000 items, 2 GB and 4 MB of names. Download smaller folders.',
   TOO_MANY_ARCHIVES: 'Wait for your other folder downloads to finish.',
   ACCESS_DENIED: 'You no longer have access to Files.',
   FILES_UNAVAILABLE: 'Files is temporarily unavailable.',

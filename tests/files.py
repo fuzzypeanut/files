@@ -5,6 +5,7 @@ import base64
 import concurrent.futures
 import hashlib
 import http.client
+import io
 import json
 import os
 from pathlib import Path
@@ -18,6 +19,7 @@ from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 from uuid import uuid4
 import ssl
+import zipfile
 
 root = Path("/fixture")
 storage = Path("/storage/fuzzypeanut-files/files")
@@ -1038,7 +1040,6 @@ def zip_of(archive):
     return data
 
 def archives():
-    import io, zipfile
     state = load_state()
     archive = api("POST", "/archives", dict(id=state["docs"]), expected=201)
     assert archive["name"] == "Documents.zip"
@@ -1720,7 +1721,49 @@ def hostile_xml():
         assert len(propfind("many", ["displayname"], who=who)) == 251
     print(f"PASS {HOSTILE} deep, wide, oversized or multiplying XML requests at once are refused or answered")
 
-phases = dict(hostile_xml=hostile_xml, expired_receipt=expired_receipt, personal_retention=personal_retention, personal_withdrawn=personal_withdrawn, external=external, administration=administration, administration_withdrawn=administration_withdrawn, consolidation=consolidation, mismatched=mismatched, overlap=overlap, unclaimed=unclaimed, kept=kept, rescued=rescued, healed=healed, capabilities=capabilities, capabilities_withdrawn=capabilities_withdrawn, used_bytes=used_bytes, sharing=sharing, groups=groups, groups_withdrawn=groups_withdrawn, revisions=revisions, retention=retention,
+def hostile_archives():
+    ready()
+    data = os.urandom(2 * CHUNK)
+    folders = {}
+    for who in crowd:
+        folders[who] = api("POST", "/folders", dict(parent="root", name="Archive"), who=who, expected=201)["id"]
+        for i in range(3):
+            upload(f"{i}.bin", data, parent=folders[who], who=who)
+    # A few hundred items whose paths are long. The names of a folder count, not only its items and their size.
+    deep = {}
+    for who in crowd:
+        parent = deep[who] = api("POST", "/folders", dict(parent="root", name="Deep"), who=who, expected=201)["id"]
+        for _ in range(200):
+            parent = api("POST", "/folders", dict(parent=parent, name="n" * 255), who=who, expected=201)["id"]
+        attack([lambda i=i: api("POST", "/folders", dict(parent=parent, name=f"{i:0250}"), who=who, expected=201) for i in range(400)])
+    with Member():
+        attack([lambda i=i: api("POST", "/archives", dict(id=deep[crowd[i % 2]]), who=crowd[i % 2], expected=(413, 429, 503)) for i in range(HOSTILE)])
+    for who in crowd:
+        assert api("POST", "/archives", dict(id=deep[who]), who=who, expected=413)["code"] == "ARCHIVE_TOO_LARGE"
+    print(f"PASS {HOSTILE} downloads at once of folders with long paths are refused")
+
+    before = blobs()
+    link = begin_raw("POST", "/api/v1/plugins/org.fuzzypeanut.files/archives", other, {"Content-Type": "application/json", "Content-Length": "45"})
+    link.sock.sendall(json.dumps(dict(id=folders[other]), separators=(",", ":")).encode())
+    wait(lambda: len(blobs()) > len(before), "the first stored part of an archive", 20, 0.02)
+    link.close()
+    wait(lambda: blobs() <= before, "removal of an archive that nobody waits for", 90)
+    print("PASS an archive whose download is given up while it is prepared is removed")
+
+    def one(i):
+        answer = api("POST", "/archives", dict(id=folders[crowd[i % 2]]), who=crowd[i % 2], expected=(201, 429, 503))
+        return "chunks" in answer and (crowd[i % 2], answer)
+    with Member():
+        made = [answer for answer in attack([lambda i=i: one(i) for i in range(HOSTILE)]) if answer]
+    assert made
+    for who in crowd:
+        assert len([1 for maker, _ in made if maker == who]) <= 3, "more archives at once than one member may have"
+    who, archive = made[0]
+    parts = [base64.b64decode(api("GET", "/archive/chunk", params=dict(id=archive["id"], seq=i), who=who)["data"]) for i in range(archive["chunks"])]
+    assert zipfile.ZipFile(io.BytesIO(b"".join(parts))).testzip() is None
+    print(f"PASS {HOSTILE} folder downloads begun at once stay within the limit for each member, and the archives are whole")
+
+phases = dict(hostile_xml=hostile_xml, hostile_archives=hostile_archives, expired_receipt=expired_receipt, personal_retention=personal_retention, personal_withdrawn=personal_withdrawn, external=external, administration=administration, administration_withdrawn=administration_withdrawn, consolidation=consolidation, mismatched=mismatched, overlap=overlap, unclaimed=unclaimed, kept=kept, rescued=rescued, healed=healed, capabilities=capabilities, capabilities_withdrawn=capabilities_withdrawn, used_bytes=used_bytes, sharing=sharing, groups=groups, groups_withdrawn=groups_withdrawn, revisions=revisions, retention=retention,
               retention_applied=retention_applied, quota_override=quota_override, quota_default=quota_default, archives=archives, ui_seed=ui_seed, ui_verify=ui_verify, prepare=prepare, setup=setup, transfer=transfer, structure=structure, isolation=isolation, quota=quota,
               interrupted=interrupted, resumed=resumed, expiring=expiring, expired=expired, performance=performance,
               outage=outage, recovered=recovered, withdrawn=withdrawn, webdav=webdav, webdav_quota=webdav_quota,

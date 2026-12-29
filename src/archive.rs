@@ -4,31 +4,80 @@
 //! bounded and the browser downloads it through the same verified chunk path as any file. Archives expire after
 //! an hour, and access to the source folder is checked again on every chunk.
 
-use std::sync::Arc;
+use std::{collections::HashMap, sync::{Arc, Mutex, PoisonError}};
 use axum::{body::Bytes, extract::State, http::{HeaderMap, StatusCode}};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::Deserialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
-use crate::{Query, App, Fault, INVALID, MISSING, Reply, actor, audit, body, created, nodes, ok, store::CHUNK, transfer};
+use crate::{Query, Actor, App, Fault, INVALID, MISSING, Reply, actor, audit, body, created, nodes, ok, store::CHUNK, transfer};
 
 /// Bounds: entries and bytes stay within classic ZIP limits (no ZIP64 needed) and household-scale downloads.
 pub const MAX_ENTRIES: usize = 10_000;
 pub const MAX_BYTES: i64 = 2 * 1024 * 1024 * 1024;
+/// The names of all entries with their folders. They are in memory twice while an archive is prepared.
+const MAX_PATHS: usize = 4 * 1024 * 1024;
+/// A member's archives, counted from the start of their preparation.
 const MAX_ACTIVE: i64 = 3;
+/// Archives prepared at once: for the whole service, and for one member. The others wait.
+pub const PREPARING: (usize, usize) = (3, 1);
+
+/// The archives that each member has asked for and that are not finished.
+#[derive(Default)]
+pub struct Requested(Mutex<HashMap<(String, Uuid), i64>>);
+
+struct Waiting<'a> { all: &'a Requested, member: (String, Uuid), count: i64 }
+
+impl Requested {
+    fn add(&self, who: &Actor) -> Waiting<'_> {
+        let member = (who.organization.clone(), who.id);
+        let mut all = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let count = all.entry(member.clone()).or_default();
+        *count += 1;
+        Waiting { all: self, count: *count, member }
+    }
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        let mut all = self.all.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(count) = all.get_mut(&self.member) {
+            *count -= 1;
+            if *count == 0 { all.remove(&self.member); }
+        }
+    }
+}
+
+/// An archive being written. Unless it is finished, dropping it (an error, or the client going away) queues what was
+/// stored for removal: the chunks with a record, and one that can have been stored without.
+struct Unfinished { app: Arc<App>, blob: Uuid, finished: bool }
+
+impl Drop for Unfinished {
+    fn drop(&mut self) {
+        if self.finished { return }
+        let (app, blob) = (self.app.clone(), self.blob);
+        tokio::spawn(async move {
+            let queued = sqlx::query("UPDATE blob SET state='deleting', chunks=(SELECT count(*) + 1 FROM chunk WHERE blob=$1)
+                    WHERE id=$1 AND state='uploading'")
+                .bind(blob).execute(&app.db).await;
+            if queued.is_err() { eprintln!("files: an unfinished archive is left to the reconciler") }
+        });
+    }
+}
 
 /// Buffers archive bytes into verified chunk objects of one blob.
 struct Output<'a> { app: &'a App, organization: &'a str, blob: Uuid, buffer: Vec<u8>, seq: i32, digests: Vec<[u8; 32]>, offset: u64 }
 
 impl Output<'_> {
-    async fn write(&mut self, data: &[u8]) -> Result<(), Fault> {
-        self.buffer.extend_from_slice(data);
+    async fn write(&mut self, mut data: &[u8]) -> Result<(), Fault> {
         self.offset += data.len() as u64;
-        while self.buffer.len() >= CHUNK {
-            let rest = self.buffer.split_off(CHUNK);
-            let full = std::mem::replace(&mut self.buffer, rest);
-            self.store(full).await?;
+        // The buffer never holds more than one chunk.
+        while !data.is_empty() {
+            let (part, rest) = data.split_at(data.len().min(CHUNK - self.buffer.len()));
+            self.buffer.extend_from_slice(part);
+            data = rest;
+            if self.buffer.len() == CHUNK { let full = std::mem::take(&mut self.buffer); self.store(full).await?; }
         }
         Ok(())
     }
@@ -105,22 +154,32 @@ pub async fn create(State(app): State<Arc<App>>, headers: HeaderMap, bytes: Byte
     let request: Request = body(&headers, &bytes)?;
     let (folder, _) = nodes::access(&mut *app.db.acquire().await?, &who, request.id).await?;
     if folder.kind != "folder" || folder.trashed_at.is_some() { return Err(MISSING) }
+    let requested = app.requested_archives.add(&who);
     let active: i64 = sqlx::query_scalar("SELECT count(*) FROM archive WHERE organization=$1 AND actor=$2 AND expires_at > clock_timestamp()")
         .bind(&who.organization).bind(who.id).fetch_one(&app.db).await?;
-    if active >= MAX_ACTIVE { return Err(Fault(StatusCode::TOO_MANY_REQUESTS, "TOO_MANY_ARCHIVES", "Wait for your other downloads to finish.")) }
+    if active + requested.count > MAX_ACTIVE { return Err(Fault(StatusCode::TOO_MANY_REQUESTS, "TOO_MANY_ARCHIVES", "Wait for your other downloads to finish.")) }
+    let _place = app.preparing.place(&who).await.map_err(|_| crate::UNAVAILABLE)?;
+    // The rows end after the limit for all paths, so a deep folder with long names is not read completely.
     let entries: Vec<(String, String, Option<Uuid>, i64, chrono::DateTime<chrono::Utc>)> = sqlx::query_as("WITH RECURSIVE tree(id, path, depth) AS (
             SELECT id, name, 0 FROM node WHERE id=$1
             UNION ALL SELECT n.id, tree.path || '/' || n.name, tree.depth + 1 FROM node n JOIN tree ON n.parent = tree.id
                 WHERE n.trashed_at IS NULL AND tree.depth < 256)
-        SELECT n.kind, t.path, n.blob, n.size, n.updated_at FROM tree t JOIN node n ON n.id = t.id WHERE n.kind <> 'link' ORDER BY t.path LIMIT $2")
-        .bind(folder.id).bind(MAX_ENTRIES as i64 + 1).fetch_all(&app.db).await?;
+        SELECT kind, path, blob, size, updated_at FROM (
+            SELECT n.kind, t.path, n.blob, n.size, n.updated_at, sum(octet_length(t.path)) OVER (ORDER BY t.path, n.id) AS length
+                FROM tree t JOIN node n ON n.id = t.id WHERE n.kind <> 'link') entry
+            WHERE length - octet_length(path) <= $3 ORDER BY length LIMIT $2")
+        .bind(folder.id).bind(MAX_ENTRIES as i64 + 1).bind(MAX_PATHS as i64).fetch_all(&app.db).await?;
     let total: i64 = entries.iter().map(|e| e.3).sum();
-    if entries.len() > MAX_ENTRIES || total > MAX_BYTES {
-        return Err(Fault(StatusCode::PAYLOAD_TOO_LARGE, "ARCHIVE_TOO_LARGE", "Folder downloads are limited to 10,000 items and 2 GB. Download smaller folders."));
+    let paths: usize = entries.iter().map(|e| e.1.len()).sum();
+    // A ZIP entry holds the length of its name, with the final / of a folder, in 16 bits.
+    if entries.len() > MAX_ENTRIES || total > MAX_BYTES || paths > MAX_PATHS || entries.iter().any(|e| e.1.len() >= u16::MAX as usize) {
+        return Err(Fault(StatusCode::PAYLOAD_TOO_LARGE, "ARCHIVE_TOO_LARGE",
+            "Folder downloads are limited to 10,000 items, 2 GB and 4 MB of names. Download smaller folders."));
     }
     let blob = Uuid::new_v4();
     sqlx::query("INSERT INTO blob (id,organization,owner,size,chunk_size,chunks,state,purpose) VALUES ($1,$2,$3,0,$4,0,'uploading','archive')")
         .bind(blob).bind(&who.organization).bind(who.id).bind(CHUNK as i32).execute(&app.db).await?;
+    let mut unfinished = Unfinished { app: app.clone(), blob, finished: false };
     let built: Result<(i64, i32, Vec<u8>), Fault> = async {
         let mut out = Output { app: &app, organization: &who.organization, blob, buffer: Vec::new(), seq: 0, digests: Vec::new(), offset: 0 };
         let mut directory = Vec::new();
@@ -148,13 +207,7 @@ pub async fn create(State(app): State<Arc<App>>, headers: HeaderMap, bytes: Byte
         out.write(&end(entries.len() as u16, directory.len() as u32, start)).await?;
         out.finish().await
     }.await;
-    let (size, chunks, checksum) = match built {
-        Ok(result) => result,
-        Err(fault) => {
-            sqlx::query("UPDATE blob SET state='deleting' WHERE id=$1").bind(blob).execute(&app.db).await?;
-            return Err(fault);
-        }
-    };
+    let (size, chunks, checksum) = built?;
     let id = Uuid::new_v4();
     let name = format!("{}.zip", folder.name);
     let mut tx = app.db.begin().await?;
@@ -165,6 +218,7 @@ pub async fn create(State(app): State<Arc<App>>, headers: HeaderMap, bytes: Byte
     sqlx::query("INSERT INTO archive (id,organization,actor,node,blob,name,expires_at) VALUES ($1,$2,$3,$4,$5,$6,clock_timestamp()+interval '1 hour')")
         .bind(id).bind(&who.organization).bind(who.id).bind(folder.id).bind(blob).bind(&name).execute(&mut *tx).await?;
     tx.commit().await?;
+    unfinished.finished = true;
     audit(&app.db, &who, "folder.archive", Some(folder.id), "success").await?;
     created(json!({"id": id, "name": name, "size": size, "chunks": chunks, "entries": entries.len()}))
 }

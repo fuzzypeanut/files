@@ -3,6 +3,7 @@ mod archive;
 mod consolidate;
 mod dav;
 mod external;
+mod fair;
 mod groups;
 mod sharing_directory;
 mod nodes;
@@ -57,6 +58,9 @@ pub struct App {
     pub quota: i64,
     /// Bounds concurrent chunk transfers so memory stays predictable.
     pub transfers: tokio::sync::Semaphore,
+    /// Folder archives that members have asked for, and those being prepared.
+    pub requested_archives: archive::Requested,
+    pub preparing: fair::Fair,
 }
 
 impl App {
@@ -296,6 +300,7 @@ async fn main() -> Result<()> {
     let app = Arc::new(App {
         db, authorization, principal: config.workload_identity, readiness: readiness_key, content, external,
         quota: destination.member_quota_bytes, transfers: tokio::sync::Semaphore::new(8),
+        requested_archives: archive::Requested::default(), preparing: fair::Fair::new(archive::PREPARING.0, archive::PREPARING.1),
     });
     worker::spawn(app.clone());
     consolidate::spawn(app.clone());
