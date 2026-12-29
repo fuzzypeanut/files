@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict'
 import {createHash, randomBytes} from 'node:crypto'
 import {readFile} from 'node:fs/promises'
+import {crc32, deflateSync} from 'node:zlib'
 import {chromium} from 'playwright-core'
 
 const origin = 'http://localhost:8080'
@@ -70,6 +71,30 @@ function pdf() {
   body += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n` + offsets.map(o => `${String(o).padStart(10, '0')} 00000 n \n`).join('')
   body += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`
   return Buffer.from(body, 'latin1')
+}
+
+// A black PNG with one bit per pixel: a small file, whatever its size in pixels.
+function blackPng(width, height) {
+  const part = (type, data) => {
+    const body = Buffer.concat([Buffer.from(type), data])
+    const [length, sum] = [Buffer.alloc(4), Buffer.alloc(4)]
+    length.writeUInt32BE(data.length); sum.writeUInt32BE(crc32(body))
+    return Buffer.concat([length, body, sum])
+  }
+  const header = Buffer.alloc(13)
+  header.writeUInt32BE(width, 0); header.writeUInt32BE(height, 4); header[8] = 1
+  return Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), part('IHDR', header),
+    part('IDAT', deflateSync(Buffer.alloc((Math.ceil(width / 8) + 1) * height))), part('IEND', Buffer.alloc(0))])
+}
+
+// A white BMP with 24 bits per pixel, stored from the top (its height is negative).
+function whiteBmp(width, height) {
+  const row = Math.ceil(width * 3 / 4) * 4
+  const data = Buffer.alloc(54 + row * height, 255)
+  data.fill(0, 0, 54)
+  data.write('BM'); data.writeUInt32LE(data.length, 2); data.writeUInt32LE(54, 10); data.writeUInt32LE(40, 14)
+  data.writeInt32LE(width, 18); data.writeInt32LE(-height, 22); data.writeUInt16LE(1, 26); data.writeUInt16LE(24, 28)
+  return data
 }
 
 // One second of a 440 Hz tone as 8 kHz mono 16-bit PCM WAV, with `padding` extra silent bytes.
@@ -909,6 +934,38 @@ try {
   assert.equal(await tab.getByRole('menuitem', {name: 'New document'}).count(), 0)
   await tab.keyboard.press('Escape')
   pass('a deleted, unauthorized or unbound target shows its neutral alias as not available without the provider title, and unbinding removes the Office view and creation actions')
+
+  const drawn = type => tab.evaluate(async type => {
+    const canvas = new OffscreenCanvas(96, 64)
+    canvas.getContext('2d').fillRect(0, 0, 48, 64)
+    return [...new Uint8Array(await (await canvas.convertToBlob({type})).arrayBuffer())]
+  }, type).then(bytes => Buffer.from(bytes))
+  const pictures = [
+    {name: 'small.jpg', mimeType: 'image/jpeg', buffer: await drawn('image/jpeg')},
+    {name: 'small.webp', mimeType: 'image/webp', buffer: await drawn('image/webp')},
+    {name: 'small.bmp', mimeType: 'image/bmp', buffer: whiteBmp(96, 64)},
+    {name: 'small.gif', mimeType: 'image/gif', buffer: Buffer.from('R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7', 'base64')},
+    {name: 'wide.png', mimeType: 'image/png', buffer: blackPng(12000, 9000)},
+  ]
+  await tab.locator('input[type=file][multiple]').setInputFiles(pictures)
+  for (const {name} of pictures) await uploaded(name, 'My files')
+  await tab.evaluate(() => {
+    const original = window.createImageBitmap
+    window.__decoded = 0
+    window.createImageBitmap = (...args) => { window.__decoded++; return original.apply(window, args) }
+  })
+  for (const {name} of pictures) {
+    await item(name).locator('.files-open').click()
+    const dialog = tab.getByRole('dialog', {name: `Preview of ${name}`})
+    if (name === 'wide.png') await dialog.getByRole('alert').getByText('This file could not be previewed. Download it instead.').waitFor()
+    else {
+      await dialog.getByRole('img', {name}).waitFor()
+      assert.deepEqual(await dialog.locator('canvas').evaluate(c => [c.width, c.height]), name === 'small.gif' ? [1, 1] : [96, 64], name)
+    }
+    await dialog.getByRole('button', {name: 'Close preview'}).click()
+  }
+  assert.equal(await tab.evaluate(() => window.__decoded), 4, 'the picture with too many pixels was never decoded')
+  pass('pictures of every previewable kind are shown, and one with more pixels than the limit is not decoded')
 
   const created = (await filesApi('GET', '/nodes?parent=root')).items.filter(i => i.name !== 'Projects').map(i => i.id)
   await filesApi('POST', '/nodes/trash', {ids: created})

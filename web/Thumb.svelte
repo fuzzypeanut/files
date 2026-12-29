@@ -1,6 +1,7 @@
 <script lang="ts">
   import {onMount} from 'svelte'
   import {content, type Api} from './api'
+  import {decode, THUMBNAIL} from './pixels'
   import type {Node} from './types'
 
   let {api, node}: {api: Api; node: Node} = $props()
@@ -13,8 +14,8 @@
     void (async () => {
       try {
         const parts = await content(api, node, controller.signal)
-        const bitmap = await createImageBitmap(new Blob(parts, {type: node.contentType}))
-        if (!canvas || controller.signal.aborted) return
+        const bitmap = await decode(parts, node.contentType, THUMBNAIL, controller.signal)
+        if (!canvas || controller.signal.aborted) { bitmap.close(); return }
         const scale = Math.min(1, 320 / Math.max(bitmap.width, bitmap.height))
         canvas.width = Math.max(1, Math.round(bitmap.width * scale))
         canvas.height = Math.max(1, Math.round(bitmap.height * scale))
