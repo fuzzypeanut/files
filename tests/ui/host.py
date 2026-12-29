@@ -77,6 +77,7 @@ def office(method, path, query, body):
         request = json.loads(body)
         doc = FIXTURE["resources"].get(request["id"])
         if not doc: return 404, {"code": "NOT_FOUND"}
+        if doc["title"] == "Discussed": return 409, {"code": "EXPORT_UNSUPPORTED", "message": "Provider text"}
         eid = f"00000000-0000-4000-8000-{next(TRANSFERS):012d}"
         FIXTURE["exports"][eid] = doc["content"]
         return 201, {"id": eid, "name": doc["title"] + ".txt", "contentType": "text/plain", "size": len(doc["content"]),
