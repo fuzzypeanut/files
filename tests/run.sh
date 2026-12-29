@@ -323,16 +323,21 @@ fi
 pool_complete() {
     as_admin >/dev/null <<'SQL' &
 DO $$
-DECLARE waiting int;
+DECLARE waiting int; most int := 0; first timestamptz; begun timestamptz := clock_timestamp();
 BEGIN
     LOCK TABLE node IN ACCESS EXCLUSIVE MODE;
-    FOR i IN 1..200 LOOP
+    LOOP
         PERFORM pg_sleep(0.1);
         PERFORM pg_stat_clear_snapshot();
         SELECT count(*) INTO waiting FROM pg_stat_activity WHERE usename='fp_files_r' AND wait_event_type='Lock';
-        EXIT WHEN waiting = 16;
+        most := greatest(most, waiting);
+        EXIT WHEN most = 16;
+        IF waiting > 0 AND first IS NULL THEN first := clock_timestamp(); END IF;
+        -- The container with the requests can start slowly. Once they are there, count before Files ends them (lock_timeout).
+        EXIT WHEN clock_timestamp() > coalesce(first + interval '8 seconds', begun + interval '2 minutes');
     END LOOP;
-    IF waiting <> 16 THEN RAISE EXCEPTION 'only % of 16 connections are in use', waiting; END IF;
+    IF first IS NULL AND most = 0 THEN RAISE EXCEPTION 'no request arrived, so the connections were not counted'; END IF;
+    IF most <> 16 THEN RAISE EXCEPTION 'only % of 16 connections are in use', most; END IF;
 END $$;
 SQL
     local lock=$!
