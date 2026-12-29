@@ -9,6 +9,7 @@ import io
 import json
 import os
 from pathlib import Path
+import socket
 import statistics
 import subprocess
 import sys
@@ -138,7 +139,16 @@ def prepare():
 def encoded(value):
     return base64.urlsafe_b64encode(value).decode().rstrip("=")
 
-def token(org, who, admin=False, device=None, books=("personal",), settings_admin=False):
+def token(*args, **options):
+    """Authorization takes a delegation for five seconds at most. One whose signing took long is replaced."""
+    for _ in range(10):
+        asked = int(time.time())
+        proof = delegation(*args, **options)
+        if time.time() < asked + 2:
+            break
+    return proof
+
+def delegation(org, who, admin=False, device=None, books=("personal",), settings_admin=False):
     """A synthetic Gateway delegation for the workspace route, or with ADMIN for the administration route. With DEVICE,
     a connected-device proof as Identity binds it (protocol DEVICE, scopes BOOKS)."""
     now = int(time.time())
@@ -163,6 +173,7 @@ def tls():
     return context
 
 def request(method, path, body=None, who=alice, org="org-first", expected=200, headers=None, params=None, raw=None, binary=False, auth=True, admin=False, settings_admin=False):
+    context = tls()
     all_headers = {"Authorization": "Bearer " + token(org, who, admin, settings_admin=settings_admin)} if auth else {}
     data = None
     if body is not None:
@@ -174,7 +185,7 @@ def request(method, path, body=None, who=alice, org="org-first", expected=200, h
     all_headers.update(headers or {})
     target = base + path + ("?" + urlencode(params) if params else "")
     try:
-        answer = urlopen(Request(target, method=method, headers=all_headers, data=data), context=tls(), timeout=300)
+        answer = urlopen(Request(target, method=method, headers=all_headers, data=data), context=context, timeout=300)
     except HTTPError as error:
         answer = error
     with answer:
@@ -1677,6 +1688,8 @@ def attack(calls):
 def begin_raw(method, target, who, headers, device=None):
     """A request whose body the caller sends, or whose answer the caller reads, as slowly as it likes."""
     link = http.client.HTTPSConnection("client", 8080, context=tls(), timeout=60)
+    link.connect()
+    link.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 64 * 1024)  # What is not read waits in Files, not here.
     link.putrequest(method, target)
     for name, value in {"Authorization": "Bearer " + token("org-first", who, device=device), **headers}.items():
         link.putheader(name, value)
@@ -1684,6 +1697,91 @@ def begin_raw(method, target, who, headers, device=None):
     return link
 
 crowd = [other, carol]
+
+def pool():
+    """More requests at once than Files has connections, while run.sh holds a lock that they need."""
+    time.sleep(2)
+    attack([lambda: api("GET", "/nodes", params=dict(parent="root"), expected=(200, 503)) for _ in range(32)])
+
+def hostile_names():
+    ready()
+    before = {who: children(who=who)[0] for who in crowd}
+    names = ["x" * 200_000, "a/b", "..", "\0", "tab\tname", "é" * 200, " ", "back\\slash"]
+    paths = ["%2e%2e", "a%2Fb", "%00", "%ff", "x" * 5000, "/".join("a" * 3000), "%20x", "a%5Cb"]
+    def one(i):
+        who, name, path = crowd[i % 2], names[i // 6 % 8], paths[i // 6 % 8]
+        [lambda: api("POST", "/folders", dict(parent="root", name=name), who=who, expected=400),
+         lambda: api("POST", "/uploads", dict(parent="root", name=name, size=5), who=who, expected=400),
+         lambda: api("POST", "/folders", raw=b'{"parent":"root","name":' + b"[" * 100_000, headers={"Content-Type": "application/json"}, who=who, expected=400),
+         lambda: dav("MKCOL", path, who=who, expected=(400, 409)),
+         lambda: dav("PUT", path, b"x", who=who, expected=(400, 409)),
+         lambda: api("GET", "/nodes", params=dict(parent=path), who=who, expected=400)][i % 6]()
+    with Member():
+        attack([lambda i=i: one(i) for i in range(6 * HOSTILE)])
+    assert {who: children(who=who)[0] for who in crowd} == before
+    print(f"PASS {HOSTILE} requests at once with names that are not allowed are all refused and create nothing")
+
+def hostile_chunks():
+    ready()
+    data = os.urandom(CHUNK)
+    uploads = {who: api("POST", "/uploads", dict(parent="root", name="hostile.bin", size=2 * CHUNK), who=who, expected=201)["id"] for who in crowd}
+    kinds = [(data, sha(b"other"), 422), (data + b"x", sha(data + b"x"), 413), (data[:-1], sha(data[:-1]), 400),
+             (data, "a" + "é" * 31 + "a", 400)]
+    def one(i):
+        raw, digest, expected = kinds[i // 2 % 4]
+        who = crowd[i % 2]
+        # Files may also be too busy to take the body. What it answers must never be a success.
+        try:
+            api("PUT", "/upload", raw=raw, params=dict(id=uploads[who], offset=0, sha256=digest), who=who, expected=(expected, 503), binary=True)
+        except URLError:
+            assert expected == 413  # refused by its declared length before all of it was sent
+    with Member():
+        attack([lambda i=i: one(i) for i in range(4 * HOSTILE)])
+    for who, upload_id in uploads.items():
+        assert api("GET", "/upload", params=dict(id=upload_id), who=who)["received"] == 0
+        api("PUT", "/upload", raw=data, params=dict(id=upload_id, offset=0, sha256=sha(data)), who=who)
+        api("DELETE", "/upload", params=dict(id=upload_id), who=who)
+    print(f"PASS {HOSTILE} corrupt, oversized and short chunks at once are refused, and the upload can then go on")
+
+def hostile_held():
+    ready()
+    # Begun and never continued, up to the limit for each member.
+    begun = {who: [] for who in crowd}
+    for who in crowd:
+        while True:
+            answer = api("POST", "/uploads", dict(parent="root", name="never.bin", size=CHUNK), who=who, expected=(201, 429))
+            if "id" not in answer:
+                break
+            begun[who].append(answer["id"])
+    path = "/api/v1/plugins/org.fuzzypeanut.files"
+    part = bytes(CHUNK - 1)
+    def hold(i):
+        """All of a chunk except its last byte."""
+        who = crowd[i % 2]
+        query = urlencode(dict(id=begun[who][i % len(begun[who])], offset=0, sha256=sha(part)))
+        link = begin_raw("PUT", f"{path}/upload?{query}", who, {"Content-Length": str(CHUNK)}) if i % 4 < 2 \
+            else begin_raw("PUT", f"{path}/dav/held-{i}.bin", who, {"Content-Length": str(CHUNK)}, device="webdav")
+        try:
+            link.sock.settimeout(10)
+            link.sock.sendall(part)
+        except OSError:
+            pass  # Files may refuse the request or stop reading it.
+        return link
+    for who in crowd:
+        for upload_id in begun[who][len(begun[who]) // 2:]:
+            api("DELETE", "/upload", params=dict(id=upload_id), who=who)
+        begun[who] = begun[who][:len(begun[who]) // 2]
+    with Member():
+        links = attack([lambda i=i: hold(i) for i in range(HOSTILE)])
+        time.sleep(20)
+        for link in links:
+            link.close()
+    for who in crowd:
+        for upload_id in begun[who]:
+            api("DELETE", "/upload", params=dict(id=upload_id), who=who)
+        wait(lambda: api("GET", "/usage", who=who)["reserved"] == 0, "release of the abandoned uploads", 60)
+        assert not [item for item in children(who=who)[0] if item["name"].startswith("held-")]
+    print(f"PASS {HOSTILE} uploads at once that stop before their last byte hold up nobody and leave nothing behind")
 
 def hostile_xml():
     ready()
@@ -1761,9 +1859,27 @@ def hostile_archives():
     who, archive = made[0]
     parts = [base64.b64decode(api("GET", "/archive/chunk", params=dict(id=archive["id"], seq=i), who=who)["data"]) for i in range(archive["chunks"])]
     assert zipfile.ZipFile(io.BytesIO(b"".join(parts))).testzip() is None
+    save_state(hostile_folders=folders)
     print(f"PASS {HOSTILE} folder downloads begun at once stay within the limit for each member, and the archives are whole")
 
-phases = dict(hostile_xml=hostile_xml, hostile_archives=hostile_archives, expired_receipt=expired_receipt, personal_retention=personal_retention, personal_withdrawn=personal_withdrawn, external=external, administration=administration, administration_withdrawn=administration_withdrawn, consolidation=consolidation, mismatched=mismatched, overlap=overlap, unclaimed=unclaimed, kept=kept, rescued=rescued, healed=healed, capabilities=capabilities, capabilities_withdrawn=capabilities_withdrawn, used_bytes=used_bytes, sharing=sharing, groups=groups, groups_withdrawn=groups_withdrawn, revisions=revisions, retention=retention,
+def hostile_readers():
+    ready()
+    files = {who: children(folder, who=who)[0] for who, folder in load_state()["hostile_folders"].items()}
+    path = "/api/v1/plugins/org.fuzzypeanut.files"
+    def hold(i):
+        """Asks for a large answer and does not read it."""
+        who = crowd[i % 2]
+        node = files[who][i % 3]["id"]
+        return begin_raw("GET", f"{path}/content?id={node}" if i % 4 < 2 else f"{path}/content/chunk?id={node}&seq=1", who, {})
+    with Member():
+        links = attack([lambda i=i: hold(i) for i in range(HOSTILE)])
+        time.sleep(20)
+        for link in links:
+            link.close()
+    print(f"PASS {HOSTILE} large downloads at once that nobody reads hold up nobody")
+
+phases = dict(pool=pool, hostile_names=hostile_names, hostile_chunks=hostile_chunks, hostile_held=hostile_held, hostile_xml=hostile_xml,
+              hostile_archives=hostile_archives, hostile_readers=hostile_readers, expired_receipt=expired_receipt, personal_retention=personal_retention, personal_withdrawn=personal_withdrawn, external=external, administration=administration, administration_withdrawn=administration_withdrawn, consolidation=consolidation, mismatched=mismatched, overlap=overlap, unclaimed=unclaimed, kept=kept, rescued=rescued, healed=healed, capabilities=capabilities, capabilities_withdrawn=capabilities_withdrawn, used_bytes=used_bytes, sharing=sharing, groups=groups, groups_withdrawn=groups_withdrawn, revisions=revisions, retention=retention,
               retention_applied=retention_applied, quota_override=quota_override, quota_default=quota_default, archives=archives, ui_seed=ui_seed, ui_verify=ui_verify, prepare=prepare, setup=setup, transfer=transfer, structure=structure, isolation=isolation, quota=quota,
               interrupted=interrupted, resumed=resumed, expiring=expiring, expired=expired, performance=performance,
               outage=outage, recovered=recovered, withdrawn=withdrawn, webdav=webdav, webdav_quota=webdav_quota,

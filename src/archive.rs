@@ -6,12 +6,11 @@
 
 use std::{collections::HashMap, sync::{Arc, Mutex, PoisonError}};
 use axum::{body::Bytes, extract::State, http::{HeaderMap, StatusCode}};
-use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::Deserialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
-use crate::{Query, Actor, App, Fault, INVALID, MISSING, Reply, actor, audit, body, created, nodes, ok, store::CHUNK, transfer};
+use crate::{Query, Actor, App, Fault, INVALID, MISSING, Reply, actor, audit, body, created, nodes, store::CHUNK, transfer};
 
 /// Bounds: entries and bytes stay within classic ZIP limits (no ZIP64 needed) and household-scale downloads.
 pub const MAX_ENTRIES: usize = 10_000;
@@ -236,9 +235,9 @@ pub async fn chunk(State(app): State<Arc<App>>, headers: HeaderMap, Query(target
     let (folder, _) = nodes::access(&mut *app.db.acquire().await?, &who, node).await?;
     if folder.trashed_at.is_some() { return Err(MISSING) }
     if target.seq < 0 || target.seq >= chunks { return Err(INVALID) }
-    let _permit = app.transfers.acquire().await.map_err(|_| crate::UNAVAILABLE)?;
+    let place = app.buffers.place(&who).await.map_err(|_| crate::UNAVAILABLE)?;
     let data = transfer::verified(&app, &who.organization, blob, target.seq).await?;
-    ok(json!({"seq": target.seq, "chunks": chunks, "size": size, "data": STANDARD.encode(&data)}))
+    transfer::chunk_json(place, target.seq, chunks, size, data)
 }
 
 #[cfg(test)]

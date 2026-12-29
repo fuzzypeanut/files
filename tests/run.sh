@@ -179,8 +179,29 @@ if [ "${FP_TEST_SUITE:-api}" = hostile ]; then
     limit=$(sed -n 's/.*"memoryMiB": \([0-9]*\).*/\1/p' package.py)
     [[ "$(docker inspect "$project-files" --format '{{.HostConfig.Memory}} {{.HostConfig.MemorySwap}}')" == "$((limit * 1048576)) $((limit * 1048576))" ]] \
         || { echo "FAIL the test container does not have the declared limit of $limit MiB" >&2; exit 1; }
-    for wave in xml archives; do
+    # Every connection of the pool (src/main.rs: 16) must still be there: requests that wait for this lock use them all.
+    pool_complete() {
+        as_admin >/dev/null <<'SQL' &
+DO $$
+DECLARE waiting int;
+BEGIN
+    LOCK TABLE node IN ACCESS EXCLUSIVE MODE;
+    FOR i IN 1..200 LOOP
+        PERFORM pg_sleep(0.1);
+        PERFORM pg_stat_clear_snapshot();
+        SELECT count(*) INTO waiting FROM pg_stat_activity WHERE usename='fp_files_r' AND wait_event_type='Lock';
+        EXIT WHEN waiting = 16;
+    END LOOP;
+    IF waiting <> 16 THEN RAISE EXCEPTION 'only % of 16 connections are in use', waiting; END IF;
+END $$;
+SQL
+        local lock=$!
+        run_phase pool
+        wait "$lock"
+    }
+    for wave in names chunks held xml archives readers; do
         run_phase "hostile_$wave"
+        pool_complete || { echo "FAIL connections are missing from the pool after hostile_$wave" >&2; exit 1; }
         [[ "$(docker inspect "$project-files" --format '{{.State.Running}} {{.State.OOMKilled}} {{.RestartCount}}')" == "true false 0" ]] \
             || { on_failure; echo "FAIL Files did not survive hostile_$wave" >&2; exit 1; }
         docker stats --no-stream --format "MEASURE Files holds {{.MemUsage}} after hostile_$wave" "$project-files"

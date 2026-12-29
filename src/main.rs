@@ -56,7 +56,10 @@ pub struct App {
     /// Operator-approved external destinations by ID (PRD 0048 increment 2).
     pub external: std::collections::BTreeMap<String, store::External>,
     pub quota: i64,
-    /// Bounds concurrent chunk transfers so memory stays predictable.
+    /// The memory for content that arrives from clients or waits for them: a place is one chunk. It is taken before the
+    /// content is read, and given back when the client has sent or read it.
+    pub buffers: fair::Fair,
+    /// Bounds concurrent writes and copies in storage. Whoever needs a place in `buffers` too takes that first.
     pub transfers: tokio::sync::Semaphore,
     /// Folder archives that members have asked for, and those being prepared.
     pub requested_archives: archive::Requested,
@@ -88,6 +91,7 @@ struct Claims {
 }
 
 /// The verified canonical member of a request.
+#[derive(Clone)]
 pub struct Actor {
     pub organization: String,
     pub id: Uuid,
@@ -300,7 +304,7 @@ async fn main() -> Result<()> {
     let app = Arc::new(App {
         db, authorization, principal: config.workload_identity, readiness: readiness_key, content, external,
         quota: destination.member_quota_bytes, transfers: tokio::sync::Semaphore::new(8),
-        requested_archives: archive::Requested::default(), preparing: fair::Fair::new(archive::PREPARING.0, archive::PREPARING.1),
+        buffers: fair::Fair::new(16, 4), requested_archives: archive::Requested::default(), preparing: fair::Fair::new(archive::PREPARING.0, archive::PREPARING.1),
     });
     worker::spawn(app.clone());
     consolidate::spawn(app.clone());
@@ -346,7 +350,7 @@ async fn main() -> Result<()> {
         .route(&route("/archive/chunk"), get(archive::chunk))
         .route(&route("/uploads"), get(transfer::uploads).post(transfer::begin))
         .route(&route("/upload"), get(transfer::status).delete(transfer::cancel)
-            .put(transfer::chunk).layer(DefaultBodyLimit::max(store::CHUNK)))
+            .put(transfer::chunk))
         .route(&route("/upload/complete"), post(transfer::complete))
         .route(&route("/content"), get(transfer::download))
         .route(&route("/content/chunk"), get(transfer::download_chunk))

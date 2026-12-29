@@ -8,7 +8,7 @@ use serde::Deserialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
-use crate::{Query, App, Actor, Fault, INVALID, MISSING, QUOTA, Reply, actor, audit, body, created, nodes, ok, store::CHUNK};
+use crate::{Query, App, Actor, Fault, INVALID, MISSING, QUOTA, Reply, actor, audit, body, created, fair::Place, nodes, ok, store::CHUNK};
 
 const MAX_FILE: i64 = 1 << 40;
 
@@ -193,19 +193,89 @@ fn digest_param(value: &str) -> Result<Vec<u8>, Fault> {
     (0..32).map(|i| u8::from_str_radix(&value[i * 2..i * 2 + 2], 16).map_err(|_| INVALID)).collect()
 }
 
+/// A request body of exactly LENGTH bytes.
+async fn received(place: &Place, body: &mut axum::body::BodyDataStream, length: usize) -> Result<Bytes, Fault> {
+    let mut data = bytes::BytesMut::with_capacity(length);
+    while let Some(part) = place.client(body.next()).await.ok_or(crate::UNAVAILABLE)? {
+        let part = part.map_err(|_| ABORTED)?;
+        if data.len() + part.len() > length { return Err(INVALID) }
+        data.extend_from_slice(&part);
+    }
+    if data.len() != length { return Err(INVALID) }
+    Ok(data.freeze())
+}
+
+/// A response body in pieces, which SEND writes. Only a piece or two wait for a client that does not read.
+pub fn pieces<F: Future<Output = Option<()>> + Send + 'static>(send: impl FnOnce(Pieces) -> F) -> Body {
+    let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
+    let sending = send(Pieces(sender.clone()));
+    tokio::spawn(async move {
+        // The connection then ends with an error, so an answer that is not complete never looks complete.
+        if sending.await.is_none() { let _ = sender.send(Err(std::io::Error::other("content unavailable"))).await; }
+    });
+    Body::from_stream(futures::stream::poll_fn(move |context| receiver.poll_recv(context)))
+}
+
+pub struct Pieces(tokio::sync::mpsc::Sender<std::io::Result<Bytes>>);
+
+impl Pieces {
+    /// `None` ends the answer: the client is gone, or had the place for too long while others waited.
+    pub async fn send(&self, place: &Place, piece: Bytes) -> Option<()> { place.client(self.0.send(Ok(piece))).await?.ok() }
+}
+
+/// A verified chunk as JSON. It is encoded as the client reads it.
+pub fn chunk_json(place: Place, seq: i32, chunks: i32, size: i64, data: Bytes) -> Reply {
+    /// Encodes to 64 KiB without padding in between.
+    const PIECE: usize = 48 * 1024;
+    let head = format!("{{\"seq\":{seq},\"chunks\":{chunks},\"size\":{size},\"data\":\"");
+    let length = head.len() + data.len().div_ceil(3) * 4 + 2;
+    let body = pieces(move |to| async move {
+        to.send(&place, head.into()).await?;
+        for piece in data.chunks(PIECE) { to.send(&place, STANDARD.encode(piece).into()).await?; }
+        to.send(&place, Bytes::from_static(b"\"}")).await
+    });
+    Ok(([(header::CONTENT_TYPE, "application/json"), (header::CONTENT_LENGTH, &length.to_string())], body).into_response())
+}
+
 /// Store the next chunk. The body is the raw chunk; its Content-Type is not interpreted.
-pub async fn chunk(State(app): State<Arc<App>>, headers: HeaderMap, Query(part): Query<Part>, data: Bytes) -> Reply {
-    let who = actor(&app, &headers).await?;
+pub async fn chunk(State(app): State<Arc<App>>, headers: HeaderMap, Query(part): Query<Part>, body: Body) -> Reply {
+    let mut body = body.into_data_stream();
+    let answer = store_next(&app, &headers, part, &mut body).await;
+    if answer.is_err() && !oversized(&headers) {
+        // The client may see a refusal only after it has sent everything. What it still sends is not kept.
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            let mut left = CHUNK;
+            while let Some(Ok(data)) = body.next().await { left = left.saturating_sub(data.len()); if left == 0 { break } }
+        }).await;
+    }
+    answer
+}
+
+fn oversized(headers: &HeaderMap) -> bool {
+    crate::single(headers, "content-length").and_then(|value| value.parse().ok()).is_some_and(|length: usize| length > CHUNK)
+}
+
+async fn store_next(app: &App, headers: &HeaderMap, part: Part, body: &mut axum::body::BodyDataStream) -> Reply {
+    let who = actor(app, headers).await?;
     let expected = digest_param(&part.sha256)?;
-    let mut tx = app.db.begin().await?;
-    let row = upload(&mut tx, &who, part.id).await?;
-    if part.offset % CHUNK as i64 != 0 || part.offset > row.size { return Err(INVALID) }
+    if oversized(headers) {
+        return Err(Fault(StatusCode::PAYLOAD_TOO_LARGE, "TOO_LARGE", "A chunk of an upload is at most 4 MB."));
+    }
+    let size: i64 = sqlx::query_scalar("SELECT size FROM upload WHERE id=$1 AND organization=$2 AND actor=$3 AND origin='browser' AND expires_at > clock_timestamp()")
+        .bind(part.id).bind(&who.organization).bind(who.id).fetch_optional(&app.db).await?.ok_or(MISSING)?;
+    if part.offset % CHUNK as i64 != 0 || !(0..size).contains(&part.offset) { return Err(INVALID) }
     let seq = (part.offset / CHUNK as i64) as i32;
-    let length = (row.size - part.offset).min(CHUNK as i64);
-    if data.len() as i64 != length || length == 0 { return Err(INVALID) }
+    let length = (size - part.offset).min(CHUNK as i64);
+    // Nothing of the body is read before the member may send it and has a place for it.
+    let place = app.buffers.place(&who).await.map_err(|_| crate::UNAVAILABLE)?;
+    let data = received(&place, body, length as usize).await?;
     if Sha256::digest(&data).as_slice() != expected.as_slice() {
         return Err(Fault(StatusCode::UNPROCESSABLE_ENTITY, "CHECKSUM_MISMATCH", "The uploaded data did not match its checksum. Try again."));
     }
+    // Taken before the database connection, which is held while the chunk is stored: half of the pool stays free.
+    let _permit = app.transfers.acquire().await.map_err(|_| crate::UNAVAILABLE)?;
+    let mut tx = app.db.begin().await?;
+    let row = upload(&mut tx, &who, part.id).await?;
     if part.offset < row.received {
         // A repeated chunk (for example after a lost response) is acknowledged if identical.
         let stored: Option<Vec<u8>> = sqlx::query_scalar("SELECT sha256 FROM chunk WHERE blob=$1 AND seq=$2").bind(row.blob).bind(seq)
@@ -216,7 +286,6 @@ pub async fn chunk(State(app): State<Arc<App>>, headers: HeaderMap, Query(part):
     if part.offset != row.received {
         return Err(Fault(StatusCode::CONFLICT, "OFFSET_MISMATCH", "Resume from the reported offset."));
     }
-    let _permit = app.transfers.acquire().await.map_err(|_| crate::UNAVAILABLE)?;
     let sniffed = (seq == 0).then(|| sniff(&data[..data.len().min(8192)], &row.name));
     app.store(row.store.as_deref())?.put(&who.organization, row.blob, seq, data).await?;
     sqlx::query("INSERT INTO chunk (blob,seq,size,sha256) VALUES ($1,$2,$3,$4)").bind(row.blob).bind(seq).bind(length as i32).bind(&expected)
@@ -397,10 +466,10 @@ pub async fn download_chunk(State(app): State<Arc<App>>, headers: HeaderMap, Que
     let who = actor(&app, &headers).await?;
     let (node, blob, size, chunks, _) = readable(&app, &who, target.id, target.revision).await?;
     if target.seq < 0 || target.seq >= chunks { return Err(INVALID) }
-    let _permit = app.transfers.acquire().await.map_err(|_| crate::UNAVAILABLE)?;
+    let place = app.buffers.place(&who).await.map_err(|_| crate::UNAVAILABLE)?;
     let data = verified(&app, &who.organization, blob, target.seq).await?;
     if target.seq == 0 { nodes::touch(&app.db, &who, node.id).await?; }
-    ok(json!({"seq": target.seq, "chunks": chunks, "size": size, "data": STANDARD.encode(&data)}))
+    chunk_json(place, target.seq, chunks, size, data)
 }
 
 /// Parse a single `bytes=` range against `size`.
@@ -437,25 +506,23 @@ pub async fn content(app: Arc<App>, who: &Actor, id: Uuid, revision: Option<i32>
     let (start, end) = requested.unwrap_or((0, size - 1));
     nodes::touch(&app.db, who, node.id).await?;
     audit(&app.db, who, "file.download", Some(node.id), "success").await?;
-    let organization = who.organization.clone();
+    let who = who.clone();
     let chunk = CHUNK as i64;
     let first = if size == 0 { 0 } else { (start / chunk) as i32 };
     let last = if size == 0 { -1 } else { (end / chunk) as i32 };
-    let stream = futures::stream::unfold(first, move |seq| {
-        let (app, organization) = (app.clone(), organization.clone());
-        async move {
-            if seq > last { return None }
-            let result = match verified(&app, &organization, blob, seq).await {
-                Ok(data) => {
-                    let base = seq as i64 * chunk;
-                    let from = (start - base).max(0) as usize;
-                    let to = ((end - base + 1).min(data.len() as i64)) as usize;
-                    Ok(data.slice(from..to))
-                }
-                Err(_) => Err(std::io::Error::other("content unavailable")),
+    let body = pieces(move |to| async move {
+        for seq in first..=last {
+            let place = tokio::select! {
+                place = app.buffers.place(&who) => place.ok()?,
+                () = to.0.closed() => return None,
             };
-            Some((result, seq + 1))
+            let data = verified(&app, &who.organization, blob, seq).await.ok()?;
+            let base = seq as i64 * chunk;
+            let wanted = &data[(start - base).max(0) as usize..(end - base + 1).min(data.len() as i64) as usize];
+            // Copied, so that a piece which waits for the client does not keep the whole chunk.
+            for piece in wanted.chunks(64 * 1024) { to.send(&place, Bytes::copy_from_slice(piece)).await?; }
         }
+        Some(())
     });
     let length = if size == 0 { 0 } else { end - start + 1 };
     let mut response = Response::builder()
@@ -464,7 +531,7 @@ pub async fn content(app: Arc<App>, who: &Actor, id: Uuid, revision: Option<i32>
     if requested.is_some() {
         response = response.status(StatusCode::PARTIAL_CONTENT).header(header::CONTENT_RANGE, format!("bytes {start}-{end}/{size}"));
     }
-    Ok(response.body(Body::from_stream(stream)).map_err(|_| crate::UNAVAILABLE)?.into_response())
+    Ok(response.body(body).map_err(|_| crate::UNAVAILABLE)?.into_response())
 }
 
 const TOO_LARGE: Fault = Fault(StatusCode::PAYLOAD_TOO_LARGE, "TOO_LARGE", "This file is larger than Files allows.");
@@ -530,10 +597,23 @@ where S: futures::Stream<Item = Result<Bytes, E>> + Unpin
     tx.commit().await?;
     let mut pending = Pending { app: app.clone(), upload: id, committed: false };
     let mut buffer = bytes::BytesMut::new();
+    let mut place: Option<Place> = None;
     let (mut seq, mut total) = (0i32, 0i64);
     loop {
-        let end = match body.next().await {
-            Some(Ok(data)) => { buffer.extend_from_slice(&data); false }
+        let next = match &place {
+            Some(place) => place.client(body.next()).await.ok_or(crate::UNAVAILABLE)?,
+            None => body.next().await,
+        };
+        let end = match next {
+            Some(Ok(data)) => {
+                // Without a place nothing more of the body is read.
+                if place.is_none() && !data.is_empty() {
+                    place = Some(app.buffers.place(who).await.map_err(|_| crate::UNAVAILABLE)?);
+                    buffer.reserve(CHUNK + data.len());
+                }
+                buffer.extend_from_slice(&data);
+                false
+            }
             Some(Err(_)) => return Err(ABORTED),
             None => true,
         };
@@ -543,6 +623,8 @@ where S: futures::Stream<Item = Result<Bytes, E>> + Unpin
             if total > MAX_FILE { return Err(TOO_LARGE) }
             store(&app, content, who, id, blob, owner, seq, data, name).await?;
             seq += 1;
+            // The next chunk waits its turn. What has arrived of it is copied, so that the memory of this one is free.
+            if buffer.len() < CHUNK { buffer = bytes::BytesMut::from(&buffer[..]); place = None; }
         }
         if end { break }
     }
