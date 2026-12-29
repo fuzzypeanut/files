@@ -227,6 +227,13 @@ pub async fn audit<'e>(db: impl sqlx::PgExecutor<'e>, who: &Actor, action: &str,
     Ok(())
 }
 
+/// Records whose access to an item changed, in the transaction that changes it. ROLE is what they have now, if anything.
+pub async fn audit_access(tx: &mut sqlx::PgConnection, who: &Actor, action: &str, node: Uuid, subject: &str, role: Option<&str>) -> Result<(), Fault> {
+    sqlx::query("INSERT INTO files_audit (organization,actor,action,target,outcome,subject,role) VALUES ($1,$2,$3,$4,'success',$5,$6)")
+        .bind(&who.organization).bind(who.id).bind(action).bind(node).bind(subject).bind(role).execute(tx).await?;
+    Ok(())
+}
+
 pub fn if_match(headers: &HeaderMap) -> Result<i64, Fault> {
     single(headers, "if-match").ok_or(Fault(StatusCode::PRECONDITION_REQUIRED, "REVISION_REQUIRED", "The item revision is required."))?
         .strip_prefix('"').and_then(|v| v.strip_suffix('"')).and_then(|v| v.parse::<i64>().ok()).filter(|v| *v > 0).ok_or(INVALID)

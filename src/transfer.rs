@@ -490,7 +490,14 @@ pub async fn download_chunk(State(app): State<Arc<App>>, headers: HeaderMap, Que
     if target.seq < 0 || target.seq >= chunks { return Err(INVALID) }
     let place = app.buffers.place(&who).await.map_err(|_| crate::UNAVAILABLE)?;
     let data = verified(&app, &who.organization, blob, target.seq).await?;
-    if target.seq == 0 { nodes::touch(&app.db, &who, node.id).await?; }
+    if target.seq == 0 {
+        nodes::touch(&app.db, &who, node.id).await?;
+        // Previews, thumbnails and downloads of the web application look the same here. One record an hour is enough.
+        sqlx::query("INSERT INTO files_audit (organization,actor,action,target,outcome) SELECT $1,$2,'file.read',$3,'success'
+                WHERE NOT EXISTS (SELECT FROM files_audit WHERE organization=$1 AND actor=$2 AND action='file.read' AND target=$3
+                    AND at > clock_timestamp() - interval '1 hour')")
+            .bind(&who.organization).bind(who.id).bind(node.id).execute(&app.db).await?;
+    }
     chunk_json(place, target.seq, chunks, size, data)
 }
 

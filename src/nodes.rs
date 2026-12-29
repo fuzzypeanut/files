@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::{PgConnection, Postgres, Transaction};
 use uuid::Uuid;
-use crate::{Query, App, Actor, Fault, INVALID, MISSING, Reply, STALE, TAKEN, actor, audit, body, created, if_match, ok};
+use crate::{Query, App, Actor, Fault, INVALID, MISSING, Reply, STALE, TAKEN, actor, audit, audit_access, body, created, if_match, ok};
 
 pub const MAX_BATCH: usize = 500;
 const MAX_COPY_NODES: i64 = 2000;
@@ -796,12 +796,15 @@ pub async fn share(State(app): State<Arc<App>>, headers: HeaderMap, Query(target
     let decision = crate::sharing_directory::directory(&app,&who,&headers,node.id,
         json!({"kind":"validate","recipient":recipient})).await?;
     if decision["eligible"] != true { return Err(crate::DENIED); }
-    match (request.grantee_id, request.group_id) {
+    let subject = request.grantee_id.map(|id| id.to_string()).or(request.group_id.clone()).unwrap_or_default();
+    let mut tx = match (request.grantee_id, request.group_id) {
         (Some(grantee), None) => {
             if grantee == who.id { return Err(INVALID) }
             if count >= MAX_GRANTS { return Err(limited) }
+            let mut tx = app.db.begin().await?;
             sqlx::query("INSERT INTO node_grant (node,actor,role) VALUES ($1,$2,$3) ON CONFLICT (node,actor) DO UPDATE SET role=excluded.role")
-                .bind(node.id).bind(grantee).bind(&request.role).execute(&app.db).await?;
+                .bind(node.id).bind(grantee).bind(&request.role).execute(&mut *tx).await?;
+            tx
         }
         (None, Some(group)) => {
             if group.is_empty() || group.len() > 128 || group.chars().any(|c| c.is_control() || c.is_whitespace()) { return Err(INVALID) }
@@ -815,25 +818,33 @@ pub async fn share(State(app): State<Arc<App>>, headers: HeaderMap, Query(target
                 crate::groups::Outcome::NotAdmitted => return Err(Fault(StatusCode::FORBIDDEN, "GROUP_NOT_ADMITTED", "This group cannot be used for sharing.")),
                 crate::groups::Outcome::Unavailable => return Err(Fault(StatusCode::SERVICE_UNAVAILABLE, "GROUP_SHARING_UNAVAILABLE", "Group sharing is temporarily unavailable.")),
             }
+            let mut tx = app.db.begin().await?;
             sqlx::query("INSERT INTO node_group_grant (node,organization,group_id,role) VALUES ($1,$2,$3,$4) ON CONFLICT (node,group_id) DO UPDATE SET role=excluded.role")
-                .bind(node.id).bind(&who.organization).bind(&group).bind(&request.role).execute(&app.db).await?;
+                .bind(node.id).bind(&who.organization).bind(&group).bind(&request.role).execute(&mut *tx).await?;
+            tx
         }
         _ => return Err(INVALID),
-    }
-    audit(&app.db, &who, "node.share", Some(node.id), "success").await?;
+    };
+    audit_access(&mut tx, &who, "node.share", node.id, &subject, Some(&request.role)).await?;
+    tx.commit().await?;
     shares(State(app), headers, Query(Target { id: target.id })).await
 }
 
 /// Withdraw a grant; the next request by the former grantee is denied.
 pub async fn unshare(State(app): State<Arc<App>>, headers: HeaderMap, Query(revoke): Query<Revoke>) -> Reply {
     let who = actor(&app, &headers).await?;
-    let node = owned(&mut *app.db.acquire().await?, &who, revoke.id).await?;
-    match (revoke.actor, revoke.group.as_deref()) {
-        (Some(actor), None) => { sqlx::query("DELETE FROM node_grant WHERE node=$1 AND actor=$2").bind(node.id).bind(actor).execute(&app.db).await?; }
-        (None, Some(group)) => { sqlx::query("DELETE FROM node_group_grant WHERE node=$1 AND group_id=$2").bind(node.id).bind(group).execute(&app.db).await?; }
+    let mut tx = app.db.begin().await?;
+    let node = owned(&mut tx, &who, revoke.id).await?;
+    let (subject, ended) = match (revoke.actor, revoke.group) {
+        (Some(actor), None) => (actor.to_string(), sqlx::query("DELETE FROM node_grant WHERE node=$1 AND actor=$2").bind(node.id).bind(actor).execute(&mut *tx).await?),
+        (None, Some(group)) => {
+            let ended = sqlx::query("DELETE FROM node_group_grant WHERE node=$1 AND group_id=$2").bind(node.id).bind(&group).execute(&mut *tx).await?;
+            (group, ended)
+        }
         _ => return Err(INVALID),
-    }
-    audit(&app.db, &who, "node.unshare", Some(node.id), "success").await?;
+    };
+    if ended.rows_affected() > 0 { audit_access(&mut tx, &who, "node.unshare", node.id, &subject, None).await?; }
+    tx.commit().await?;
     ok(json!({"withdrawn": true}))
 }
 
