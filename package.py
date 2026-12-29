@@ -102,7 +102,7 @@ manifest = {
                     "requests": [{"id": action, "optional": False}, {"id": administer, "optional": True}]},
     "services": [{"id": "api", "image": {"repository": repository, "digest": digest}, "port": 8080,
                   "health": {"liveness": health, "readiness": health}, "resources": {"cpuMillis": 500, "memoryMiB": 256},
-                  "storage": {"database": True}, "migration": {"targetRevision": "0010", "mode": "expand"},
+                  "storage": {"database": True}, "migration": {"targetRevision": "0013", "mode": "expand"},
                   # Operator-provisioned: the object-storage credential and the approved storage destination, and (PRD 0048)
                   # the approved external destinations with their credentials, which may be empty.
                   "secretRefs": ["files-storage-credential", "files-external-storage-credential"],
