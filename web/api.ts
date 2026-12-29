@@ -39,7 +39,7 @@ const messages: Record<string, string> = {
   NO_TRASH: 'External storage has no trash. Delete the item permanently instead.',
   UNKNOWN_DESTINATION: 'The operator has not approved this storage destination.',
   // From the application that renders the copy. The text covers the reasons of each application in Office.
-  EXPORT_UNSUPPORTED: 'This item has content that a copy cannot keep. In a presentation, replace or delete pictures and backgrounds without an image. In a spreadsheet, discussions cannot be copied: duplicate it and use the duplicate. You can also download the file in its application.',
+  EXPORT_UNSUPPORTED: 'This item has content that a copy cannot keep. In a presentation, replace or delete pictures and backgrounds without an image. In a spreadsheet, discussions cannot be copied: open it, choose File > Make a copy, and save that copy instead. You can also download the file in its application.',
   TOO_MANY_FOLDERS: 'This organization has reached its external folder limit.',
 }
 
