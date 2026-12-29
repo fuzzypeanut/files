@@ -2056,7 +2056,7 @@ def standing_still():
     links = attack([lambda i=i: stop(i) for i in range(4)])
     time.sleep(2)
     begun = time.monotonic()
-    dav("PUT", "goes on.bin", b"x" * 1024, who=carol, expected=201)
+    dav("PUT", "goes-on.bin", b"x" * 1024, who=carol, expected=201)
     waited = time.monotonic() - begun
     for link in links:
         link.close()
