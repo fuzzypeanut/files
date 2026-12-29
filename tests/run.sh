@@ -20,9 +20,10 @@ network="${project}_postgres"
 volume="${project}-storage"
 compose() { docker compose -p "$project" -f "$platform/components/deploy/compose.yaml" -f "$platform/components/deploy/tests/compose.test.yaml" "$@"; }
 as_owner() { compose exec -T postgres sh -ec 'PGPASSWORD="$(cat /fixture/second-migration)" psql -X -Atq -U fp_files_m -d fp_files -v ON_ERROR_STOP=1'; }
+as_admin() { compose exec -T postgres sh -ec 'PGPASSWORD="$(cat /run/fp/admin-password)" psql -X -Atq -U postgres -d fp_files -v ON_ERROR_STOP=1'; }
 as_runtime() { compose exec -T postgres sh -ec 'PGPASSWORD="$(cat /fixture/second-runtime)" psql -X -Atq -U fp_files_r -d "${1:-fp_files}" -v ON_ERROR_STOP=1' sh "$@"; }
 cleanup() {
-    docker rm -f "$project-files" "$project-authorization" "$project-storage" "$project-host" "$project-identity" >/dev/null 2>&1 || true
+    docker rm -f "$project-files" "$project-files-second" "$project-authorization" "$project-storage" "$project-host" "$project-identity" >/dev/null 2>&1 || true
     compose down --volumes >/dev/null 2>&1 || true
     docker volume rm "$volume" >/dev/null 2>&1 || true
     docker run --rm --network none -v "$root:/fixture" --entrypoint sh "$postgres" -ec 'find /fixture -mindepth 1 -delete'
@@ -131,8 +132,9 @@ SQL
     echo 'PASS upgrading a populated database preserves personal choices (including defaults), quotas and tenant isolation'
 fi
 docker run --rm --network "$network" -v "$root/client:/fixture:ro" -e FP_DATABASE_URL_FILE=/fixture/files-migration "$files" migrate
+# start_files [SUFFIX]: another instance on the same database and storage, which gets no requests.
 start_files() {
-    docker run -d --name "$project-files" --network "$network" --network-alias client \
+    docker run -d --name "$project-files${1:-}" --network "$network" --network-alias "client${1:-}" \
         --read-only --cap-drop ALL --security-opt no-new-privileges --memory 256m --cpus 1 \
         -v "$root/client:/run/fp/workload:ro" \
         -v "$root/client/files-storage-credential:/run/fp/application/secrets/files-storage-credential:ro" \
@@ -150,6 +152,52 @@ check_contract() {
         pip install -q --disable-pip-version-check --no-cache-dir --require-hashes -r /files/tests/manifest-requirements.lock >/dev/null
         python -B /files/tests/settings_contract.py'
 }
+
+# Restored backups whose database and storage are from different moments of a consolidation.
+if [ "${FP_TEST_SUITE:-api}" = restored ]; then
+    run_phase mismatched
+    as_owner <<'SQL'
+UPDATE blob SET layout='chunks' FROM node WHERE node.blob=blob.id AND node.name LIKE 'early-%';
+UPDATE blob SET consolidate_after=clock_timestamp()+interval '1 hour';
+SQL
+    run_phase rescued
+    as_owner <<'SQL'
+UPDATE blob SET consolidate_after=NULL;
+SQL
+    for _ in {1..60}; do
+        waiting=$(echo "SELECT count(*) FROM blob WHERE layout='chunks' OR stale_chunks;" | as_owner)
+        if [[ $waiting == 0 ]]; then break; fi
+        sleep 1
+    done
+    [[ $waiting == 0 ]] || { on_failure; echo "FAIL $waiting blobs were not consolidated" >&2; exit 1; }
+    run_phase healed
+    exit 0
+fi
+
+# Two instances on one database and storage, as while a Pod is replaced.
+if [ "${FP_TEST_SUITE:-api}" = overlap ]; then
+    start_files -second
+    run_phase unclaimed
+    # Both instances ask storage for a missing object at once, because the first loses its claim while storage is slow.
+    claimant() { echo "SELECT pid FROM pg_locks WHERE locktype='advisory' AND granted AND database=(SELECT oid FROM pg_database WHERE datname='fp_files') LIMIT 1;" | as_admin; }
+    for number in {0..7}; do
+        docker pause "$project-storage" >/dev/null
+        echo "UPDATE blob SET stale_chunks=true, consolidate_after=NULL FROM node WHERE node.blob=blob.id AND node.name='unclaimed-$number';" | as_owner
+        first='' second=''
+        for _ in {1..100}; do first=$(claimant); if [[ -n $first ]]; then break; fi; sleep 0.1; done
+        if [[ -n $first ]]; then
+            echo "SELECT pg_terminate_backend($first);" | as_admin >/dev/null
+            for _ in {1..100}; do second=$(claimant); if [[ -n $second && $second != "$first" ]]; then break; fi; second=''; sleep 0.1; done
+        fi
+        docker unpause "$project-storage" >/dev/null
+        [[ -n $second ]] || { on_failure; echo "FAIL the second instance did not take over the claim of unclaimed-$number" >&2; exit 1; }
+        sleep 1
+    done
+    run_phase kept
+    run_phase overlap
+    docker logs "$project-files-second" 2>&1 | grep -v 'already being consolidated' | tail -5
+    exit 0
+fi
 
 if [ "${FP_TEST_SUITE:-api}" = administration ]; then
     run_phase managed_existing

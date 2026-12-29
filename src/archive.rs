@@ -158,8 +158,10 @@ pub async fn create(State(app): State<Arc<App>>, headers: HeaderMap, bytes: Byte
     let id = Uuid::new_v4();
     let name = format!("{}.zip", folder.name);
     let mut tx = app.db.begin().await?;
-    sqlx::query("UPDATE blob SET state='ready', size=$2, chunks=$3, checksum=$4 WHERE id=$1").bind(blob).bind(size).bind(chunks).bind(&checksum)
-        .execute(&mut *tx).await?;
+    let finished = sqlx::query("UPDATE blob SET state='ready', size=$2, chunks=$3, checksum=$4 WHERE id=$1 AND state='uploading'")
+        .bind(blob).bind(size).bind(chunks).bind(&checksum).execute(&mut *tx).await?.rows_affected();
+    // One that took more than a day is being removed already.
+    if finished != 1 { return Err(crate::UNAVAILABLE) }
     sqlx::query("INSERT INTO archive (id,organization,actor,node,blob,name,expires_at) VALUES ($1,$2,$3,$4,$5,$6,clock_timestamp()+interval '1 hour')")
         .bind(id).bind(&who.organization).bind(who.id).bind(folder.id).bind(blob).bind(&name).execute(&mut *tx).await?;
     tx.commit().await?;

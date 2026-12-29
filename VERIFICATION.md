@@ -106,6 +106,8 @@ Criteria are in [PRD 0047](prds/Done/0047-files-storage-and-administration.md#r2
 | R2-3 | Service `consolidation`: one flipped byte gives `502 CONTENT_CORRUPT` for that chunk only. |
 | R2-4 | Service `consolidation`: permanent deletion removes the objects. The orphan sweep (`resumed`) still reconciles unreferenced objects. Interrupted multipart uploads are recorded and aborted (`multipart`, `multipart_at`). |
 | R2-5 | Unit `consolidate::tests::parts_meet_the_multipart_minimum_and_uploads_stay_below_the_gateway_limit`. |
+| Restored backups | Service suite `restored` (`FP_TEST_SUITE=restored`): content whose chunks or complete object are missing, because the backup's database and storage are from different moments of a consolidation, is read and copied from the other place with the same SHA-256 check. Chunks whose record names an object are consolidated again once the content has been read; until then they stay as they are. Permanent deletion removes them too. |
+| Two instances | Service suite `overlap` (`FP_TEST_SUITE=overlap`): two instances on one database and storage consolidate 900 single-chunk files and delete some of them. Every remaining file reads completely, and nothing else is left in storage. Before that, eight times, both instances find the complete object of a restored record missing, because the first loses its claim while storage is paused: the chunks, the only copy, stay. |
 
 ## Persistent owner-dev deployment
 

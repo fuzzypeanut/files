@@ -486,7 +486,11 @@ pub async fn copy_as(app: &App, who: &Actor, ids: &[Uuid], parent: Option<Uuid>,
             .bind(&who.organization).bind(owner).bind(id).bind(target_parent).bind(&row.2).bind(&name).bind(key(&name))
             .bind(blob).bind(row.5).bind(&row.6).bind(&row.8).bind(&row.9).bind(row.10).bind(&row.11).bind(&row.12).execute(&mut *tx).await?;
         if let Some(blob) = blob {
-            sqlx::query("UPDATE blob SET state='ready' WHERE id=$1").bind(blob).execute(&mut *tx).await?;
+            // A copy that took more than a day is being removed already.
+            if sqlx::query("UPDATE blob SET state='ready' WHERE id=$1 AND state='uploading'").bind(blob).execute(&mut *tx).await?.rows_affected() != 1 {
+                crate::transfer::release(app, &who.organization, owner, total).await?;
+                return Err(crate::UNAVAILABLE);
+            }
             sqlx::query("INSERT INTO revision (node,number,blob,size,content_type,created_by) VALUES ($1,1,$2,$3,$4,$5)")
                 .bind(id).bind(blob).bind(row.5).bind(&row.6).bind(who.id).execute(&mut *tx).await?;
         }
@@ -841,7 +845,8 @@ pub async fn restore_revision(State(app): State<Arc<App>>, headers: HeaderMap, Q
     if level < Level::Editor { return Err(FORBIDDEN) }
     if node.kind != "file" || node.trashed_at.is_some() { return Err(MISSING) }
     if node.revision != expected { return Err(STALE) }
-    let (blob, size, content_type): (Uuid, i64, String) = sqlx::query_as("SELECT blob, size, content_type FROM revision WHERE node=$1 AND number=$2")
+    // Locked: retention deleting this version meanwhile would not see that its content is used again.
+    let (blob, size, content_type): (Uuid, i64, String) = sqlx::query_as("SELECT blob, size, content_type FROM revision WHERE node=$1 AND number=$2 FOR UPDATE")
         .bind(node.id).bind(target.number).fetch_optional(&mut *tx).await?.ok_or(MISSING)?;
     add_revision(&mut tx, node.id, blob, size, &content_type, who.id).await?;
     let (updated, level) = access(&mut tx, &who, node.id).await?;
