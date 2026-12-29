@@ -224,7 +224,7 @@ fn parse(body: &[u8]) -> Result<(String, Vec<Name>, Vec<String>), StatusCode> {
                 if stack.last().map(String::as_str) == Some("prop") {
                     let name = Name { namespace: namespace.clone(), local: local.clone() };
                     if !names.contains(&name) {
-                        length += name.namespace.len() + name.local.len();
+                        length += xml(&name.namespace).len() + name.local.len();
                         if names.len() == MAX_NAMES || length > MAX_NAMES_LENGTH { return Err(StatusCode::BAD_REQUEST) }
                         names.push(name);
                     }
@@ -415,13 +415,18 @@ async fn find(app: Arc<App>, who: Actor, path: Vec<String>, headers: &HeaderMap,
         return Ok(multistatus(Body::from(format!("{}{}{}", MULTISTATUS.0, response(&path, entry.as_ref(), &find, quota), MULTISTATUS.1))));
     }
     let mut listing = list(&app, &who, &path, 1).await?;
-    let first = format!("{}{}", MULTISTATUS.0, response(&path, listing.folder.as_ref(), &find, quota));
+    let mut first = format!("{}{}", MULTISTATUS.0, response(&path, listing.folder.as_ref(), &find, quota));
     if listing.complete {
-        let items: String = listing.items.iter().map(|entry| item(entry, &path, &find, quota)).collect();
-        return Ok(multistatus(Body::from(first + &items + MULTISTATUS.1)));
+        // As much as waits for a client anyway goes out at once.
+        for entry in &listing.items {
+            if first.len() > PIECE { break }
+            first.push_str(&item(entry, &path, &find, quota));
+        }
+        if first.len() <= PIECE { return Ok(multistatus(Body::from(first + MULTISTATUS.1))) }
     }
-    // More than a page: it takes a place, and is read again as one state, as far as that fits in memory.
-    drop(listing);
+    // Every larger answer takes a place, whatever makes it large. The folder is read again as one state, as far as that
+    // fits in memory, and sent in pieces.
+    drop((listing, first));
     let place = app.listings.place(&who).await.map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     listing = list(&app, &who, &path, LISTING).await?;
     let first = format!("{}{}", MULTISTATUS.0, response(&path, listing.folder.as_ref(), &find, quota));
@@ -651,6 +656,7 @@ mod tests {
         assert!(matches!(ask(many(MAX_NAMES), "urn:x".into()), Ok(Find::Props(names)) if names.len() == MAX_NAMES));
         assert_eq!(ask(many(MAX_NAMES + 1), "urn:x".into()), Err(StatusCode::BAD_REQUEST));
         assert_eq!(ask(many(9), "n".repeat(MAX_NAMES_LENGTH / 8)), Err(StatusCode::BAD_REQUEST));
+        assert_eq!(ask(many(1), "&amp;".repeat(MAX_NAMES_LENGTH / 5 + 1)), Err(StatusCode::BAD_REQUEST), "the length in the answer counts");
         // Naming a property again does not repeat it in the answer.
         assert_eq!(ask("<D:getetag/>".repeat(1000), "urn:x".into()), Ok(Find::Props(vec![Name::dav("getetag")])));
     }

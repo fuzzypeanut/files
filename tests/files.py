@@ -1949,6 +1949,28 @@ def hostile_xml():
         assert len(propfind("many", ["displayname"], who=who)) == 251
     print(f"PASS {HOSTILE} deep, wide, oversized or multiplying XML requests at once are refused or answered")
 
+def hostile_listings():
+    """Folders with fewer items than a page, and answers that nobody reads."""
+    ready()
+    for who in crowd:
+        dav("MKCOL", "few", who=who, expected=201)
+        attack([lambda i=i: dav("MKCOL", f"few/{i}", who=who, expected=201) for i in range(199)])
+    def hold(i):
+        names = "'" * 8000 if i % 2 else "n" * 8000
+        body = f'<?xml version="1.0"?><D:propfind xmlns:D="DAV:" xmlns:x="{names}"><D:prop><x:a/></D:prop></D:propfind>'.encode()
+        link = begin_raw("PROPFIND", "/api/v1/plugins/org.fuzzypeanut.files/dav/few", crowd[i // 2 % 2],
+                         {"Depth": "1", "Content-Length": str(len(body))}, device="webdav")
+        link.sock.sendall(body)
+        return link
+    with Member():
+        links = attack([lambda i=i: hold(i) for i in range(2 * HOSTILE)])
+        time.sleep(20)
+        for link in links:
+            link.close()
+    for who in crowd:
+        assert len(propfind("few", ["displayname"], who=who)) == 200
+    print(f"PASS {2 * HOSTILE} listings of a small folder at once that nobody reads hold up nobody")
+
 def hostile_archives():
     ready()
     data = os.urandom(2 * CHUNK)
@@ -2035,7 +2057,7 @@ def slow_line():
     attack([down for _ in range(6)] + [lambda i=i: up(i) for i in range(6)])
     print("PASS transfers over a slow line finish although others wait for their places")
 
-phases = dict(pool_ready=pool_ready, given_up=given_up, purge_seed=purge_seed, purge_done=purge_done, purge_running=purge_running, depth=depth, depth_seed=depth_seed, listing=listing, slow_line=slow_line, pool=pool, hostile_names=hostile_names, hostile_chunks=hostile_chunks, hostile_held=hostile_held, hostile_xml=hostile_xml,
+phases = dict(hostile_listings=hostile_listings, pool_ready=pool_ready, given_up=given_up, purge_seed=purge_seed, purge_done=purge_done, purge_running=purge_running, depth=depth, depth_seed=depth_seed, listing=listing, slow_line=slow_line, pool=pool, hostile_names=hostile_names, hostile_chunks=hostile_chunks, hostile_held=hostile_held, hostile_xml=hostile_xml,
               hostile_archives=hostile_archives, hostile_readers=hostile_readers, expired_receipt=expired_receipt, personal_retention=personal_retention, personal_withdrawn=personal_withdrawn, external=external, administration=administration, administration_withdrawn=administration_withdrawn, consolidation=consolidation, mismatched=mismatched, overlap=overlap, unclaimed=unclaimed, kept=kept, rescued=rescued, healed=healed, capabilities=capabilities, capabilities_withdrawn=capabilities_withdrawn, used_bytes=used_bytes, sharing=sharing, groups=groups, groups_withdrawn=groups_withdrawn, revisions=revisions, retention=retention,
               retention_applied=retention_applied, quota_override=quota_override, quota_default=quota_default, archives=archives, ui_seed=ui_seed, ui_verify=ui_verify, prepare=prepare, setup=setup, transfer=transfer, structure=structure, isolation=isolation, quota=quota,
               interrupted=interrupted, resumed=resumed, expiring=expiring, expired=expired, performance=performance,
