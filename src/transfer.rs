@@ -198,6 +198,7 @@ async fn received(place: &Place, body: &mut axum::body::BodyDataStream, length: 
     let mut data = bytes::BytesMut::with_capacity(length);
     while let Some(part) = place.client(body.next()).await.ok_or(crate::UNAVAILABLE)? {
         let part = part.map_err(|_| ABORTED)?;
+        place.moved(part.len());
         if data.len() + part.len() > length { return Err(INVALID) }
         data.extend_from_slice(&part);
     }
@@ -220,7 +221,12 @@ pub struct Pieces(tokio::sync::mpsc::Sender<std::io::Result<Bytes>>);
 
 impl Pieces {
     /// `None` ends the answer: the client is gone, or had the place for too long while others waited.
-    pub async fn send(&self, place: &Place, piece: Bytes) -> Option<()> { place.client(self.0.send(Ok(piece))).await?.ok() }
+    pub async fn send(&self, place: &Place, piece: Bytes) -> Option<()> {
+        let length = piece.len();
+        place.client(self.0.send(Ok(piece))).await?.ok()?;
+        place.moved(length);
+        Some(())
+    }
 }
 
 /// A verified chunk as JSON. It is encoded as the client reads it.
@@ -611,6 +617,7 @@ where S: futures::Stream<Item = Result<Bytes, E>> + Unpin
                     place = Some(app.buffers.place(who).await.map_err(|_| crate::UNAVAILABLE)?);
                     buffer.reserve(CHUNK + data.len());
                 }
+                if let Some(place) = &place { place.moved(data.len()) }
                 buffer.extend_from_slice(&data);
                 false
             }

@@ -6,8 +6,10 @@ use tokio::{sync::{AcquireError, OwnedSemaphorePermit, Semaphore}, time::Instant
 use uuid::Uuid;
 use crate::Actor;
 
-/// How long a client may take while somebody waits for its place.
+/// How long a client may take while somebody waits for its place, in addition to the time that its content needs at
+/// SLOWEST bytes a second (about 256 kbit/s). A slow line keeps its place, and a client that stands still loses it.
 const PATIENCE: Duration = Duration::from_secs(30);
+const SLOWEST: usize = 32 * 1024;
 
 type Member = (String, Uuid);
 
@@ -34,7 +36,7 @@ impl Places {
 pub struct Fair { total: Arc<Places>, each: usize, members: Mutex<HashMap<Member, Weak<Places>>> }
 
 /// A place, until it is dropped.
-pub struct Place { _permits: [OwnedSemaphorePermit; 2], own: Arc<Places>, total: Arc<Places>, since: Instant }
+pub struct Place { _permits: [OwnedSemaphorePermit; 2], own: Arc<Places>, total: Arc<Places>, since: Instant, moved: AtomicUsize }
 
 impl Fair {
     pub fn new(total: usize, each: usize) -> Self {
@@ -53,18 +55,25 @@ impl Fair {
             })
         };
         let permits = [own.take().await?, self.total.take().await?];
-        Ok(Place { _permits: permits, own, total: self.total.clone(), since: Instant::now() })
+        Ok(Place { _permits: permits, own, total: self.total.clone(), since: Instant::now(), moved: AtomicUsize::new(0) })
     }
 }
 
 impl Place {
-    /// Waits for STEP, which depends on the client. `None` when the client has had the place for longer than PATIENCE
-    /// and somebody waits for it. While nobody does, a client may be as slow as it likes.
+    /// Counts content that the client has sent or taken.
+    pub fn moved(&self, bytes: usize) { self.moved.fetch_add(bytes, Ordering::Relaxed); }
+
+    fn overdue(&self) -> bool {
+        self.since.elapsed() > PATIENCE + Duration::from_secs_f64(self.moved.load(Ordering::Relaxed) as f64 / SLOWEST as f64)
+    }
+
+    /// Waits for STEP, which depends on the client. `None` when the client has had the place for too long and somebody
+    /// waits for it. While nobody does, a client may be as slow as it likes.
     pub async fn client<F: Future>(&self, step: F) -> Option<F::Output> {
         let mut step = std::pin::pin!(step);
         loop {
             let wanted = [&self.own, &self.total].iter().any(|places| places.waiting.load(Ordering::Relaxed) > 0);
-            if wanted && self.since.elapsed() > PATIENCE { return None }
+            if wanted && self.overdue() { return None }
             if let Ok(done) = tokio::time::timeout(Duration::from_secs(1), step.as_mut()).await { return Some(done) }
         }
     }
@@ -102,6 +111,9 @@ mod tests {
         let mut waiting = std::pin::pin!(fair.place(&other));
         assert!(waiting.as_mut().now_or_never().is_none());
         assert!(place.client(slow()).await.is_none(), "another member waits");
+        place.moved(SLOWEST * 120);
+        assert!(place.client(slow()).await.is_some(), "the client is slow, but makes progress");
+        place.moved.store(0, Ordering::Relaxed);
         place.since = Instant::now();
         assert!(place.client(slow()).await.is_some(), "the client has not had its time yet");
         drop(place);

@@ -213,6 +213,7 @@ SQL
         run_phase pool
         wait "$lock"
     }
+    run_phase slow_line
     for wave in names chunks held xml archives readers; do
         run_phase "hostile_$wave"
         pool_complete || { echo "FAIL connections are missing from the pool after hostile_$wave" >&2; exit 1; }

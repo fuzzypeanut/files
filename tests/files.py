@@ -1933,7 +1933,34 @@ def hostile_readers():
             link.close()
     print(f"PASS {HOSTILE} large downloads at once that nobody reads hold up nobody")
 
-phases = dict(listing=listing, pool=pool, hostile_names=hostile_names, hostile_chunks=hostile_chunks, hostile_held=hostile_held, hostile_xml=hostile_xml,
+def slow_line():
+    """Transfers at 0.5 Mbit/s, more than one member has places for, so that some always wait: all of them finish."""
+    ready()
+    data = os.urandom(CHUNK)
+    node = upload("slow.bin", data, who=other)["id"]
+    path, step = "/api/v1/plugins/org.fuzzypeanut.files", 16 * 1024
+    def pace(begun, done):
+        time.sleep(max(0, begun + done / (64 * 1024) - time.monotonic()))
+    def down():
+        link = begin_raw("GET", f"{path}/content?id={node}", other, {})
+        link.sock.settimeout(300)
+        answer, got, begun = link.getresponse(), b"", time.monotonic()
+        while part := answer.read(step):
+            got += part
+            pace(begun, len(got))
+        assert got == data, len(got)
+    def up(i):
+        link = begin_raw("PUT", f"{path}/dav/slow-{i}.bin", carol, {"Content-Length": str(CHUNK)}, device="webdav")
+        link.sock.settimeout(300)
+        begun = time.monotonic()
+        for offset in range(0, CHUNK, step):
+            link.sock.sendall(data[offset:offset + step])
+            pace(begun, offset + step)
+        assert link.getresponse().status == 201
+    attack([down for _ in range(6)] + [lambda i=i: up(i) for i in range(6)])
+    print("PASS transfers over a slow line finish although others wait for their places")
+
+phases = dict(listing=listing, slow_line=slow_line, pool=pool, hostile_names=hostile_names, hostile_chunks=hostile_chunks, hostile_held=hostile_held, hostile_xml=hostile_xml,
               hostile_archives=hostile_archives, hostile_readers=hostile_readers, expired_receipt=expired_receipt, personal_retention=personal_retention, personal_withdrawn=personal_withdrawn, external=external, administration=administration, administration_withdrawn=administration_withdrawn, consolidation=consolidation, mismatched=mismatched, overlap=overlap, unclaimed=unclaimed, kept=kept, rescued=rescued, healed=healed, capabilities=capabilities, capabilities_withdrawn=capabilities_withdrawn, used_bytes=used_bytes, sharing=sharing, groups=groups, groups_withdrawn=groups_withdrawn, revisions=revisions, retention=retention,
               retention_applied=retention_applied, quota_override=quota_override, quota_default=quota_default, archives=archives, ui_seed=ui_seed, ui_verify=ui_verify, prepare=prepare, setup=setup, transfer=transfer, structure=structure, isolation=isolation, quota=quota,
               interrupted=interrupted, resumed=resumed, expiring=expiring, expired=expired, performance=performance,
