@@ -663,6 +663,7 @@ run_phase personal_withdrawn
 run_phase administration_withdrawn
 run_phase webdav_withdrawn
 if echo "DELETE FROM files_audit;" | as_runtime >/dev/null 2>&1; then echo "FAIL runtime role deleted audit records"; exit 1; fi
+if echo "DELETE FROM _sqlx_migrations WHERE version=0;" | as_runtime >/dev/null 2>&1; then echo "FAIL runtime role may change the applied migrations"; exit 1; fi
 if echo "SELECT 1;" | as_runtime fp_authorization >/dev/null 2>&1; then echo "FAIL runtime role reached another service database"; exit 1; fi
 [ "$(as_owner <<'SQL'
 SELECT count(*) FROM files_audit WHERE outcome !~ '^(success|[0-9]+)$' OR action !~ '^[a-z]+\.[a-z]+$';
