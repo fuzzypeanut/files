@@ -77,6 +77,8 @@ A member override can exceed the organization default. When the server sets a ma
 both the command and the administration page reject larger overrides. Existing overrides
 remain stored and apply again when the server relaxes its maximum.
 
+- Deletion of one organization's data for good, after its uninstallation: [maintenance](maintenance/README.md).
+
 ## Storage administration (PRD 0047)
 
 Open **Files → Storage administration** to manage individual quotas and external folders. Both appear in the organization's settings, or under Server settings for a single workspace. The editor retains its own access check. A settings grant alone cannot open storage records. Diagnosis shows the effective quota and whether a member has an override, even if a server cap applies. It shows only whether the organization has any external folders.
