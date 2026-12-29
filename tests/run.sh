@@ -23,7 +23,7 @@ as_owner() { compose exec -T postgres sh -ec 'PGPASSWORD="$(cat /fixture/second-
 as_admin() { compose exec -T postgres sh -ec 'PGPASSWORD="$(cat /run/fp/admin-password)" psql -X -Atq -U postgres -d fp_files -v ON_ERROR_STOP=1'; }
 as_runtime() { compose exec -T postgres sh -ec 'PGPASSWORD="$(cat /fixture/second-runtime)" psql -X -Atq -U fp_files_r -d "${1:-fp_files}" -v ON_ERROR_STOP=1' sh "$@"; }
 cleanup() {
-    docker rm -f "$project-files" "$project-files-second" "$project-authorization" "$project-storage" "$project-host" "$project-identity" >/dev/null 2>&1 || true
+    docker rm -f "$project-files" "$project-files-second" "$project-remove" "$project-authorization" "$project-storage" "$project-host" "$project-identity" >/dev/null 2>&1 || true
     compose down --volumes >/dev/null 2>&1 || true
     docker volume rm "$volume" >/dev/null 2>&1 || true
     docker run --rm --network none -v "$root:/fixture" --entrypoint sh "$postgres" -ec 'find /fixture -mindepth 1 -delete'
@@ -263,7 +263,7 @@ SQL
     # After the last organization's uninstallation no service runs.
     docker stop "$project-files" >/dev/null
     remove_content() {
-        docker run --rm --network "$network" --read-only --cap-drop ALL --security-opt no-new-privileges \
+        docker run --rm --name "$project-remove" --network "$network" --read-only --cap-drop ALL --security-opt no-new-privileges \
             -v "$root/client:/fixture:ro" -e FP_DATABASE_URL_FILE=/fixture/files-runtime \
             -v "$root/client/files-storage-credential:/run/fp/application/secrets/files-storage-credential:ro" \
             -v "$root/client/files-object-storage.json:/run/fp/application/egress/files-object-storage.json:ro" \
@@ -273,11 +273,27 @@ SQL
     answer=$(purge 1 org-first)
     [[ "$answer" == fp.retained-purge.v1/waiting/5 ]] || { echo "FAIL answer while content is in storage: $answer"; exit 1; }
     if rows org-first | grep -v '^blob|' | grep -vE '\|0$'; then echo "FAIL rows of the purged organization remain"; exit 1; fi
+    # An interruption after content was removed and before its record was.
+    echo "BEGIN; SELECT FROM blob WHERE organization='org-first' FOR UPDATE; SELECT pg_sleep(30); COMMIT;" | as_owner >/dev/null &
+    lock=$!
+    sleep 3
+    remove_content org-first >/dev/null 2>&1 &
+    interrupted=$!
+    for _ in $(seq 40); do
+        waiting=$(echo "SELECT count(*) FROM pg_stat_activity WHERE usename='fp_files_r' AND wait_event_type='Lock' AND query LIKE 'DELETE FROM blob%';" | as_admin)
+        [ "$waiting" = 1 ] && break
+        sleep 0.5
+    done
+    [ "$waiting" = 1 ] || { echo "FAIL remove-content did not reach a record"; exit 1; }
+    docker kill "$project-remove" >/dev/null
+    if wait "$interrupted"; then echo "FAIL remove-content was not interrupted"; exit 1; fi
+    wait "$lock"
+    [[ "$(purge 1 org-first)" == fp.retained-purge.v1/waiting/[45] ]] || { echo "FAIL answer after an interruption"; exit 1; }
     # Content on a destination that is not approved stays, and with it the answer.
     echo "INSERT INTO blob (id,organization,owner,size,chunk_size,chunks,state,store)
         VALUES (gen_random_uuid(),'org-first',gen_random_uuid(),0,1,0,'deleting','withdrawn');" | as_owner >/dev/null
     if answer=$(remove_content org-first 2>&1); then echo "FAIL content on a withdrawn destination was passed over"; exit 1; fi
-    [[ "$answer" == *'{"left":1,"organization":"org-first","removed":5}'* && "$answer" == *'not approved: withdrawn'* ]] || { echo "FAIL answer of remove-content: $answer"; exit 1; }
+    [[ "$answer" == *'{"left":1,"organization":"org-first","removed":'[45]'}'* && "$answer" == *'not approved: withdrawn'* ]] || { echo "FAIL answer of remove-content: $answer"; exit 1; }
     [ "$(purge 1 org-first)" = fp.retained-purge.v1/waiting/1 ] || { echo "FAIL the purge does not wait for content on a withdrawn destination"; exit 1; }
     echo "DELETE FROM blob WHERE store='withdrawn';" | as_owner >/dev/null
     [ "$(remove_content org-first)" = '{"left":0,"organization":"org-first","removed":0}' ] || { echo "FAIL remove-content after everything is gone"; exit 1; }
