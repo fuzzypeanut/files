@@ -336,6 +336,7 @@ if [ "${FP_TEST_SUITE:-api}" = hostile ]; then
     [[ "$(docker inspect "$project-files" --format '{{.HostConfig.Memory}} {{.HostConfig.MemorySwap}}')" == "$((limit * 1048576)) $((limit * 1048576))" ]] \
         || { echo "FAIL the test container does not have the declared limit of $limit MiB" >&2; exit 1; }
     run_phase slow_line
+    run_phase standing_still
     for wave in names chunks held xml listings archives readers; do
         run_phase "hostile_$wave"
         pool_complete || { echo "FAIL connections are missing from the pool after hostile_$wave" >&2; exit 1; }

@@ -7,7 +7,8 @@ use uuid::Uuid;
 use crate::Actor;
 
 /// How long a client may take while somebody waits for its place, in addition to the time that its content needs at
-/// SLOWEST bytes a second (about 256 kbit/s). A slow line keeps its place, and a client that stands still loses it.
+/// SLOWEST bytes a second (about 256 kbit/s). A slow line keeps its place. A client that stands still for PATIENCE loses
+/// it, however much it transferred before.
 const PATIENCE: Duration = Duration::from_secs(30);
 const SLOWEST: usize = 32 * 1024;
 
@@ -63,17 +64,18 @@ impl Place {
     /// Counts content that the client has sent or taken.
     pub fn moved(&self, bytes: usize) { self.moved.fetch_add(bytes, Ordering::Relaxed); }
 
-    fn overdue(&self) -> bool {
-        self.since.elapsed() > PATIENCE + Duration::from_secs_f64(self.moved.load(Ordering::Relaxed) as f64 / SLOWEST as f64)
+    /// BEGUN is when the client was last asked for something, or offered something.
+    fn overdue(&self, begun: Instant) -> bool {
+        begun.elapsed() > PATIENCE || self.since.elapsed() > PATIENCE + Duration::from_secs_f64(self.moved.load(Ordering::Relaxed) as f64 / SLOWEST as f64)
     }
 
     /// Waits for STEP, which depends on the client. `None` when the client has had the place for too long and somebody
     /// waits for it. While nobody does, a client may be as slow as it likes.
     pub async fn client<F: Future>(&self, step: F) -> Option<F::Output> {
-        let mut step = std::pin::pin!(step);
+        let (mut step, begun) = (std::pin::pin!(step), Instant::now());
         loop {
             let wanted = [&self.own, &self.total].iter().any(|places| places.waiting.load(Ordering::Relaxed) > 0);
-            if wanted && self.overdue() { return None }
+            if wanted && self.overdue(begun) { return None }
             if let Ok(done) = tokio::time::timeout(Duration::from_secs(1), step.as_mut()).await { return Some(done) }
         }
     }
@@ -113,6 +115,7 @@ mod tests {
         assert!(place.client(slow()).await.is_none(), "another member waits");
         place.moved(SLOWEST * 120);
         assert!(place.client(slow()).await.is_some(), "the client is slow, but makes progress");
+        assert!(place.overdue(Instant::now() - PATIENCE * 2), "the client stands still after much progress");
         place.moved.store(0, Ordering::Relaxed);
         place.since = Instant::now();
         assert!(place.client(slow()).await.is_some(), "the client has not had its time yet");
