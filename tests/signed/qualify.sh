@@ -276,7 +276,9 @@ jq -e --arg root "$FP_SECRETS_DIR/application-inputs/$scope" --arg storagenet "$
     and ([$c.NetworkSettings.Networks[].NetworkID] | sort) == ([$storagenet, $externalnet, $connected] | sort)
     and $c.HostConfig.ReadonlyRootfs and $c.Config.User == "999:999"' <<<"$inspection" >/dev/null
 key_value=$(jq -er .secretAccessKey "$FP_SECRETS_DIR/application-inputs/$scope/secret.files-storage-credential")
-if dc logs --no-color controller activator 2>&1 | grep -q "$key_value"; then echo "Secret value appeared in controller logs" >&2; exit 1; fi
+# All logs are read first. In a pipeline, grep -q stops at a match, and the failed writer would then hide the leak.
+logs=$(dc logs --no-color controller activator 2>&1)
+if grep -F -- "$key_value" <<<"$logs" >/dev/null; then echo "Secret value appeared in controller logs" >&2; exit 1; fi
 if grep -rq "$key_value" "$state/intent-$org.json" "$FP_SECRETS_DIR/packages" "$FP_SECRETS_DIR/operator/files-manifest.json"; then echo "Secret value in package or intent" >&2; exit 1; fi
 pass "approved inputs mounted read-only at /run/fp/application, exactly the connected and approved egress networks attached, and the storage secret absent from manifest, intent and controller logs"
 for attempt in $(seq 1 30); do
