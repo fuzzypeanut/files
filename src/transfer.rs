@@ -189,7 +189,7 @@ pub async fn status(State(app): State<Arc<App>>, headers: HeaderMap, Query(targe
 pub struct Part { id: Uuid, offset: i64, sha256: String }
 
 fn digest_param(value: &str) -> Result<Vec<u8>, Fault> {
-    if value.len() != 64 { return Err(INVALID) }
+    if value.len() != 64 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) { return Err(INVALID) }
     (0..32).map(|i| u8::from_str_radix(&value[i * 2..i * 2 + 2], 16).map_err(|_| INVALID)).collect()
 }
 
@@ -612,6 +612,8 @@ mod tests {
         assert_eq!(range(Some("bytes=8-100"), 10), Ok(Some((8, 9))));
         for bad in ["bytes=10-", "bytes=4-2", "bytes=0-1,3-4", "items=0-1", "bytes=-0"] { assert!(range(Some(bad), 10).is_err(), "{bad}") }
         assert_eq!(digest_param(&"ab".repeat(32)).unwrap().len(), 32);
-        assert!(digest_param("zz").is_err());
+        for bad in ["zz".into(), "zz".repeat(32), "+a".repeat(32), "é".repeat(32), format!("a{}a", "é".repeat(31))] {
+            assert!(digest_param(&bad).is_err(), "{bad}");
+        }
     }
 }
