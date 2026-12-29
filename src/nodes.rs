@@ -119,8 +119,18 @@ pub fn valid_source(source: Option<Source>) -> Result<(Option<String>, Option<St
     Ok((Some(source.provider), Some(label)))
 }
 
-/// Names are a single path segment: no separators, controls, `.` or `..`, at most 255 bytes, trimmed.
+/// A new name is a valid segment without characters that change the direction of the text around them: they are
+/// invisible, and a file could seem to have another ending. The marks that right-to-left names use are allowed.
 pub fn valid_name(name: &str) -> Result<String, Fault> {
+    let name = segment(name)?;
+    if name.contains(|c| matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')) {
+        return Err(Fault(StatusCode::BAD_REQUEST, "INVALID_NAME", "This name contains invisible characters that change the direction of text."));
+    }
+    Ok(name)
+}
+
+/// Names are a single path segment: no separators, controls, `.` or `..`, at most 255 bytes, trimmed.
+pub fn segment(name: &str) -> Result<String, Fault> {
     let name = name.trim();
     let bad = Fault(StatusCode::BAD_REQUEST, "INVALID_NAME", "Names cannot be empty, contain / or \\, or be . or ..");
     if name.is_empty() || name.len() > 255 || name == "." || name == ".." || name.chars().any(|c| c == '/' || c == '\\' || c.is_control()) {
@@ -894,6 +904,11 @@ mod tests {
     fn names_and_numbering() {
         for bad in ["", " ", ".", "..", "a/b", "a\\b", "x\u{0}", "tab\there", &"x".repeat(256)] { assert!(valid_name(bad).is_err(), "{bad:?}") }
         assert_eq!(valid_name("  Report.pdf ").unwrap(), "Report.pdf");
+        for hidden in ["a\u{202e}fdp.exe", "\u{2066}a.txt"] {
+            assert!(valid_name(hidden).is_err());
+            assert_eq!(segment(hidden).unwrap(), hidden, "an item from before keeps its name and stays reachable");
+        }
+        assert!(valid_name("\u{200f}a.txt").is_ok());
         assert_eq!(numbered("Report.pdf", 2), "Report (2).pdf");
         assert_eq!(numbered(".bashrc", 1), ".bashrc (1)");
         assert_eq!(numbered("Archive", 3), "Archive (3)");

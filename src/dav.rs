@@ -121,7 +121,7 @@ async fn container(conn: &mut PgConnection, who: &Actor, segments: &[String]) ->
 /// not be found again under the path the client used.
 fn segment(raw: &str) -> Result<String, StatusCode> {
     let name = percent_decode_str(raw).decode_utf8().map_err(|_| StatusCode::BAD_REQUEST)?.into_owned();
-    match nodes::valid_name(&name) {
+    match nodes::segment(&name) {
         Ok(valid) if valid == name => Ok(name),
         _ => Err(StatusCode::BAD_REQUEST),
     }
@@ -495,6 +495,7 @@ async fn put(app: Arc<App>, who: &Actor, path: &[String], headers: &HeaderMap, b
         return Err(StatusCode::PRECONDITION_FAILED);
     }
     if headers.contains_key(header::CONTENT_RANGE) { return Err(StatusCode::BAD_REQUEST) }
+    if existing.is_none() { nodes::valid_name(name)?; }
     let declared = match single(headers, "content-length") {
         Some(value) => Some(value.parse::<i64>().map_err(|_| StatusCode::BAD_REQUEST)?),
         None => None,
@@ -535,6 +536,7 @@ async fn relocate(app: &App, who: &Actor, path: &[String], headers: &HeaderMap, 
     let overwrite = match single(headers, "overwrite") { None | Some("T") => true, Some("F") => false, _ => return Err(StatusCode::BAD_REQUEST) };
     if path.is_empty() { return Err(StatusCode::FORBIDDEN) }
     let (name, parent_path) = target.split_last().ok_or(StatusCode::FORBIDDEN)?;
+    if path.last() != Some(name) { nodes::valid_name(name)?; }
     let mut tx = app.db.begin().await.map_err(Fault::from)?;
     let source = resolve(&mut tx, who, path).await?.ok_or(StatusCode::FORBIDDEN)?;
     let parent = container(&mut tx, who, parent_path).await?;
@@ -578,6 +580,7 @@ async fn lock(app: Arc<App>, who: &Actor, path: &[String], headers: &HeaderMap, 
         Ok(entry) => (StatusCode::OK, entry.as_ref().is_none_or(Entry::folder)),
         Err(StatusCode::NOT_FOUND) if fresh => {
             let (name, parent_path) = path.split_last().ok_or(StatusCode::NOT_FOUND)?;
+            nodes::valid_name(name)?;
             let parent = container(&mut *app.db.acquire().await.map_err(Fault::from)?, who, parent_path).await?;
             let empty = futures::stream::empty::<Result<Bytes, std::convert::Infallible>>();
             transfer::receive(app.clone(), who, parent, None, name, Some(0), empty).await?;
@@ -589,8 +592,8 @@ async fn lock(app: Arc<App>, who: &Actor, path: &[String], headers: &HeaderMap, 
     let scope = if shared { "shared" } else { "exclusive" };
     let body = format!("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<D:prop xmlns:D=\"DAV:\"><D:lockdiscovery><D:activelock>\
         <D:locktype><D:write/></D:locktype><D:lockscope><D:{scope}/></D:lockscope><D:depth>{depth}</D:depth>\
-        <D:timeout>Second-3600</D:timeout><D:locktoken><D:href>{token}</D:href></D:locktoken>\
-        <D:lockroot><D:href>{}</D:href></D:lockroot></D:activelock></D:lockdiscovery></D:prop>", xml(&href(path, collection)));
+        <D:timeout>Second-3600</D:timeout><D:locktoken><D:href>{}</D:href></D:locktoken>\
+        <D:lockroot><D:href>{}</D:href></D:lockroot></D:activelock></D:lockdiscovery></D:prop>", xml(&token), xml(&href(path, collection)));
     let mut response = (code, [(header::CONTENT_TYPE, "application/xml; charset=utf-8")], body).into_response();
     if fresh { response.headers_mut().insert("lock-token", format!("<{token}>").parse().map_err(|_| StatusCode::BAD_REQUEST)?); }
     Ok(response)

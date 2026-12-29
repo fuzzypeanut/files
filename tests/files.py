@@ -266,7 +266,7 @@ def setup():
     docs = api("POST", "/folders", dict(parent="root", name="Documents"), expected=201)
     assert docs["kind"] == "folder" and docs["revision"] == 1 and docs["preview"] is None
     assert api("POST", "/folders", dict(parent="root", name="documents"), expected=409)["code"] == "NAME_TAKEN"
-    for bad in ("a/b", "..", ".", "", " ", "x\\y", "tab\tname", "x" * 256):
+    for bad in ("a/b", "..", ".", "", " ", "x\\y", "tab\tname", "x" * 256, f"a{chr(0x202e)}fdp.exe"):
         assert api("POST", "/folders", dict(parent="root", name=bad), expected=400)["code"] in ("INVALID_NAME", "INVALID_REQUEST"), bad
     nested = api("POST", "/folders", dict(parent=docs["id"], name="Reports"), expected=201)
     deep = api("POST", "/folders", dict(parent=nested["id"], name="2026"), expected=201)
@@ -1418,6 +1418,12 @@ def webdav():
     assert lock_token.startswith("<opaquelocktoken:") and lock_token[1:-1].encode() in payload and b"lockdiscovery" in payload
     status, _, payload = dav("LOCK", path_of(folder, "big.bin"), headers={"If": f"({lock_token})"}, expected=200)
     assert lock_token[1:-1].encode() in payload
+    status, _, payload = dav("LOCK", path_of(folder, "big.bin"), headers={"If": "(<opaquelocktoken:a&b>)"}, expected=200)
+    assert ET.fromstring(payload).find(".//{DAV:}locktoken/{DAV:}href").text == "opaquelocktoken:a&b"
+    hidden = f"a{chr(0x202e)}fdp.exe"
+    for method, body in ("PUT", b"x"), ("MKCOL", None), ("LOCK", lockinfo):
+        dav(method, path_of(folder, hidden), body, expected=400)
+    dav("MOVE", path_of(folder, "big.bin"), headers={"Destination": href(folder, hidden)}, expected=400)
     dav("LOCK", path_of(folder, "new from lock.txt"), lockinfo, {"Content-Type": "application/xml"}, expected=201)
     assert node_named("new from lock.txt", made["id"])["size"] == 0
     dav("UNLOCK", path_of(folder, "big.bin"), headers={"Lock-Token": lock_token}, expected=204)

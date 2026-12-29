@@ -15,7 +15,7 @@ const messages: Record<string, string> = {
   OPERATION_DENIED: 'You no longer have access to perform this operation.',
   NAME_TAKEN: 'An item with this name already exists here.',
   TOO_DEEP: 'Folders can be at most 250 levels deep.',
-  INVALID_NAME: 'Names cannot be empty, contain / or \\, or be . or ..',
+  INVALID_NAME: 'Names cannot be empty, contain / or \\, contain invisible characters that change the direction of text, or be . or ..',
   INVALID_MOVE: 'A folder cannot be moved or copied into itself.',
   STALE_REVISION: 'This item changed in another window. Refresh and try again.',
   QUOTA_EXCEEDED: 'There is not enough storage space left.',
