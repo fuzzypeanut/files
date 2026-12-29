@@ -1636,6 +1636,61 @@ def external():
     wait(lambda: not external_objects(), "removal of the deleted external folder's content", 120)
     print("PASS E-15 deleting an external folder removes its grants and items, and its content leaves the bucket")
 
+def listing():
+    """A listing is one state of the folder, or ends with an error. run.sh wrote the folders few (1,500 items, which fit
+    in one snapshot) and many (12,000 items with long names, which do not)."""
+    ready()
+    body = b'<?xml version="1.0"?><D:propfind xmlns:D="DAV:"><D:prop><D:displayname/></D:prop></D:propfind>'
+    def names(folder, change=lambda: None):
+        """The names in the folder. CHANGE happens after the answer has begun. None if the answer has no end."""
+        link = begin_raw("PROPFIND", f"/api/v1/plugins/org.fuzzypeanut.files/dav/{folder}", alice, {"Depth": "1", "Content-Length": str(len(body))}, device="webdav")
+        try:
+            link.sock.sendall(body)
+            answer = link.getresponse()
+            assert answer.status == 207, answer.status
+            data = answer.read(1000)
+            change()
+            try:
+                data += answer.read()
+            except (http.client.IncompleteRead, OSError):
+                return None
+        finally:
+            link.close()
+        found = [name.text for name in ET.fromstring(data).iter("{DAV:}displayname")][1:]
+        assert len(found) == len(set(found)), "an item is listed twice"
+        return set(found)
+    prefixes = dict(few="item ", many="\U0001f600" * 60)
+    few, many = ({f"{prefixes[folder]}{i:05}" for i in range(1, count + 1)} for folder, count in (("few", 1500), ("many", 12000)))
+    assert names("few") == few and names("many", lambda: time.sleep(3)) == many
+    for folder, items in ("few", few), ("many", many):
+        first, last = min(items), max(items)
+        for old, new in (last, prefixes[folder] + "00000"), (first, prefixes[folder] + "99999"):
+            seen = names(folder, lambda: dav("MOVE", f"{folder}/{quote(old)}", headers={"Destination": href(folder, new, folder=True)}, expected=201))
+            assert seen == (items if folder == "few" else None), (folder, seen and len(seen))
+            items = items - {old} | {new}
+            assert names(folder) == items
+        seen = names(folder, lambda: dav("DELETE", folder, expected=204))
+        assert seen == (items if folder == "few" else None), (folder, seen and len(seen))
+    print("PASS a listing whose folder changes while it is read shows one state, or ends with an error if the folder is very large")
+    dav("MKCOL", "busy", expected=201)
+    attack([lambda i=i: dav("MKCOL", f"busy/{i}", expected=201) for i in range(400)])
+    stop = threading.Event()
+    def change():
+        old = "0"
+        while not stop.is_set():
+            new = f"changed {time.time()}"
+            dav("MOVE", f"busy/{quote(old)}", headers={"Destination": href("busy", new, folder=True)}, expected=201)
+            old = new
+    with concurrent.futures.ThreadPoolExecutor(1) as pool:
+        changing = pool.submit(change)
+        try:
+            for _ in range(10):
+                assert len(names("busy")) == 400
+        finally:
+            stop.set()
+        changing.result()
+    print("PASS a folder that changes all the time still has complete listings")
+
 # ---- Many hostile requests at once ----------------------------------------------------------------------------------
 
 HOSTILE = 48
@@ -1878,7 +1933,7 @@ def hostile_readers():
             link.close()
     print(f"PASS {HOSTILE} large downloads at once that nobody reads hold up nobody")
 
-phases = dict(pool=pool, hostile_names=hostile_names, hostile_chunks=hostile_chunks, hostile_held=hostile_held, hostile_xml=hostile_xml,
+phases = dict(listing=listing, pool=pool, hostile_names=hostile_names, hostile_chunks=hostile_chunks, hostile_held=hostile_held, hostile_xml=hostile_xml,
               hostile_archives=hostile_archives, hostile_readers=hostile_readers, expired_receipt=expired_receipt, personal_retention=personal_retention, personal_withdrawn=personal_withdrawn, external=external, administration=administration, administration_withdrawn=administration_withdrawn, consolidation=consolidation, mismatched=mismatched, overlap=overlap, unclaimed=unclaimed, kept=kept, rescued=rescued, healed=healed, capabilities=capabilities, capabilities_withdrawn=capabilities_withdrawn, used_bytes=used_bytes, sharing=sharing, groups=groups, groups_withdrawn=groups_withdrawn, revisions=revisions, retention=retention,
               retention_applied=retention_applied, quota_override=quota_override, quota_default=quota_default, archives=archives, ui_seed=ui_seed, ui_verify=ui_verify, prepare=prepare, setup=setup, transfer=transfer, structure=structure, isolation=isolation, quota=quota,
               interrupted=interrupted, resumed=resumed, expiring=expiring, expired=expired, performance=performance,

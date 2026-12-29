@@ -10,7 +10,6 @@ use std::sync::Arc;
 use axum::{body::{Body, Bytes, to_bytes}, extract::{Request, State}, http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response}};
 use chrono::{DateTime, Utc};
-use futures::StreamExt;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use quick_xml::{NsReader, events::Event, name::ResolveResult};
 use serde_json::json;
@@ -26,7 +25,7 @@ const XML_LIMIT: usize = 64 * 1024;
 /// every item.
 const MAX_NAMES: usize = 128;
 const MAX_NAMES_LENGTH: usize = 8 * 1024;
-/// A listing is read from the database in pages of this many items and sent in pieces of about this many bytes.
+/// A listing is read from the database in pages of this many items, and sent in pieces of about this many bytes.
 const PAGE: i64 = 200;
 const PIECE: usize = 64 * 1024;
 /// Path segments are encoded except for unreserved characters.
@@ -59,13 +58,22 @@ struct Entry {
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
     checksum: Option<Vec<u8>>,
+    /// A hash of everything above.
+    state: i64,
 }
 
-const ENTRY: &str = "n.id, n.kind, n.name, n.name_key, n.size, n.content_type, n.created_at, n.updated_at, b.checksum
-    FROM node n LEFT JOIN blob b ON b.id = n.blob";
+macro_rules! state { () => {
+    "hashtextextended(concat_ws('/', n.id, n.revision, n.kind, n.size, n.content_type, n.created_at, n.updated_at, b.checksum, n.name), 0)"
+} }
+const STATE: &str = state!();
+const ENTRY: &str = concat!("n.id, n.kind, n.name, n.name_key, n.size, n.content_type, n.created_at, n.updated_at, b.checksum, ", state!(), " AS state
+    FROM node n LEFT JOIN blob b ON b.id = n.blob");
 
 impl Entry {
     fn folder(&self) -> bool { self.kind == "folder" }
+    fn memory(&self) -> usize {
+        std::mem::size_of::<Entry>() + self.kind.len() + self.name.len() + self.name_key.len() + self.content_type.len() + self.checksum.as_ref().map_or(0, Vec::len)
+    }
     /// The same strong validator the content API sends: the file's chunked SHA-256.
     fn etag(&self) -> Option<String> { self.checksum.as_deref().map(|sum| format!("\"{}\"", hex(sum))) }
 }
@@ -342,34 +350,58 @@ async fn handle(app: Arc<App>, request: Request) -> Dav {
     }
 }
 
-/// The rest of a listing: the items that are read and not sent yet, and where to read on.
-struct Listing { app: Arc<App>, who: Actor, path: Vec<String>, find: Find, quota: (i64, i64), folder: Option<Uuid>,
-    items: std::vec::IntoIter<Entry>, last: Option<Entry>, complete: bool }
+/// Bounds listings that are larger than a page: for the whole service, and for one member.
+pub const LISTINGS: (usize, usize) = (8, 2);
+/// About the memory of the items of one listing.
+const LISTING: usize = 4 * 1024 * 1024;
 
-impl Listing {
-    /// The next piece of the answer. A client that reads slowly holds one page and one piece, and no connection.
-    async fn piece(mut self) -> Result<Option<(String, Self)>, std::io::Error> {
-        let failed = || std::io::Error::other("listing unavailable");
-        let mut out = String::new();
-        while out.len() < PIECE && !self.complete {
-            let Some(item) = self.items.next() else {
-                let mut conn = self.app.db.acquire().await.map_err(|_| failed())?;
-                let page = children(&mut conn, &self.who, self.folder, self.last.as_ref()).await.map_err(|_| failed())?;
-                self.complete = page.is_empty();
-                if self.complete { out.push_str(MULTISTATUS.1) }
-                self.last = page.last().cloned().or(self.last);
-                self.items = page.into_iter();
-                continue;
-            };
-            self.path.push(item.name.clone());
-            out.push_str(&response(&self.path, Some(&item), &self.find, self.quota));
-            self.path.pop();
-        }
-        Ok((!out.is_empty()).then_some((out, self)))
+/// A folder as one state of the database.
+struct Listing { folder: Option<Entry>, items: Vec<Entry>, complete: bool }
+
+/// Reads the folder at PATH and its items, up to about LIMIT bytes of them, in one snapshot. The connection is free
+/// before anything is sent, so it never waits for the client.
+async fn list(app: &App, who: &Actor, path: &[String], limit: usize) -> Result<Listing, StatusCode> {
+    let mut tx = app.db.begin().await.map_err(Fault::from)?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY").execute(&mut *tx).await.map_err(Fault::from)?;
+    let folder = resolve(&mut tx, who, path).await?;
+    let mut listing = Listing { items: Vec::new(), complete: folder.as_ref().is_some_and(|entry| !entry.folder()), folder };
+    let mut length = 0;
+    while !listing.complete && length < limit {
+        let page = children(&mut tx, who, listing.folder.as_ref().map(|entry| entry.id), listing.items.last()).await?;
+        listing.complete = (page.len() as i64) < PAGE;
+        length += page.iter().map(Entry::memory).sum::<usize>();
+        listing.items.extend(page);
     }
+    Ok(listing)
+}
+
+/// Which items were sent: their number, and the combination of their states.
+#[derive(Default, PartialEq, Debug)]
+struct Sent { count: i64, states: i64 }
+
+impl Sent {
+    fn add(&mut self, entry: &Entry) { self.count += 1; self.states ^= entry.state; }
+}
+
+/// Whether PATH still leads to FOLDER, and its items are now exactly those that were sent.
+async fn unchanged(app: &App, who: &Actor, path: &[String], folder: Option<&Entry>, sent: &Sent) -> Result<bool, StatusCode> {
+    let mut tx = app.db.begin().await.map_err(Fault::from)?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY").execute(&mut *tx).await.map_err(Fault::from)?;
+    let now = resolve(&mut tx, who, path).await?;
+    if now.as_ref().map(|entry| (entry.id, entry.state)) != folder.map(|entry| (entry.id, entry.state)) { return Ok(false) }
+    let place = if folder.is_some() { "n.parent = $3" } else { "n.parent IS NULL AND $3::uuid IS NULL" };
+    let (count, states): (i64, i64) = sqlx::query_as(&format!("SELECT count(*), coalesce(bit_xor({STATE}), 0)
+            FROM node n LEFT JOIN blob b ON b.id = n.blob WHERE n.organization=$1 AND n.owner=$2 AND {place}
+            AND n.trashed_at IS NULL AND n.kind IN ('folder','file')"))
+        .bind(&who.organization).bind(who.id).bind(folder.map(|entry| entry.id)).fetch_one(&mut *tx).await.map_err(Fault::from)?;
+    Ok(*sent == Sent { count, states })
 }
 
 async fn find(app: Arc<App>, who: Actor, path: Vec<String>, headers: &HeaderMap, body: Body) -> Dav {
+    let item = |entry: &Entry, path: &[String], find: &Find, quota| {
+        let path: Vec<String> = path.iter().chain([&entry.name]).cloned().collect();
+        response(&path, Some(entry), find, quota)
+    };
     let depth = match single(headers, "depth") {
         Some("0") => 0,
         Some("1") => 1,
@@ -377,15 +409,42 @@ async fn find(app: Arc<App>, who: Actor, path: Vec<String>, headers: &HeaderMap,
     };
     let find = propfind(&read_small(body).await?)?;
     // One connection at a time: requests that each hold one and wait for another would stop one another.
-    let entry = { resolve(&mut *app.db.acquire().await.map_err(Fault::from)?, &who, &path).await? };
     let quota = standing(&app, &who).await?;
-    let first = format!("{}{}", MULTISTATUS.0, response(&path, entry.as_ref(), &find, quota));
-    if depth == 0 || entry.as_ref().is_some_and(|entry| !entry.folder()) {
-        return Ok(multistatus(Body::from(first + MULTISTATUS.1)));
+    if depth == 0 {
+        let entry = { resolve(&mut *app.db.acquire().await.map_err(Fault::from)?, &who, &path).await? };
+        return Ok(multistatus(Body::from(format!("{}{}{}", MULTISTATUS.0, response(&path, entry.as_ref(), &find, quota), MULTISTATUS.1))));
     }
-    let listing = Listing { app, who, path, find, quota, folder: entry.map(|entry| entry.id), items: Vec::new().into_iter(), last: None, complete: false };
-    let first = futures::stream::once(std::future::ready(Ok(first)));
-    Ok(multistatus(Body::from_stream(first.chain(futures::stream::try_unfold(listing, Listing::piece)))))
+    let mut listing = list(&app, &who, &path, 1).await?;
+    let first = format!("{}{}", MULTISTATUS.0, response(&path, listing.folder.as_ref(), &find, quota));
+    if listing.complete {
+        let items: String = listing.items.iter().map(|entry| item(entry, &path, &find, quota)).collect();
+        return Ok(multistatus(Body::from(first + &items + MULTISTATUS.1)));
+    }
+    // More than a page: it takes a place, and is read again as one state, as far as that fits in memory.
+    drop(listing);
+    let place = app.listings.place(&who).await.map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    listing = list(&app, &who, &path, LISTING).await?;
+    let first = format!("{}{}", MULTISTATUS.0, response(&path, listing.folder.as_ref(), &find, quota));
+    Ok(multistatus(transfer::pieces(move |to| async move {
+        let Listing { folder, mut items, complete } = listing;
+        let (mut out, mut sent, mut last) = (first, Sent::default(), complete);
+        loop {
+            for entry in &items {
+                sent.add(entry);
+                out.push_str(&item(entry, &path, &find, quota));
+                if out.len() >= PIECE { to.send(&place, std::mem::take(&mut out).into()).await?; }
+            }
+            if last { break }
+            let mut conn = app.db.acquire().await.ok()?;
+            items = children(&mut conn, &who, folder.as_ref().map(|entry| entry.id), items.last()).await.ok()?;
+            last = (items.len() as i64) < PAGE;
+        }
+        // Items that were read later belong to a later state. Without this check a client could take an item that was
+        // moved in between for deleted. An answer without its end is an error for the client, which asks again.
+        if !complete && !unchanged(&app, &who, &path, folder.as_ref(), &sent).await.ok()? { return None }
+        out.push_str(MULTISTATUS.1);
+        to.send(&place, out.into()).await
+    })))
 }
 
 /// Files keeps no dead properties: every change is refused per property (RFC 4918 §9.2).
@@ -596,7 +655,7 @@ mod tests {
     #[test]
     fn responses_list_found_and_missing_properties() {
         let now = Utc::now();
-        let file = Entry { id: Uuid::nil(), kind: "file".into(), name: "a & b.txt".into(), name_key: "a & b.txt".into(), size: 5, content_type: "text/plain".into(),
+        let file = Entry { id: Uuid::nil(), kind: "file".into(), name: "a & b.txt".into(), name_key: "a & b.txt".into(), state: 0, size: 5, content_type: "text/plain".into(),
             created_at: now, updated_at: now, checksum: Some(vec![0xab; 32]) };
         let folder = Entry { kind: "folder".into(), checksum: None, ..file.clone() };
         let path = ["a & b.txt".to_owned()];

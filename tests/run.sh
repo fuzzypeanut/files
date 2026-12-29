@@ -174,6 +174,20 @@ SQL
     exit 0
 fi
 
+# WebDAV listings of folders that change while they are read.
+if [ "${FP_TEST_SUITE:-api}" = listing ]; then
+    as_owner >/dev/null <<'SQL'
+WITH folder AS (INSERT INTO node (organization,owner,id,kind,name,name_key)
+    SELECT 'org-first','bffffa2f-48e8-4113-9d7c-d0c24c34b64e',gen_random_uuid(),'folder',name,name FROM unnest('{few,many}'::text[]) name RETURNING id, name),
+item AS (SELECT folder.id, 'item ' || lpad(i::text,5,'0') AS name FROM folder, generate_series(1,1500) i WHERE folder.name='few'
+    UNION ALL SELECT folder.id, repeat(U&'\+01F600',60) || lpad(i::text,5,'0') FROM folder, generate_series(1,12000) i WHERE folder.name='many')
+INSERT INTO node (organization,owner,id,parent,kind,name,name_key)
+    SELECT 'org-first','bffffa2f-48e8-4113-9d7c-d0c24c34b64e',gen_random_uuid(),id,'folder',name,name FROM item;
+SQL
+    run_phase listing
+    exit 0
+fi
+
 # Many hostile requests at once, within the memory that the package declares (package.py: memoryMiB).
 if [ "${FP_TEST_SUITE:-api}" = hostile ]; then
     limit=$(sed -n 's/.*"memoryMiB": \([0-9]*\).*/\1/p' package.py)

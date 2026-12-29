@@ -59,6 +59,8 @@ pub struct App {
     /// The memory for content that arrives from clients or waits for them: a place is one chunk. It is taken before the
     /// content is read, and given back when the client has sent or read it.
     pub buffers: fair::Fair,
+    /// Large WebDAV listings, whose items are held until the client has read them.
+    pub listings: fair::Fair,
     /// Bounds concurrent writes and copies in storage. Whoever needs a place in `buffers` too takes that first.
     pub transfers: tokio::sync::Semaphore,
     /// Folder archives that members have asked for, and those being prepared.
@@ -304,7 +306,8 @@ async fn main() -> Result<()> {
     let app = Arc::new(App {
         db, authorization, principal: config.workload_identity, readiness: readiness_key, content, external,
         quota: destination.member_quota_bytes, transfers: tokio::sync::Semaphore::new(8),
-        buffers: fair::Fair::new(16, 4), requested_archives: archive::Requested::default(), preparing: fair::Fair::new(archive::PREPARING.0, archive::PREPARING.1),
+        buffers: fair::Fair::new(16, 4), listings: fair::Fair::new(dav::LISTINGS.0, dav::LISTINGS.1),
+        requested_archives: archive::Requested::default(), preparing: fair::Fair::new(archive::PREPARING.0, archive::PREPARING.1),
     });
     worker::spawn(app.clone());
     consolidate::spawn(app.clone());
