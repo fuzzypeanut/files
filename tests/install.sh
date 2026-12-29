@@ -93,7 +93,7 @@ browser() {
     browser_run \
         -e FP_APP_ORIGIN=https://fp-app.localhost:8443 -e FP_ADMIN_ORIGIN=https://fp-admin.localhost:8444 \
         -e FP_ORGANIZATION=household -v "$state:/state" -v "$evidence:/evidence" \
-        -v "$1:/fixture-test/test.mjs:ro" -- /fixture-test/test.mjs "${@:2}"
+        -v "$PWD/tests/settings-lists.mjs:/fixture-test/settings-lists.mjs:ro" -v "$1:/fixture-test/test.mjs:ro" -- /fixture-test/test.mjs "${@:2}"
 }
 
 step 'Enrolling the first administrator (the platform'"'"'s own browser test)'

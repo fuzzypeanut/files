@@ -14,6 +14,7 @@ import assert from 'node:assert/strict'
 import {createHash, createHmac, randomBytes, randomUUID} from 'node:crypto'
 import {readFile} from 'node:fs/promises'
 import {chromium} from 'playwright-core'
+import {settingsLists} from './settings-lists.mjs'
 
 const origin = process.env.FP_APP_ORIGIN
 const admin = process.env.FP_ADMIN_ORIGIN
@@ -55,18 +56,12 @@ async function freshCode(key) {
 async function exerciseSettings(shell, call) {
   const trash = plugin.pluginId + '.trash-days'
   const endpoint = level => admin + '/api/v1/admin/application-settings/' + level + '/' + plugin.pluginId
-  // A page without the button looks the same after a failed call, a refusal and a check that was too slow.
-  const lists = []
-  const listed = request => /\/api\/v1\/admin\/application-settings\/(server|organization)$/.test(new URL(request.url()).pathname)
-  shell.on('response', response => {
-    if (listed(response)) lists.push(response.text().catch(String).then(body => `${response.status()} ${response.url()} ${body}`))
-  })
-  shell.on('requestfailed', request => { if (listed(request)) lists.push(`${request.failure()?.errorText} ${request.url()}`) })
+  const lists = settingsLists(shell)
   const selectPolicy = async (region, title) => {
     try {
       await shell.getByRole('region', {name: region, exact: true}).getByRole('button', {name: title, exact: true}).click()
     } catch (error) {
-      console.log(`FAIL no button ${title} in ${region}. The page read these lists:\n` + (await Promise.all(lists)).join('\n'))
+      console.log(`FAIL no button ${title} in ${region}. The page read these lists:\n` + await lists())
       throw error
     }
     const dialog = shell.getByRole('dialog', {name: title, exact: true})
