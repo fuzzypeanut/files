@@ -3,11 +3,11 @@
 # the commit pinned in compat/suite.json, then, in the Administrative Shell only, Files' signed source added by its
 # index key fingerprint and its publisher key trusted for its namespace. The installer installs its own build of Files
 # (until PRD 0052 R-6), and the Registry upgrades a plugin with a database only through recovery, so the
-# administrator disables and uninstalls that Files with its data kept, then installs this release with one
-# confirmation (fetch, verification, admission, provisioning, enrollment and activation by the platform), entering the
-# installation's object-storage credential. It then checks that Files serves through the Gateway: its route stores a
-# folder and a file in object storage and reads them back, and its module mounts in the workspace and lists the
-# folder. Chromium drives the Shells. Adapted from the Rust plugin template.
+# administrator uninstalls the three editors, which require Files, and then that Files, all with their data kept, and
+# installs this release with one confirmation (fetch, verification, admission, provisioning, enrollment and activation
+# by the platform), entering the installation's object-storage credential. It then checks that Files serves through the
+# Gateway: its route stores a folder and a file in object storage and reads them back, and its module mounts in the
+# workspace and lists the folder. Last, it installs Documents again and opens it. Chromium drives the Shells. Adapted from the Rust plugin template.
 #
 #   bash tests/install.sh SOURCE
 #

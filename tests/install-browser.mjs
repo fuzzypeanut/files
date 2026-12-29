@@ -4,11 +4,14 @@
 // object-storage credential), the administrator, in the Administrative Shell only:
 //   1. adds Files' local directory source, trusted by its index key fingerprint;
 //   2. trusts the publisher key for the org.fuzzypeanut namespace, by its fingerprint;
-//   3. disables and uninstalls the installer's own Files with its data kept (Manage plugins);
-//   4. installs this release with one confirmation, entering the storage credentials and allowing members to use it,
+//   3. disables the installer's own Files (Manage plugins) and finds that it cannot be uninstalled while Documents,
+//      Spreadsheets and Presentations, which require it, are installed;
+//   4. disables and uninstalls these three, then uninstalls Files, all with their data kept;
+//   5. installs this release with one confirmation, entering the storage credentials and allowing members to use it,
 //      and waits until it is installed.
 // Then, in the workspace Shell: Files' route answers through the Gateway, stores a folder in its provisioned database
 // and a file in object storage and reads both back, and its signed module mounts and lists the folder.
+// Last, Documents is installed again beside this release and still has the document it had before.
 // Adapted from the Rust plugin template's tests/install-browser.mjs.
 import assert from 'node:assert/strict'
 import {createHash, createHmac, randomBytes, randomUUID} from 'node:crypto'
@@ -117,9 +120,24 @@ async function exerciseSettings(shell, call) {
   pass('the signed application required a live deletion review, preserved the folder and reported the applied settings')
 }
 
+// The applications that require Files (PRD 0043), in the order of the platform's dialog.
+const documents = 'org.fuzzypeanut.documents'
+const editors = [[documents, 'Documents'], ['org.fuzzypeanut.presentations', 'Presentations'],
+  ['org.fuzzypeanut.spreadsheets', 'Spreadsheets']]
+
 const browser = await chromium.launch({args: ['--no-sandbox']})
 const failures = []
 try {
+  const context = await browser.newContext({ignoreHTTPSErrors: true, viewport: {width: 1440, height: 900},
+    reducedMotion: 'reduce', storageState: '/state/session.json'})
+  const headers = method => ({'X-FP-Organization': organization, Origin: origin,
+    ...(method === 'GET' ? {} : {'Idempotency-Key': randomUUID()})})
+  const send = (id, method, path, data) =>
+    context.request.fetch(`${origin}/api/v1/plugins/${id}${path}`, {method, data, headers: headers(method)})
+  const title = 'Kept while Files is replaced ' + randomUUID().slice(0, 8)
+  const created = await send(documents, 'POST', '/resources', {title})
+  assert.ok(created.ok(), `create a document: ${created.status()} ${await created.text()}`)
+
   const shellContext = await browser.newContext({ignoreHTTPSErrors: true, viewport: {width: 1440, height: 900}, reducedMotion: 'reduce'})
   const shell = await shellContext.newPage()
   shell.setDefaultTimeout(30000)
@@ -160,55 +178,89 @@ try {
   await shell.getByRole('status').filter({hasText: `Trusted ${plugin.publisher} for ${plugin.namespace}.`}).waitFor()
   pass(`the Administrative Shell trusted the publisher key ${plugin.keyId} for ${plugin.namespace} by its fingerprint`)
 
-  // The installer's own Files: disabled, then uninstalled with its data kept, in Manage plugins. Until the controller
-  // has removed the workload the Registry reports the uninstall's cleanup as pending; a view that did not load is
-  // opened again.
-  await nav.getByRole('button', {name: 'Manage plugins', exact: true}).click()
-  await shell.getByRole('button', {name: `Disable ${plugin.name}`, exact: true}).click()
-  await shell.getByRole('dialog', {name: 'Disable plugin'}).getByRole('button', {name: 'Confirm plugin disablement'}).click()
-  await shell.getByText(`Disabled ${plugin.name}.`, {exact: true}).waitFor()
-  await shell.getByRole('button', {name: `Uninstall ${plugin.pluginId}`, exact: true}).click()
+  // Runs one step of the replacement. If it fails, the evidence is a picture and the text of the open dialog, or of the
+  // page when none is open.
+  async function step(name, action) {
+    try {
+      return await action()
+    } catch (error) {
+      await shell.screenshot({path: `/evidence/${name}.png`}).catch(() => {})
+      const dialog = shell.locator('dialog[open]')
+      const shown = await (await dialog.count() ? dialog.first() : shell.locator('body')).innerText().catch(String)
+      console.log(`FAIL ${name}. The Administrative Shell shows:\n${shown}`)
+      throw error
+    }
+  }
+  // Coming from another view loads the current plugins and generation, which the previous change altered.
+  async function managePlugins() {
+    await nav.getByRole('button', {name: 'Available plugins', exact: true}).click()
+    await nav.getByRole('button', {name: 'Manage plugins', exact: true}).click()
+  }
+  async function disable(name) {
+    await managePlugins()
+    await shell.getByRole('button', {name: `Disable ${name}`, exact: true}).click()
+    await shell.getByRole('dialog', {name: 'Disable plugin'}).getByRole('button', {name: 'Confirm plugin disablement'}).click()
+    await shell.getByText(`Disabled ${name}.`, {exact: true}).waitFor()
+  }
   const uninstallDialog = shell.getByRole('dialog', {name: 'Uninstall plugin and keep its data'})
-  const uncertain = uninstallDialog.getByText('Uninstall could not be confirmed. Retry to check the same request.', {exact: true})
-  const rejected = shell.getByText('Uninstall was rejected. Review the current plugin status.', {exact: true})
-  async function confirmUninstall() {
-    const [request] = await Promise.all([
-      shell.waitForRequest(r => r.method() === 'PUT' && r.url() === `${admin}/api/v1/admin/plugins/uninstall`),
-      uninstallDialog.getByRole('button', {name: 'Confirm uninstall', exact: true}).click()
-    ])
-    const headers = request.headers()
-    assert.equal(headers['x-fp-organization'], organization)
-    assert.deepEqual(request.postDataJSON(), {pluginId: plugin.pluginId})
-    assert.ok(headers['idempotency-key'] && headers['if-match'])
-    return {key: headers['idempotency-key'], generation: headers['if-match']}
+  const confirm = uninstallDialog.getByRole('button', {name: 'Confirm uninstall', exact: true})
+  // Uninstalls a disabled plugin with its data kept. Until the controller has removed the workload the Registry reports
+  // the uninstall's cleanup as pending; a view that did not load is opened again.
+  async function uninstall(id, name) {
+    await managePlugins()
+    await shell.getByRole('button', {name: `Uninstall ${id}`, exact: true}).click()
+    const uncertain = uninstallDialog.getByText('Uninstall could not be confirmed. Retry to check the same request.', {exact: true})
+    const rejected = shell.getByText('Uninstall was rejected. Review the current plugin status.', {exact: true})
+    async function confirmUninstall() {
+      const [request] = await Promise.all([
+        shell.waitForRequest(r => r.method() === 'PUT' && r.url() === `${admin}/api/v1/admin/plugins/uninstall`),
+        confirm.click()
+      ])
+      const headers = request.headers()
+      assert.equal(headers['x-fp-organization'], organization)
+      assert.deepEqual(request.postDataJSON(), {pluginId: id})
+      assert.ok(headers['idempotency-key'] && headers['if-match'])
+      return {key: headers['idempotency-key'], generation: headers['if-match']}
+    }
+    const original = await confirmUninstall()
+    let retried = false
+    const uninstalled = shell.getByRole('table', {name: 'Disabled and uninstalled plugins'}).getByRole('row').filter({hasText: id})
+    const deadline = Date.now() + 600_000
+    while (!await uninstalled.getByText('Uninstalled, data retained', {exact: true}).count()) {
+      assert.ok(Date.now() < deadline, name + ' was not uninstalled')
+      await new Promise(resolve => setTimeout(resolve, 3000))
+      assert.equal(await rejected.isVisible(), false, 'uninstall rejected')
+      if (await uncertain.isVisible()) {
+        // Only the still-open dialog holds the command whose acknowledgement was lost.
+        assert.equal(retried, false, 'uninstall still unconfirmed after replay')
+        retried = true
+        assert.deepEqual(await confirmUninstall(), original, 'uninstall retry changed the key or generation')
+        console.log('NOTE Replayed the original uninstall request after an unconfirmed response.')
+        continue
+      }
+      const check = uninstalled.getByRole('button', {name: `Check uninstall for ${id}`, exact: true})
+      if (await check.count()) await check.click()
+      else if (!await uninstalled.count()) await managePlugins()
+    }
   }
-  const original = await confirmUninstall()
-  let retried = false
-  const uninstalled = shell.getByRole('table', {name: 'Disabled and uninstalled plugins'}).getByRole('row').filter({hasText: plugin.pluginId})
-  const deadline = Date.now() + 600_000
-  while (!await uninstalled.getByText('Uninstalled, data retained', {exact: true}).count()) {
-    if (Date.now() >= deadline) {
-      await shell.screenshot({path: '/evidence/uninstall.png'})
-      throw new Error('The installer\'s Files was not uninstalled. Manage plugins shows: ' + await shell.locator('body').innerText())
-    }
-    await new Promise(resolve => setTimeout(resolve, 3000))
-    assert.equal(await rejected.isVisible(), false, 'uninstall rejected')
-    if (await uncertain.isVisible()) {
-      // Only the still-open dialog holds the command whose acknowledgement was lost.
-      assert.equal(retried, false, 'uninstall still unconfirmed after replay')
-      retried = true
-      assert.deepEqual(await confirmUninstall(), original, 'uninstall retry changed the key or generation')
-      console.log('NOTE Replayed the original uninstall request after an unconfirmed response.')
-      continue
-    }
-    const check = uninstalled.getByRole('button', {name: `Check uninstall for ${plugin.pluginId}`, exact: true})
-    if (await check.count()) await check.click()
-    else if (!await uninstalled.count()) {
-      await nav.getByRole('button', {name: 'Available plugins', exact: true}).click()
-      await nav.getByRole('button', {name: 'Manage plugins', exact: true}).click()
-    }
-  }
-  pass('the installer\'s own Files was disabled and uninstalled with its data kept in the Administrative Shell')
+
+  await step('disable-files', () => disable(plugin.name))
+  await step('files-required', async () => {
+    await shell.getByRole('button', {name: `Uninstall ${plugin.pluginId}`, exact: true}).click()
+    await uninstallDialog.getByRole('status').getByText(`${editors.length} plugins require ${plugin.pluginId}.`, {exact: true}).waitFor()
+    assert.deepEqual(await uninstallDialog.getByRole('list', {name: 'Plugins to uninstall first'}).getByRole('listitem').allInnerTexts(),
+      editors.map(([id, name]) => `${name} ${id}: still enabled`))
+    assert.equal(await confirm.count(), 0, 'the dialog offers to uninstall Files while other plugins require it')
+    await shell.screenshot({path: '/evidence/files-required.png'})
+    await uninstallDialog.getByRole('button', {name: 'Close', exact: true}).click()
+  })
+  pass('the platform names Documents, Presentations and Spreadsheets, which require Files, and does not offer to uninstall Files before them')
+  for (const [id, name] of editors) await step('uninstall-' + name.toLowerCase(), async () => {
+    await disable(name)
+    await uninstall(id, name)
+  })
+  await step('uninstall-files', () => uninstall(plugin.pluginId, plugin.name))
+  pass('the three editors and then the installer\'s own Files were disabled and uninstalled with their data kept in the Administrative Shell')
 
   await nav.getByRole('button', {name: 'Available plugins', exact: true}).click()
   // The installer's local source offers its own Files too; this release is the row of this source.
@@ -247,12 +299,8 @@ try {
   }
   pass(`one confirmation installed ${plugin.pluginId} ${plugin.version} for ${plugin.architecture}: fetched, verified, admitted, provisioned, enrolled and activated by the platform`)
 
-  const context = await browser.newContext({ignoreHTTPSErrors: true, viewport: {width: 1440, height: 900},
-    reducedMotion: 'reduce', storageState: '/state/session.json'})
-  const headers = method => ({'X-FP-Organization': organization, Origin: origin,
-    ...(method === 'GET' ? {} : {'Idempotency-Key': randomUUID()})})
   const call = async (method, path, data, statuses = [200]) => {
-    const response = await context.request.fetch(`${origin}/api/v1/plugins/${plugin.pluginId}${path}`, {method, data, headers: headers(method)})
+    const response = await send(plugin.pluginId, method, path, data)
     assert.ok(statuses.includes(response.status()), `${method} ${path}: ${response.status()} ${await response.text()}`)
     return response.json()
   }
@@ -271,6 +319,27 @@ try {
   pass('the Files route answered through the Gateway after Authorization allowed the member: a folder in its provisioned database and a 64 KiB file in object storage read back identically')
 
   await exerciseSettings(shell, call)
+
+  // Documents again, from the installer's own source, with the data it kept.
+  await step('reinstall-documents', async () => {
+    assert.equal((await send(documents, 'GET', '/library')).ok(), false, 'the uninstalled Documents still answered')
+    await nav.getByRole('button', {name: 'Available plugins', exact: true}).click()
+    await shell.getByRole('table', {name: 'Available plugins'}).getByRole('row').filter({hasText: documents})
+      .getByRole('button', {name: /^Install Documents /}).click()
+    const review = shell.getByRole('dialog', {name: 'Review plugin installation'})
+    const architecture = review.getByLabel('Architecture')
+    if (await architecture.count()) await architecture.selectOption(plugin.architecture)
+    await review.getByText(documents + '.personal', {exact: true}).waitFor({timeout: 120_000})
+    await review.getByLabel('Allow the signed frontend to run in the application Shell').check()
+    await review.getByLabel('Allow members to open Documents').check()
+    await review.locator('label').filter({hasText: /^Group\b/}).filter({hasNotText: 'allowed to use'})
+      .locator('select').selectOption('members')
+    await review.getByRole('button', {name: 'Confirm installation'}).click()
+    await review.waitFor({state: 'hidden'})
+    // The newest request comes first; the installer's own request for Documents shows as withdrawn.
+    await shell.getByRole('table', {name: 'Installation progress'}).getByRole('row').filter({hasText: documents}).first()
+      .getByText('Installed').waitFor({timeout: 600_000})
+  })
   await shellContext.close()
 
   const tab = await context.newPage()
@@ -306,6 +375,14 @@ try {
   assert.equal(inherited.value, 7)
   assert.equal(inherited.valueSource, 'organization')
   pass('the signed workspace distinguished a personal choice from the same organization maximum after reset')
+
+  try {
+    await open(tab, `${origin}/apps/${encodeURIComponent(organization)}/${documents}`)
+    await tab.getByText(title, {exact: true}).first().waitFor()
+  } finally {
+    await tab.screenshot({path: '/evidence/documents.png'})
+  }
+  pass('Documents, installed again, opened beside this Files release and listed the document it had before')
   await context.close()
   assert.deepEqual(failures, [], 'no page errors')
 } finally {
