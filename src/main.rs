@@ -52,9 +52,7 @@ pub struct App {
     authorization: Client,
     principal: String,
     readiness: Ed25519KeyPair,
-    pub content: store::Content,
-    /// Operator-approved external destinations by ID (PRD 0048 increment 2).
-    pub external: std::collections::BTreeMap<String, store::External>,
+    pub storage: store::Storage,
     pub quota: i64,
     /// The memory for content that arrives from clients or waits for them: a place is one chunk. It is taken before the
     /// content is read, and given back when the client has sent or read it.
@@ -72,14 +70,11 @@ impl App {
     /// The store holding a blob: the primary store, or an approved external destination. A destination the operator
     /// withdrew is unavailable, and nothing stored there is touched.
     pub fn store(&self, store: Option<&str>) -> Result<&store::Content, Fault> {
-        match store {
-            None => Ok(&self.content),
-            Some(id) => self.external.get(id).map(|external| &external.content).ok_or(STORAGE),
-        }
+        self.storage.get(store).ok_or(STORAGE)
     }
 
     /// The approved external destination IDs, for background work that must skip withdrawn ones.
-    pub fn stores(&self) -> Vec<String> { self.external.keys().cloned().collect() }
+    pub fn stores(&self) -> Vec<String> { self.storage.approved() }
 }
 
 #[derive(Deserialize)]
@@ -256,7 +251,7 @@ struct Challenge { challenge: Uuid }
 /// Readiness requires the database and the approved object store.
 async fn readiness(State(app): State<Arc<App>>, Json(challenge): Json<Challenge>) -> Result<Json<Value>, Fault> {
     health(State(app.clone())).await?;
-    app.content.check().await?;
+    app.storage.content.check().await?;
     let now = chrono::Utc::now().timestamp();
     let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"EdDSA","typ":"JWT"}"#);
     let claims = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&json!({
@@ -310,6 +305,12 @@ async fn main() -> Result<()> {
         sqlx::migrate!().run(&db).await?;
         return Ok(());
     }
+    if std::env::args().nth(1).as_deref() == Some("remove-content") {
+        let organization = std::env::args().nth(2).filter(|id| !id.is_empty()).context("usage: remove-content ORGANIZATION")?;
+        let options = fs::read_to_string(std::env::var("FP_DATABASE_URL_FILE")?)?.trim().parse::<PgConnectOptions>()?.ssl_mode(PgSslMode::VerifyFull);
+        let db = PgPoolOptions::new().max_connections(3).connect_with(options).await?;
+        return worker::remove_marked(&db, &storage()?.0, &organization).await;
+    }
     if std::env::args().nth(1).as_deref() == Some("quota") {
         return quota_command(std::env::args().skip(2).collect()).await;
     }
@@ -327,16 +328,7 @@ async fn main() -> Result<()> {
     ensure!(config.workload_identity.starts_with("fp.workload."), "invalid workload identity");
     let readiness_key = Ed25519KeyPair::from_pkcs8_maybe_unchecked(&fs::read(bundle.join("readiness.pk8"))?)
         .map_err(|_| anyhow::anyhow!("invalid readiness key"))?;
-    // Fail closed: without the approved storage destination and credential Files does not start.
-    let destination: store::Destination = serde_json::from_slice(&fs::read(DESTINATION).context("approved storage destination unavailable")?)
-        .context("invalid storage destination")?;
-    let content = store::Content::load(&destination, &fs::read(CREDENTIAL).context("storage credential unavailable")?)?;
-    let optional = |path: &str| match fs::read(path) {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error),
-    };
-    let external = store::external(optional(EXTERNAL)?.as_deref(), optional(EXTERNAL_CREDENTIAL)?.as_deref())?;
+    let (storage, quota) = storage()?;
     let mut roots = RootCertStore::empty();
     for cert in CertificateDer::pem_file_iter(&ca_path)? { roots.add(cert?)?; }
     let client = WebPkiClientVerifier::builder(Arc::new(roots)).build()?;
@@ -344,8 +336,8 @@ async fn main() -> Result<()> {
     let key = PrivateKeyDer::from_pem_file(bundle.join("tls.key"))?;
     let tls = ServerConfig::builder().with_client_cert_verifier(client).with_single_cert(certs, key)?;
     let app = Arc::new(App {
-        db, authorization, principal: config.workload_identity, readiness: readiness_key, content, external,
-        quota: destination.member_quota_bytes, transfers: tokio::sync::Semaphore::new(8),
+        db, authorization, principal: config.workload_identity, readiness: readiness_key, storage,
+        quota, transfers: tokio::sync::Semaphore::new(8),
         buffers: fair::Fair::new(16, 4), listings: fair::Fair::new(dav::LISTINGS.0, dav::LISTINGS.1),
         requested_archives: archive::Requested::default(), preparing: fair::Fair::new(archive::PREPARING.0, archive::PREPARING.1),
     });
@@ -409,6 +401,21 @@ async fn main() -> Result<()> {
     axum_server::bind_rustls(SocketAddr::from(([0, 0, 0, 0], 8080)), RustlsConfig::from_config(Arc::new(tls)))
         .serve(router.into_make_service()).await?;
     Ok(())
+}
+
+/// The operator's approved storage and the quota of each member. Fail closed: without the approved destination and
+/// credential Files does not start.
+fn storage() -> Result<(store::Storage, i64)> {
+    let destination: store::Destination = serde_json::from_slice(&fs::read(DESTINATION).context("approved storage destination unavailable")?)
+        .context("invalid storage destination")?;
+    let content = store::Content::load(&destination, &fs::read(CREDENTIAL).context("storage credential unavailable")?)?;
+    let optional = |path: &str| match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    };
+    let external = store::external(optional(EXTERNAL)?.as_deref(), optional(EXTERNAL_CREDENTIAL)?.as_deref())?;
+    Ok((store::Storage { content, external }, destination.member_quota_bytes))
 }
 
 /// Operator quota administration with the migration credentials:

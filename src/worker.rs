@@ -4,7 +4,8 @@
 use std::{collections::HashSet, sync::Arc, time::Duration};
 use futures::StreamExt;
 use uuid::Uuid;
-use crate::App;
+use sqlx::PgPool;
+use crate::{App, store::{Content, Storage}};
 
 pub fn spawn(app: Arc<App>) {
     tokio::spawn(async move {
@@ -56,35 +57,53 @@ async fn run(app: &App, sweep: bool) -> anyhow::Result<()> {
     // Content of an external destination the operator withdrew (PRD 0048) waits until it is approved again.
     // At most 2,000 in one pass, so that a large deletion does not take days and the rest of the work is not kept waiting.
     for _ in 0..40 {
-        if remove_content(app).await? < 50 { break }
+        if remove_content(&app.db, &app.storage, None).await? < 50 { break }
     }
     if sweep {
-        orphans(app, &app.content).await?;
+        orphans(app, &app.storage.content).await?;
         // An external destination's prefix is dedicated to this installation (PRD 0048); an outage there is logged.
-        for (id, external) in &app.external {
+        for (id, external) in &app.storage.external {
             if let Err(error) = orphans(app, &external.content).await { eprintln!("files reconciliation of external destination {id}: {error}") }
         }
     }
     Ok(())
 }
 
+/// Removes all marked content of an organization whose Files may no longer run (maintenance/README.md). It marks nothing.
+/// An error means that content is left.
+pub async fn remove_marked(db: &PgPool, storage: &Storage, organization: &str) -> anyhow::Result<()> {
+    let mut removed = 0;
+    loop {
+        let now = remove_content(db, storage, Some(organization)).await?;
+        if now == 0 { break }
+        removed += now;
+    }
+    let (left, withdrawn): (i64, Option<Vec<String>>) = sqlx::query_as("SELECT count(*), array_agg(DISTINCT store) FILTER (WHERE store <> ALL($2))
+        FROM blob WHERE organization=$1 AND state='deleting'").bind(organization).bind(storage.approved()).fetch_one(db).await?;
+    println!("{}", serde_json::json!({"organization": organization, "removed": removed, "left": left}));
+    if let Some(ids) = withdrawn { anyhow::bail!("external destinations with content are not approved: {}", ids.join(", ")) }
+    anyhow::ensure!(left == 0, "storage did not remove all content; run this again");
+    Ok(())
+}
+
 /// Removes up to 50 marked contents from storage, and each record after its content. Returns how many were removed.
-async fn remove_content(app: &App) -> anyhow::Result<usize> {
+async fn remove_content(db: &PgPool, storage: &Storage, organization: Option<&str>) -> anyhow::Result<usize> {
     let mut done = 0;
     let doomed: Vec<(Uuid, String, i32, Option<String>, Option<String>)> = sqlx::query_as("SELECT id, organization, chunks,
             multipart, store FROM blob WHERE state='deleting' AND (store IS NULL OR store = ANY($1))
-        ORDER BY store IS NOT NULL, created_at LIMIT 50").bind(app.stores()).fetch_all(&app.db).await?;
+            AND ($2::text IS NULL OR organization=$2)
+        ORDER BY store IS NOT NULL, created_at LIMIT 50").bind(storage.approved()).bind(organization).fetch_all(db).await?;
     for (blob, organization, chunks, multipart, store) in doomed {
-        let Ok(content) = app.store(store.as_deref()) else { continue };
+        let Some(content) = storage.get(store.as_deref()) else { continue };
         // Whoever still writes this content removes what it wrote; the rest waits for the next pass.
-        let Some(_claim) = crate::consolidate::claim(app, blob).await? else { continue };
+        let Some(_claim) = crate::consolidate::claim(db, blob).await? else { continue };
         // The complete object (PRD 0047 R2), an unfinished multipart upload and the chunks. A restored record can say
         // that there are no chunks although they are there.
         let mut removed = content.delete_object(&organization, blob).await.is_ok();
         if let Some(id) = multipart { removed &= content.abort_object(&organization, blob, &id).await.is_ok() }
-        removed &= crate::consolidate::remove_chunks(app, store.as_deref(), &organization, blob, chunks).await.is_ok();
+        removed &= crate::consolidate::remove_chunks(content, &organization, blob, chunks).await.is_ok();
         if removed {
-            sqlx::query("DELETE FROM blob WHERE id=$1 AND state='deleting'").bind(blob).execute(&app.db).await?;
+            sqlx::query("DELETE FROM blob WHERE id=$1 AND state='deleting'").bind(blob).execute(db).await?;
             done += 1;
         }
     }
@@ -92,7 +111,7 @@ async fn remove_content(app: &App) -> anyhow::Result<usize> {
 }
 
 /// Remove objects older than a day whose blob is unknown to the metadata.
-async fn orphans(app: &App, content: &crate::store::Content) -> anyhow::Result<()> {
+async fn orphans(app: &App, content: &Content) -> anyhow::Result<()> {
     let cutoff = chrono::Utc::now() - chrono::Duration::days(1);
     let mut listing = content.list();
     let mut batch = Vec::new();

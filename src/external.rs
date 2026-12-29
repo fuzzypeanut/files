@@ -43,7 +43,7 @@ async fn describe(app: &App, conn: &mut PgConnection, organization: &str, id: Uu
         .bind(id).fetch_all(&mut *conn).await?;
     let groups: Vec<(String, String)> = sqlx::query_as("SELECT group_id, role FROM node_group_grant WHERE node=$1 ORDER BY created_at, group_id")
         .bind(id).fetch_all(&mut *conn).await?;
-    Ok(json!({"id": id, "name": name, "destination": destination, "available": app.external.contains_key(&destination),
+    Ok(json!({"id": id, "name": name, "destination": destination, "available": app.storage.external.contains_key(&destination),
         "quota": quota, "used": used, "reserved": reserved, "createdAt": created_at,
         "people": people.iter().map(|(actor, role)| json!({"actorId": actor, "role": role})).collect::<Vec<_>>(),
         "groups": groups.iter().map(|(group, role)| json!({"groupId": group, "role": role})).collect::<Vec<_>>()}))
@@ -57,7 +57,7 @@ pub async fn list(State(app): State<Arc<App>>, headers: HeaderMap) -> Reply {
         .bind(&who.organization).bind(MAX_FOLDERS).fetch_all(&mut *conn).await?;
     let mut folders = Vec::new();
     for id in ids { folders.push(describe(&app, &mut conn, &who.organization, id).await?); }
-    let destinations: Vec<Value> = app.external.iter().map(|(id, external)| json!({"id": id, "name": external.name})).collect();
+    let destinations: Vec<Value> = app.storage.external.iter().map(|(id, external)| json!({"id": id, "name": external.name})).collect();
     ok(json!({"destinations": destinations, "folders": folders}))
 }
 
@@ -73,7 +73,7 @@ pub async fn create(State(app): State<Arc<App>>, headers: HeaderMap, bytes: Byte
     let request: NewFolder = body(&headers, &bytes)?;
     let name = nodes::valid_name(&request.name)?;
     let quota = valid_quota(request.quota_bytes)?;
-    if !app.external.contains_key(&request.destination) { return Err(UNKNOWN) }
+    if !app.storage.external.contains_key(&request.destination) { return Err(UNKNOWN) }
     let mut tx = app.db.begin().await?;
     // One administrator change at a time per organization, so the name and count checks hold.
     sqlx::query("SELECT pg_advisory_xact_lock(hashtext('files-external:' || $1))").bind(&who.organization).execute(&mut *tx).await?;

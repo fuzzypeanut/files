@@ -83,7 +83,7 @@ impl Output<'_> {
     async fn store(&mut self, data: Vec<u8>) -> Result<(), Fault> {
         let digest: [u8; 32] = Sha256::digest(&data).into();
         let size = data.len() as i32;
-        self.app.content.put(self.organization, self.blob, self.seq, Bytes::from(data)).await?;
+        self.app.storage.content.put(self.organization, self.blob, self.seq, Bytes::from(data)).await?;
         sqlx::query("INSERT INTO chunk (blob,seq,size,sha256) VALUES ($1,$2,$3,$4)").bind(self.blob).bind(self.seq).bind(size).bind(&digest[..])
             .execute(&self.app.db).await?;
         self.digests.push(digest);

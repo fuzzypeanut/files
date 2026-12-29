@@ -44,7 +44,7 @@ DECLARE
     scope_tables constant text[] := ARRAY['retention_policy_request', 'retention_protection', 'retention_policy'];
     -- Deleted with the row they belong to (ON DELETE CASCADE): a node, or the content record for "chunk".
     dependent_tables constant text[] := ARRAY['chunk', 'node_grant', 'revision'];
-    -- One record for each content in storage. The Files service deletes it after it has removed the content.
+    -- One record for each content in storage. It is deleted after the content was removed.
     content_tables constant text[] := ARRAY['blob'];
     -- Of the installation, not of one organization.
     kept_tables constant text[] := ARRAY['_sqlx_migrations'];
@@ -112,7 +112,8 @@ BEGIN
     DELETE FROM public.retention_protection WHERE retention_protection.scope = org;
     DELETE FROM public.retention_policy WHERE retention_policy.scope = org;
 
-    -- Nothing can be read any more. The content itself is removed by the Files service, which then deletes its record.
+    -- Nothing can be read any more. The content itself is removed by `remove-content` or a running Files service, which
+    -- then deletes its record.
     -- Content that was being written can have one more chunk in storage than was recorded.
     UPDATE public.blob SET state = 'deleting',
             chunks = greatest(chunks, (SELECT count(*) + 1 FROM public.chunk WHERE chunk.blob = blob.id))

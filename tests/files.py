@@ -1802,14 +1802,19 @@ def purge_seed():
     assert len(blobs()) == len(blobs("org-second")) == 5, (len(blobs()), len(blobs("org-second")))
     print("PASS two organizations have content, versions, shares, trash, an archive and an unfinished upload")
 
-def purge_wait():
+def purge_done():
+    ready()
     assert children() == ([], {"id": None, "name": "My files", "path": [], "access": "owner", "shared": False})
-    wait(lambda: not objects(), "removal of the purged organization's content from storage", 120)
+    assert not objects(), objects()
     [folder] = [item for item in children(org="org-second")[0] if item["kind"] == "folder"]
     [large] = [item for item in children(folder["id"], org="org-second")[0] if item["name"] == "large.bin"]
     assert len(download(large["id"], org="org-second")) == 2 * CHUNK + 5
     assert len(blobs("org-second")) == 5
-    print("PASS the service removed all content of the purged organization, and none of the other one")
+    print("PASS all content of the purged organization is gone without the service, and none of the other one")
+
+def purge_running():
+    wait(lambda: not objects("org-second"), "removal of content marked while the service runs", 120)
+    print("PASS a running service removes marked content too")
 
 def pool_ready():
     ready()
@@ -2030,7 +2035,7 @@ def slow_line():
     attack([down for _ in range(6)] + [lambda i=i: up(i) for i in range(6)])
     print("PASS transfers over a slow line finish although others wait for their places")
 
-phases = dict(pool_ready=pool_ready, given_up=given_up, purge_seed=purge_seed, purge_wait=purge_wait, depth=depth, depth_seed=depth_seed, listing=listing, slow_line=slow_line, pool=pool, hostile_names=hostile_names, hostile_chunks=hostile_chunks, hostile_held=hostile_held, hostile_xml=hostile_xml,
+phases = dict(pool_ready=pool_ready, given_up=given_up, purge_seed=purge_seed, purge_done=purge_done, purge_running=purge_running, depth=depth, depth_seed=depth_seed, listing=listing, slow_line=slow_line, pool=pool, hostile_names=hostile_names, hostile_chunks=hostile_chunks, hostile_held=hostile_held, hostile_xml=hostile_xml,
               hostile_archives=hostile_archives, hostile_readers=hostile_readers, expired_receipt=expired_receipt, personal_retention=personal_retention, personal_withdrawn=personal_withdrawn, external=external, administration=administration, administration_withdrawn=administration_withdrawn, consolidation=consolidation, mismatched=mismatched, overlap=overlap, unclaimed=unclaimed, kept=kept, rescued=rescued, healed=healed, capabilities=capabilities, capabilities_withdrawn=capabilities_withdrawn, used_bytes=used_bytes, sharing=sharing, groups=groups, groups_withdrawn=groups_withdrawn, revisions=revisions, retention=retention,
               retention_applied=retention_applied, quota_override=quota_override, quota_default=quota_default, archives=archives, ui_seed=ui_seed, ui_verify=ui_verify, prepare=prepare, setup=setup, transfer=transfer, structure=structure, isolation=isolation, quota=quota,
               interrupted=interrupted, resumed=resumed, expiring=expiring, expired=expired, performance=performance,
