@@ -169,6 +169,15 @@ impl Content {
         self.store.get_range(&self.object(organization, blob), start..end).await
     }
 
+    /// Whether a blob's complete object is in storage.
+    pub async fn has_object(&self, organization: &str, blob: Uuid) -> object_store::Result<bool> {
+        match self.store.head(&self.object(organization, blob)).await {
+            Ok(_) => Ok(true),
+            Err(object_store::Error::NotFound { .. }) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
     /// A server-side copy of a consolidated blob.
     pub async fn copy_object(&self, organization: &str, from: Uuid, to: Uuid) -> object_store::Result<()> {
         self.store.copy(&self.object(organization, from), &self.object(organization, to)).await

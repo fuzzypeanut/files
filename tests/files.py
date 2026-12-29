@@ -4,6 +4,7 @@ All identities and files are synthetic. Each phase prints PASS lines for the evi
 import base64
 import concurrent.futures
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
@@ -356,6 +357,123 @@ def consolidation():
     api("POST", "/nodes/delete", dict(ids=[copied, folder["id"]]))
     wait(lambda: not stored(copy_dir) and not any(stored(d) for d in dirs), "removal of deleted files' complete objects", 120)
     print("PASS deleting consolidated files permanently removes their objects")
+
+def overlap():
+    """Two instances consolidate and delete on one database and storage: no content that is still used is removed."""
+    ready()
+    for turn in range(3):
+        before = blobs()
+        names = [f"overlap-{turn}-{number}" for number in range(300)]
+        with concurrent.futures.ThreadPoolExecutor(8) as pool:
+            nodes = dict(zip(names, pool.map(lambda name: upload(name, name.encode())["id"], names)))
+        gone = [nodes.pop(name) for name in names[::10]]
+        for start in range(0, len(gone), 10):
+            api("POST", "/nodes/trash", dict(ids=gone[start:start + 10]))
+            api("POST", "/nodes/delete", dict(ids=gone[start:start + 10]))
+        done = lambda: len(blobs() - before) == len(nodes) and all(stored(blob) == ["object"] for blob in blobs() - before)
+        deadline = time.time() + 150
+        while not done() and time.time() < deadline:
+            time.sleep(1)
+        # A late deletion by the slower instance.
+        time.sleep(3)
+        with concurrent.futures.ThreadPoolExecutor(8) as pool:
+            lost = [name for name, right in pool.map(lambda item: (item[0], _reads(*item)), nodes.items()) if not right]
+        assert not lost, f"{len(lost)} of {len(nodes)} files lost their content: {lost[:5]}"
+        assert done(), "not every file was consolidated, or deleted content is left"
+    print("PASS two instances consolidate 900 single-chunk files and delete some: every remaining file is complete, and nothing else is left")
+
+def unclaimed():
+    """Files whose record names a complete object while storage holds only the chunk, as after an inconsistent restore."""
+    ready()
+    before = blobs()
+    nodes = {f"unclaimed-{number}": upload(f"unclaimed-{number}", f"unclaimed-{number}".encode())["id"] for number in range(8)}
+    wait(lambda: all(stored(blob) == ["object"] for blob in blobs() - before), "consolidation", 60)
+    # The record is updated right after the chunk is removed.
+    time.sleep(2)
+    for blob in blobs() - before:
+        path = namespace("org-first") / blob
+        (path / "object").rename(path / f"{0:08}")
+    save_state(unclaimed=nodes)
+
+def kept():
+    nodes = load_state()["unclaimed"]
+    time.sleep(3)
+    lost = [name for name, node in nodes.items() if not _reads(name, node)]
+    assert not lost, f"{len(lost)} of {len(nodes)} files lost their only copy: {lost}"
+    print("PASS two instances find the same object missing, one after losing its claim: the chunks, the only copy, stay")
+
+def _reads(name, node):
+    try:
+        return download(node) == name.encode()
+    except (AssertionError, OSError, http.client.HTTPException):
+        return False
+
+def mismatched():
+    """Backups that hold the database from before a consolidation and the storage from after it (early), or the reverse (late)."""
+    ready()
+    contents = {}
+    for when in ("early", "late", "late-unread"):
+        for name, data in (("large", os.urandom(2 * CHUNK + 777)), ("small", b"one chunk of text")):
+            before = blobs()
+            node = upload(f"{when}-{name}.bin", data)
+            [directory] = blobs() - before
+            (root / f"{when}-{name}").write_bytes(data)
+            contents[f"{when}-{name}"] = dict(id=node["id"], blob=directory)
+    wait(lambda: all(stored(c["blob"]) == ["object"] for c in contents.values()), "consolidation into complete objects", 60)
+    for name, content in contents.items():
+        if name.startswith("late"):
+            path = namespace("org-first") / content["blob"]
+            data = (root / name).read_bytes()
+            for seq, offset in enumerate(range(0, len(data), CHUNK)):
+                (path / f"{seq:08}").write_bytes(data[offset:offset + CHUNK])
+            (path / "object").unlink()
+    save_state(contents=contents)
+
+def _identical(contents):
+    for name, content in contents.items():
+        assert download(content["id"]) == (root / name).read_bytes(), name
+
+def rescued():
+    contents = load_state()["contents"]
+    unread = {name: contents.pop(name) for name in list(contents) if name.startswith("late-unread")}
+    save_state(contents=contents, unread=unread)
+    ids = [content["id"] for content in unread.values()]
+    api("POST", "/nodes/trash", dict(ids=ids))
+    api("POST", "/nodes/delete", dict(ids=ids))
+    _identical(contents)
+    for when in ("early", "late"):
+        node, data = contents[f"{when}-large"]["id"], (root / f"{when}-large").read_bytes()
+        body, _ = api("GET", "/content", params=dict(id=node), headers={"Range": f"bytes={CHUNK - 10}-{CHUNK + 9}"}, binary=True, expected=206)
+        assert body == data[CHUNK - 10:CHUNK + 10], when
+        assert base64.b64decode(api("GET", "/content/chunk", params=dict(id=node, seq=2))["data"]) == data[2 * CHUNK:], when
+    print("PASS content that is not where the restored database expects it is read from the other place, in both directions")
+    for name, content in contents.items():
+        [copied] = api("POST", "/nodes/copy", dict(ids=[content["id"]], parent="root"))["copied"]
+        assert download(copied) == (root / name).read_bytes(), name
+    print("PASS such content is copied")
+    for when, stored_name, position in (("early", "object", CHUNK + 5), ("late", "00000001", 5)):
+        content = contents[f"{when}-large"]
+        path = namespace("org-first") / content["blob"] / stored_name
+        data = bytearray(path.read_bytes())
+        data[position] ^= 0xFF
+        path.write_bytes(bytes(data))
+        assert api("GET", "/content/chunk", params=dict(id=content["id"], seq=1), expected=502)["code"] == "CONTENT_CORRUPT", when
+        data[position] ^= 0xFF
+        path.write_bytes(bytes(data))
+    print("PASS one altered byte there still fails the integrity check")
+
+def healed():
+    contents = load_state()["contents"]
+    wait(lambda: all(stored(c["blob"]) == ["object"] for c in contents.values()), "consolidation of rescued content", 60)
+    _identical(contents)
+    print("PASS rescued content is consolidated again; chunks that are the only copy are not deleted as leftovers")
+    unread = load_state()["unread"]
+    wait(lambda: not any(stored(c["blob"]) for c in unread.values()), "removal of deleted content", 120)
+    print("PASS permanent deletion removes chunks that the restored record does not name")
+    lost = contents["early-small"]
+    (namespace("org-first") / lost["blob"] / "object").unlink()
+    assert api("GET", "/content/chunk", params=dict(id=lost["id"], seq=0), expected=503)["code"] == "STORAGE_UNAVAILABLE"
+    print("PASS content that is in neither place is still reported as unavailable")
 
 def structure():
     state = load_state()
@@ -1505,7 +1623,7 @@ def external():
     wait(lambda: not external_objects(), "removal of the deleted external folder's content", 120)
     print("PASS E-15 deleting an external folder removes its grants and items, and its content leaves the bucket")
 
-phases = dict(expired_receipt=expired_receipt, personal_retention=personal_retention, personal_withdrawn=personal_withdrawn, external=external, administration=administration, administration_withdrawn=administration_withdrawn, consolidation=consolidation, capabilities=capabilities, capabilities_withdrawn=capabilities_withdrawn, used_bytes=used_bytes, sharing=sharing, groups=groups, groups_withdrawn=groups_withdrawn, revisions=revisions, retention=retention,
+phases = dict(expired_receipt=expired_receipt, personal_retention=personal_retention, personal_withdrawn=personal_withdrawn, external=external, administration=administration, administration_withdrawn=administration_withdrawn, consolidation=consolidation, mismatched=mismatched, overlap=overlap, unclaimed=unclaimed, kept=kept, rescued=rescued, healed=healed, capabilities=capabilities, capabilities_withdrawn=capabilities_withdrawn, used_bytes=used_bytes, sharing=sharing, groups=groups, groups_withdrawn=groups_withdrawn, revisions=revisions, retention=retention,
               retention_applied=retention_applied, quota_override=quota_override, quota_default=quota_default, archives=archives, ui_seed=ui_seed, ui_verify=ui_verify, prepare=prepare, setup=setup, transfer=transfer, structure=structure, isolation=isolation, quota=quota,
               interrupted=interrupted, resumed=resumed, expiring=expiring, expired=expired, performance=performance,
               outage=outage, recovered=recovered, withdrawn=withdrawn, webdav=webdav, webdav_quota=webdav_quota,
