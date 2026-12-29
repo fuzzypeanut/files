@@ -210,6 +210,76 @@ SQL
     exit 0
 fi
 
+# maintenance/purge.sql: one organization's data, all of it, and a receipt only when its content is gone too.
+if [ "${FP_TEST_SUITE:-api}" = purge ]; then
+    run_phase purge_seed
+    # The tables that these phases left empty.
+    for organization in org-first org-second; do
+        echo "INSERT INTO node_group_grant (node,organization,group_id,role)
+                SELECT id,organization,'team','viewer' FROM node WHERE organization='$organization' AND kind='folder';
+            INSERT INTO node_grant (node,actor,role) SELECT id,gen_random_uuid(),'viewer'
+                FROM node WHERE organization='$organization' AND kind='folder';
+            INSERT INTO quota VALUES ('$organization',gen_random_uuid(),1);
+            INSERT INTO retention (organization,actor) VALUES ('$organization',gen_random_uuid());
+            INSERT INTO retention_notice VALUES ('$organization',gen_random_uuid(),clock_timestamp()+interval '1 day');
+            INSERT INTO retention_request VALUES ('$organization',gen_random_uuid(),gen_random_uuid(),'{}','{}');
+            INSERT INTO external_folder VALUES (gen_random_uuid(),'$organization','fixture-external',1,gen_random_uuid());
+            INSERT INTO retention_policy (scope) VALUES ('$organization') ON CONFLICT DO NOTHING;
+            INSERT INTO retention_protection VALUES ('$organization',1,'{}',clock_timestamp()+interval '1 day');
+            INSERT INTO retention_policy_request (scope,actor,request_id,request,response)
+                VALUES ('$organization',gen_random_uuid(),gen_random_uuid(),'{}','{}');"
+    done | as_owner >/dev/null
+    as_owner <maintenance/purge.sql >/dev/null
+    plan() { printf '%043d' "$1"; }
+    for entry in 1:org-first 2:org-second 3:; do
+        echo "INSERT INTO fp_retained.files_scope (organization,scope_id) VALUES ('${entry#*:}','scope');
+              INSERT INTO fp_retained.files_purge_grant (plan_hash,organization,scope_id) VALUES ('$(plan "${entry%%:*}")','${entry#*:}','scope');"
+    done | as_owner >/dev/null
+    purge() { echo "SELECT fp_retained.purge('$(plan "$1")','$2','org.fuzzypeanut.files','scope');" | as_owner; }
+    # Rows of each organization in every table that has a column for it.
+    rows() {
+        as_owner <<SQL
+SELECT string_agg(format('SELECT %L, count(*) FROM %I WHERE %I=%L', table_name, table_name, column_name, '$1'), ' UNION ALL ' ORDER BY table_name)
+    FROM information_schema.columns JOIN information_schema.tables USING (table_schema, table_name)
+    WHERE table_schema='public' AND table_type='BASE TABLE' AND column_name IN ('organization','scope') \gexec
+SQL
+    }
+    refused() { # EXPECTED_MESSAGE COMMAND...
+        local expected=$1 answer; shift
+        if answer=$("$@" 2>&1); then echo "FAIL the purge ran: $answer"; exit 1; fi
+        [[ "$answer" == *"$expected"* ]] || { echo "FAIL wrong refusal: $answer"; exit 1; }
+    }
+    # The test itself reads files of org-second in between, which its audit records.
+    other_rows() { rows org-second | grep -v '^files_audit|'; }
+    before=$(rows org-first) second=$(other_rows)
+    if grep -E '\|0$' <<<"$before"; then echo "FAIL these tables have no row to purge"; exit 1; fi
+    echo "CREATE TABLE later (organization text);" | as_owner >/dev/null
+    refused 'purge list is missing table later' purge 1 org-first
+    echo "DROP TABLE later;" | as_owner >/dev/null
+    refused 'purge organization must not be empty' purge 3 ''
+    refused 'purge scope or owner authorization denied' purge 1 org-second
+    [ "$(rows org-first)" = "$before" ] || { echo "FAIL a refused purge deleted rows"; exit 1; }
+    echo 'PASS a table that the purge does not know, an empty organization and another organization stop it before any deletion'
+    answer=$(purge 1 org-first)
+    [[ "$answer" == fp.retained-purge.v1/waiting/5 ]] || { echo "FAIL answer while content is in storage: $answer"; exit 1; }
+    if rows org-first | grep -v '^blob|' | grep -vE '\|0$'; then echo "FAIL rows of the purged organization remain"; exit 1; fi
+    run_phase purge_wait
+    for _ in $(seq 30); do
+        answer=$(purge 1 org-first 2>&1 || true)
+        [[ "$answer" == *deleted* ]] && break
+        sleep 2
+    done
+    [ "$answer" = "fp.retained-purge.v1/deleted/$(plan 1)" ] || { echo "FAIL final answer: $answer"; exit 1; }
+    [ "$(purge 1 org-first)" = "$answer" ] || { echo "FAIL a lost receipt cannot be recovered"; exit 1; }
+    if rows org-first | grep -vE '\|0$'; then echo "FAIL rows of the purged organization remain"; exit 1; fi
+    [ "$(other_rows)" = "$second" ] || { echo "FAIL another organization changed"; diff <(echo "$second") <(other_rows); exit 1; }
+    [ "$(echo "SELECT count(*) > 5 FROM files_audit WHERE organization='org-second';" | as_owner)" = t ] || { echo "FAIL another organization lost audit records"; exit 1; }
+    [ "$(echo "SELECT count(*) FROM retention_policy WHERE scope='';" | as_owner)" = 1 ] || { echo "FAIL the installation's limits were deleted"; exit 1; }
+    if echo "SELECT fp_retained.purge('','','','');" | as_runtime >/dev/null 2>&1; then echo "FAIL the runtime role may purge"; exit 1; fi
+    echo 'PASS one organization is purged from every table, the receipt waits for its content, and nothing else changed'
+    exit 0
+fi
+
 # Many hostile requests at once, within the memory that the package declares (package.py: memoryMiB).
 if [ "${FP_TEST_SUITE:-api}" = hostile ]; then
     limit=$(sed -n 's/.*"memoryMiB": \([0-9]*\).*/\1/p' package.py)

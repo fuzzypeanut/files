@@ -1782,6 +1782,35 @@ def depth():
     dav("MOVE", "pair", headers={"Destination": href(*map(str, range(249)), "pair", folder=True)}, expected=400)
     print("PASS folders are limited to 250 levels, and deeper ones from before are trashed and deleted with their content")
 
+def purge_seed():
+    ready()
+    for where in dict(), dict(org="org-second"):
+        folder = api("POST", "/folders", dict(parent="root", name="Project"), expected=201, **where)["id"]
+        large = upload("large.bin", os.urandom(2 * CHUNK + 5), parent=folder, **where)
+        upload("small.txt", b"small", parent=folder, **where)
+        upload("trashed.txt", b"trashed", **where)
+        trashed = [item["id"] for item in children(**where)[0] if item["name"] == "trashed.txt"]
+        api("POST", "/nodes/trash", dict(ids=trashed), **where)
+        if not where:  # The directory of org-second shows only one account; run.sh adds that grant.
+            api("POST", "/shares", dict(granteeId=other, role="viewer"), params=dict(id=folder))
+        api("PUT", "/favorite", params=dict(id=large["id"]), **where)
+        api("GET", "/content/chunk", params=dict(id=large["id"], seq=0), **where)
+        api("POST", "/archives", dict(id=folder), expected=201, **where)
+        begun = api("POST", "/uploads", dict(parent="root", name="begun.bin", size=2 * CHUNK), expected=201, **where)
+        part = os.urandom(CHUNK)
+        api("PUT", "/upload", raw=part, params=dict(id=begun["id"], offset=0, sha256=sha(part)), **where)
+    assert len(blobs()) == len(blobs("org-second")) == 5, (len(blobs()), len(blobs("org-second")))
+    print("PASS two organizations have content, versions, shares, trash, an archive and an unfinished upload")
+
+def purge_wait():
+    assert children() == ([], {"id": None, "name": "My files", "path": [], "access": "owner", "shared": False})
+    wait(lambda: not objects(), "removal of the purged organization's content from storage", 120)
+    [folder] = [item for item in children(org="org-second")[0] if item["kind"] == "folder"]
+    [large] = [item for item in children(folder["id"], org="org-second")[0] if item["name"] == "large.bin"]
+    assert len(download(large["id"], org="org-second")) == 2 * CHUNK + 5
+    assert len(blobs("org-second")) == 5
+    print("PASS the service removed all content of the purged organization, and none of the other one")
+
 def pool():
     """More requests at once than Files has connections, while run.sh holds a lock that they need."""
     time.sleep(2)
@@ -1989,7 +2018,7 @@ def slow_line():
     attack([down for _ in range(6)] + [lambda i=i: up(i) for i in range(6)])
     print("PASS transfers over a slow line finish although others wait for their places")
 
-phases = dict(depth=depth, depth_seed=depth_seed, listing=listing, slow_line=slow_line, pool=pool, hostile_names=hostile_names, hostile_chunks=hostile_chunks, hostile_held=hostile_held, hostile_xml=hostile_xml,
+phases = dict(purge_seed=purge_seed, purge_wait=purge_wait, depth=depth, depth_seed=depth_seed, listing=listing, slow_line=slow_line, pool=pool, hostile_names=hostile_names, hostile_chunks=hostile_chunks, hostile_held=hostile_held, hostile_xml=hostile_xml,
               hostile_archives=hostile_archives, hostile_readers=hostile_readers, expired_receipt=expired_receipt, personal_retention=personal_retention, personal_withdrawn=personal_withdrawn, external=external, administration=administration, administration_withdrawn=administration_withdrawn, consolidation=consolidation, mismatched=mismatched, overlap=overlap, unclaimed=unclaimed, kept=kept, rescued=rescued, healed=healed, capabilities=capabilities, capabilities_withdrawn=capabilities_withdrawn, used_bytes=used_bytes, sharing=sharing, groups=groups, groups_withdrawn=groups_withdrawn, revisions=revisions, retention=retention,
               retention_applied=retention_applied, quota_override=quota_override, quota_default=quota_default, archives=archives, ui_seed=ui_seed, ui_verify=ui_verify, prepare=prepare, setup=setup, transfer=transfer, structure=structure, isolation=isolation, quota=quota,
               interrupted=interrupted, resumed=resumed, expiring=expiring, expired=expired, performance=performance,

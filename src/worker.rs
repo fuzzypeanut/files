@@ -48,6 +48,23 @@ async fn run(app: &App, sweep: bool) -> anyhow::Result<()> {
     sqlx::query("DELETE FROM retention_protection WHERE until_at <= now()").execute(&app.db).await?;
     crate::retention::apply_retention(app).await.map_err(|fault| anyhow::anyhow!(fault.1))?;
     // Content of an external destination the operator withdrew (PRD 0048) waits until it is approved again.
+    // At most 2,000 in one pass, so that a large deletion does not take days and the rest of the work is not kept waiting.
+    for _ in 0..40 {
+        if remove_content(app).await? < 50 { break }
+    }
+    if sweep {
+        orphans(app, &app.content).await?;
+        // An external destination's prefix is dedicated to this installation (PRD 0048); an outage there is logged.
+        for (id, external) in &app.external {
+            if let Err(error) = orphans(app, &external.content).await { eprintln!("files reconciliation of external destination {id}: {error}") }
+        }
+    }
+    Ok(())
+}
+
+/// Removes up to 50 marked contents from storage, and each record after its content. Returns how many were removed.
+async fn remove_content(app: &App) -> anyhow::Result<usize> {
+    let mut done = 0;
     let doomed: Vec<(Uuid, String, i32, Option<String>, Option<String>)> = sqlx::query_as("SELECT id, organization, chunks,
             multipart, store FROM blob WHERE state='deleting' AND (store IS NULL OR store = ANY($1))
         ORDER BY store IS NOT NULL, created_at LIMIT 50").bind(app.stores()).fetch_all(&app.db).await?;
@@ -62,16 +79,10 @@ async fn run(app: &App, sweep: bool) -> anyhow::Result<()> {
         removed &= crate::consolidate::remove_chunks(app, store.as_deref(), &organization, blob, chunks).await.is_ok();
         if removed {
             sqlx::query("DELETE FROM blob WHERE id=$1 AND state='deleting'").bind(blob).execute(&app.db).await?;
+            done += 1;
         }
     }
-    if sweep {
-        orphans(app, &app.content).await?;
-        // An external destination's prefix is dedicated to this installation (PRD 0048); an outage there is logged.
-        for (id, external) in &app.external {
-            if let Err(error) = orphans(app, &external.content).await { eprintln!("files reconciliation of external destination {id}: {error}") }
-        }
-    }
-    Ok(())
+    Ok(done)
 }
 
 /// Remove objects older than a day whose blob is unknown to the metadata.
