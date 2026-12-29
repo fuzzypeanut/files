@@ -20,6 +20,7 @@ network="${project}_postgres"
 volume="${project}-storage"
 compose() { docker compose -p "$project" -f "$platform/components/deploy/compose.yaml" -f "$platform/components/deploy/tests/compose.test.yaml" "$@"; }
 as_owner() { compose exec -T postgres sh -ec 'PGPASSWORD="$(cat /fixture/second-migration)" psql -X -Atq -U fp_files_m -d fp_files -v ON_ERROR_STOP=1'; }
+as_admin() { compose exec -T postgres sh -ec 'PGPASSWORD="$(cat /run/fp/admin-password)" psql -X -Atq -U postgres -d fp_files -v ON_ERROR_STOP=1'; }
 as_runtime() { compose exec -T postgres sh -ec 'PGPASSWORD="$(cat /fixture/second-runtime)" psql -X -Atq -U fp_files_r -d "${1:-fp_files}" -v ON_ERROR_STOP=1' sh "$@"; }
 cleanup() {
     docker rm -f "$project-files" "$project-files-second" "$project-authorization" "$project-storage" "$project-host" "$project-identity" >/dev/null 2>&1 || true
@@ -176,6 +177,23 @@ fi
 # Two instances on one database and storage, as while a Pod is replaced.
 if [ "${FP_TEST_SUITE:-api}" = overlap ]; then
     start_files -second
+    run_phase unclaimed
+    # Both instances ask storage for a missing object at once, because the first loses its claim while storage is slow.
+    claimant() { echo "SELECT pid FROM pg_locks WHERE locktype='advisory' AND granted AND database=(SELECT oid FROM pg_database WHERE datname='fp_files') LIMIT 1;" | as_admin; }
+    for number in {0..7}; do
+        docker pause "$project-storage" >/dev/null
+        echo "UPDATE blob SET stale_chunks=true, consolidate_after=NULL FROM node WHERE node.blob=blob.id AND node.name='unclaimed-$number';" | as_owner
+        first='' second=''
+        for _ in {1..100}; do first=$(claimant); if [[ -n $first ]]; then break; fi; sleep 0.1; done
+        if [[ -n $first ]]; then
+            echo "SELECT pg_terminate_backend($first);" | as_admin >/dev/null
+            for _ in {1..100}; do second=$(claimant); if [[ -n $second && $second != "$first" ]]; then break; fi; second=''; sleep 0.1; done
+        fi
+        docker unpause "$project-storage" >/dev/null
+        [[ -n $second ]] || { on_failure; echo "FAIL the second instance did not take over the claim of unclaimed-$number" >&2; exit 1; }
+        sleep 1
+    done
+    run_phase kept
     run_phase overlap
     docker logs "$project-files-second" 2>&1 | grep -v 'already being consolidated' | tail -5
     exit 0

@@ -35,7 +35,8 @@ struct Work { id: Uuid, organization: String, chunks: i32, store: Option<String>
 
 /// Claims a blob for work on its stored content, so that two instances (which overlap, for example, while a Pod is
 /// replaced) do not work on the same one. `None`: another has it. The claim ends with the transaction, also when this
-/// process or its connection does; what may be deleted therefore never depends on the claim alone (see `deleted`).
+/// process or its connection does. What may be removed therefore never depends on the claim alone: content only if its
+/// record is `deleted`, chunks of a live record only while its complete object is in storage.
 pub async fn claim(app: &App, blob: Uuid) -> sqlx::Result<Option<sqlx::Transaction<'static, sqlx::Postgres>>> {
     let mut claim = app.db.begin().await?;
     let claimed: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(hashtextextended('files-blob:' || $1::text, 0))")
@@ -68,15 +69,15 @@ async fn next(app: &App, condition: &str, order: &str) -> anyhow::Result<Option<
 /// One unit of work; `false` when there is nothing to do.
 async fn step(app: &App) -> anyhow::Result<bool> {
     // Chunk objects of blobs that are now complete objects.
-    if let Some((work, _claim)) = next(app, "stale_chunks AND (consolidate_after IS NULL OR consolidate_after < clock_timestamp())",
+    if let Some((work, _claim)) = next(app, "stale_chunks AND state='ready' AND (consolidate_after IS NULL OR consolidate_after < clock_timestamp())",
         "store IS NOT NULL").await?
     {
         // After the restore of an inconsistent backup the chunks can be the only copy: then they are the content again.
+        // They stay whatever the UPDATE finds: if the claim was lost, another instance can have done the same already.
         let content = app.store(work.store.as_deref()).map_err(|fault| anyhow::anyhow!(fault.1))?;
-        if !content.has_object(&work.organization, work.id).await?
-            && sqlx::query("UPDATE blob SET layout='chunks', stale_chunks=false WHERE id=$1 AND state='ready' AND layout='object' AND stale_chunks")
-                .bind(work.id).execute(&app.db).await?.rows_affected() == 1
-        {
+        if !content.has_object(&work.organization, work.id).await? {
+            sqlx::query("UPDATE blob SET layout='chunks', stale_chunks=false WHERE id=$1 AND state='ready' AND layout='object' AND stale_chunks")
+                .bind(work.id).execute(&app.db).await?;
             return Ok(true);
         }
         remove_chunks(app, work.store.as_deref(), &work.organization, work.id, work.chunks).await?;

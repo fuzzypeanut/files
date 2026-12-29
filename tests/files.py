@@ -382,6 +382,26 @@ def overlap():
         assert done(), "not every file was consolidated, or deleted content is left"
     print("PASS two instances consolidate 900 single-chunk files and delete some: every remaining file is complete, and nothing else is left")
 
+def unclaimed():
+    """Files whose record names a complete object while storage holds only the chunk, as after an inconsistent restore."""
+    ready()
+    before = blobs()
+    nodes = {f"unclaimed-{number}": upload(f"unclaimed-{number}", f"unclaimed-{number}".encode())["id"] for number in range(8)}
+    wait(lambda: all(stored(blob) == ["object"] for blob in blobs() - before), "consolidation", 60)
+    # The record is updated right after the chunk is removed.
+    time.sleep(2)
+    for blob in blobs() - before:
+        path = namespace("org-first") / blob
+        (path / "object").rename(path / f"{0:08}")
+    save_state(unclaimed=nodes)
+
+def kept():
+    nodes = load_state()["unclaimed"]
+    time.sleep(3)
+    lost = [name for name, node in nodes.items() if not _reads(name, node)]
+    assert not lost, f"{len(lost)} of {len(nodes)} files lost their only copy: {lost}"
+    print("PASS two instances find the same object missing, one after losing its claim: the chunks, the only copy, stay")
+
 def _reads(name, node):
     try:
         return download(node) == name.encode()
@@ -1603,7 +1623,7 @@ def external():
     wait(lambda: not external_objects(), "removal of the deleted external folder's content", 120)
     print("PASS E-15 deleting an external folder removes its grants and items, and its content leaves the bucket")
 
-phases = dict(expired_receipt=expired_receipt, personal_retention=personal_retention, personal_withdrawn=personal_withdrawn, external=external, administration=administration, administration_withdrawn=administration_withdrawn, consolidation=consolidation, mismatched=mismatched, overlap=overlap, rescued=rescued, healed=healed, capabilities=capabilities, capabilities_withdrawn=capabilities_withdrawn, used_bytes=used_bytes, sharing=sharing, groups=groups, groups_withdrawn=groups_withdrawn, revisions=revisions, retention=retention,
+phases = dict(expired_receipt=expired_receipt, personal_retention=personal_retention, personal_withdrawn=personal_withdrawn, external=external, administration=administration, administration_withdrawn=administration_withdrawn, consolidation=consolidation, mismatched=mismatched, overlap=overlap, unclaimed=unclaimed, kept=kept, rescued=rescued, healed=healed, capabilities=capabilities, capabilities_withdrawn=capabilities_withdrawn, used_bytes=used_bytes, sharing=sharing, groups=groups, groups_withdrawn=groups_withdrawn, revisions=revisions, retention=retention,
               retention_applied=retention_applied, quota_override=quota_override, quota_default=quota_default, archives=archives, ui_seed=ui_seed, ui_verify=ui_verify, prepare=prepare, setup=setup, transfer=transfer, structure=structure, isolation=isolation, quota=quota,
               interrupted=interrupted, resumed=resumed, expiring=expiring, expired=expired, performance=performance,
               outage=outage, recovered=recovered, withdrawn=withdrawn, webdav=webdav, webdav_quota=webdav_quota,

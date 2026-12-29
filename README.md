@@ -110,6 +110,10 @@ The deployment controller delivers them read-only:
 
 Without the first two inputs Files does not start, and an invalid external destination stops it too. Readiness requires both the database and the primary storage bucket; an unreachable external destination affects only its folders. Browsers never receive storage credentials.
 
+## Restoring a backup
+
+After a restore, Files finds content whose record and storage come from different moments, as long as the backup holds its chunks or its complete object. If the backup holds neither, the content cannot be recovered: the file is still listed, but opening it says that storage is temporarily unavailable, and only an earlier backup or a new upload brings it back.
+
 ## Not yet implemented
 
 - Cross-application capabilities (Increment 3; [proposed contracts](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/prds/Done/files-capabilities.md)).
