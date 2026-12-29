@@ -878,6 +878,15 @@ try {
   assert.equal(exported.source.label, 'Exported from Documents')
   pass('a Documents resource was exported, verified against the provider digest and saved into Files with its source label')
 
+  await tab.evaluate(() => fetch('/api/v1/plugins/org.fuzzypeanut.documents/resources', {method: 'POST',
+    headers: {'Content-Type': 'application/json', 'X-FP-Organization': 'org-first'}, body: JSON.stringify({title: 'Discussed'})}))
+  await view('Office')
+  await documents.getByRole('button', {name: 'Save a copy of Discussed as .txt'}).click()
+  await tab.getByRole('alert').getByText('This item has content that a copy cannot keep. In a presentation, replace or delete pictures').waitFor()
+  assert.deepEqual((await filesApi('GET', '/search?q=Discussed')).items, [])
+  await view('My files')
+  pass('a resource that its application cannot export stores nothing and says what the member can do')
+
   assert.deepEqual((await linkNames()).sort(), ['Linked document', 'Linked document (1)', 'Linked document (2)'])
   await tab.getByRole('searchbox').fill('Plan')
   await tab.getByRole('searchbox').press('Enter')
