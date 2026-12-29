@@ -20,12 +20,19 @@ work=$(mktemp -d "${TMPDIR:-/tmp}/fp-files-compat.XXXXXXXX")
 tag="fp-files-compat-$(basename "$work" | cut -d . -f 2 | tr '[:upper:]' '[:lower:]')"
 built=()
 cleanup() {
-    if ((${#built[@]})); then docker image rm "${built[@]}" >/dev/null 2>&1 || true; fi
+    if ((${#built[@]})); then docker image rm --no-prune "${built[@]}" >/dev/null 2>&1 || true; fi
     rm -rf -- "$work" 2>/dev/null || docker run --rm --network none -v "$work:/work" --entrypoint sh "$rust" -c 'rm -rf /work/* /work/.[!.]*' || true
     rm -rf -- "$work" 2>/dev/null || true
 }
 trap cleanup EXIT
 step() { printf '\n== %s\n' "$*"; }
+# Runs one image build without its output. A build that fails shows the last 60 lines.
+build() {
+    docker build "$@" >"$work/build.log" 2>&1 && return
+    echo "FAIL docker build $*. Its last lines:"
+    tail -n 60 "$work/build.log"
+    return 1
+}
 case "$suites" in all|service|browser) ;; *) echo "usage: bash tests/compat.sh [pinned|latest] [all|service|browser]" >&2; exit 2 ;; esac
 
 case "$mode" in
@@ -71,16 +78,16 @@ if [[ "$commit" != "$sdk_pin" ]]; then
     docker run --rm --user "$(id -u):$(id -g)" -e CARGO_HOME=/cargo -v "$work/cargo-home:/cargo" -v "$work/src:/src" -w /src \
         "$rust" cargo update -q -p fuzzypeanut-sdk
 fi
-docker build -q -t "$tag-files" "$work/src" >/dev/null
+build -t "$tag-files" "$work/src"
 built+=("$tag-files")
-docker build -q --build-arg "FP_PLATFORM_COMMIT=$commit" -f "$work/src/Web.Dockerfile" -t "$tag-web" "$work/src" >/dev/null
+build --build-arg "FP_PLATFORM_COMMIT=$commit" -f "$work/src/Web.Dockerfile" -t "$tag-web" "$work/src"
 built+=("$tag-web")
 cid=$(docker create "$tag-web" none)
 docker cp "$cid:/dist/." "$work/dist/"
 docker rm "$cid" >/dev/null
 # A disposable Dockerfile copy bounds the platform build's parallelism without changing its release build.
 awk '{print} /^FROM .* AS .*$/ {print "ENV CARGO_BUILD_JOBS=4"}' "$work/platform/components/authorization/Dockerfile" >"$work/authorization.Dockerfile"
-docker build -q -f "$work/authorization.Dockerfile" -t "$tag-authorization" "$work/platform/components/authorization" >/dev/null
+build -f "$work/authorization.Dockerfile" -t "$tag-authorization" "$work/platform/components/authorization"
 built+=("$tag-authorization")
 echo "PASS built the Files service and module and the platform's Authorization at $commit"
 export FP_PLATFORM_DIR="$work/platform" FP_TEST_FILES_IMAGE="$tag-files" FP_TEST_AUTHORIZATION_IMAGE="$tag-authorization" \
@@ -88,7 +95,7 @@ export FP_PLATFORM_DIR="$work/platform" FP_TEST_FILES_IMAGE="$tag-files" FP_TEST
 
 if [[ "$suites" == all || "$suites" == service ]]; then
     step "Rust unit tests"
-    docker build -q --target test "$work/src" >/dev/null
+    build --target test "$work/src"
     echo "PASS Files unit tests with the SDK at $commit"
 
     step "Signed manifest against the platform's schema and Office contract"
@@ -109,14 +116,14 @@ if [[ "$suites" == all || "$suites" == service ]]; then
     git -C "$work/previous" -c transfer.fsckObjects=true fetch -q --depth 1 https://github.com/fuzzypeanut/files.git "$previous"
     [[ $(git -C "$work/previous" rev-parse FETCH_HEAD) == "$previous" ]]
     git -C "$work/previous" -c advice.detachedHead=false checkout -q FETCH_HEAD
-    docker build -q -t "$tag-previous" "$work/previous" >/dev/null
+    build -t "$tag-previous" "$work/previous"
     built+=("$tag-previous")
     FP_TEST_SUITE=mixed FP_TEST_PREVIOUS_IMAGE="$tag-previous" bash tests/run.sh
 fi
 
 if [[ "$suites" == all || "$suites" == browser ]]; then
     step "Browser suite with the Shell's browser fixture at $commit"
-    docker build -q -t "$tag-browser" -f "$work/platform/components/shell/tests/Dockerfile" "$work/platform/components/shell" >/dev/null
+    build -t "$tag-browser" -f "$work/platform/components/shell/tests/Dockerfile" "$work/platform/components/shell"
     built+=("$tag-browser")
     FP_TEST_SUITE=ui FP_TEST_BROWSER_IMAGE="$tag-browser" bash tests/run.sh
 fi
