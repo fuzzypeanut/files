@@ -1811,6 +1811,18 @@ def purge_wait():
     assert len(blobs("org-second")) == 5
     print("PASS the service removed all content of the purged organization, and none of the other one")
 
+def pool_ready():
+    ready()
+
+def given_up():
+    """More requests than Files has connections wait for a lock that run.sh holds, and their clients go away."""
+    time.sleep(2)
+    links = [begin_raw("GET", "/api/v1/plugins/org.fuzzypeanut.files/nodes?parent=root", other, {}) for _ in range(40)]
+    time.sleep(3)
+    for link in links:
+        link.close()
+    print("PASS 40 requests were given up while their statements waited")
+
 def pool():
     """More requests at once than Files has connections, while run.sh holds a lock that they need."""
     time.sleep(2)
@@ -2018,7 +2030,7 @@ def slow_line():
     attack([down for _ in range(6)] + [lambda i=i: up(i) for i in range(6)])
     print("PASS transfers over a slow line finish although others wait for their places")
 
-phases = dict(purge_seed=purge_seed, purge_wait=purge_wait, depth=depth, depth_seed=depth_seed, listing=listing, slow_line=slow_line, pool=pool, hostile_names=hostile_names, hostile_chunks=hostile_chunks, hostile_held=hostile_held, hostile_xml=hostile_xml,
+phases = dict(pool_ready=pool_ready, given_up=given_up, purge_seed=purge_seed, purge_wait=purge_wait, depth=depth, depth_seed=depth_seed, listing=listing, slow_line=slow_line, pool=pool, hostile_names=hostile_names, hostile_chunks=hostile_chunks, hostile_held=hostile_held, hostile_xml=hostile_xml,
               hostile_archives=hostile_archives, hostile_readers=hostile_readers, expired_receipt=expired_receipt, personal_retention=personal_retention, personal_withdrawn=personal_withdrawn, external=external, administration=administration, administration_withdrawn=administration_withdrawn, consolidation=consolidation, mismatched=mismatched, overlap=overlap, unclaimed=unclaimed, kept=kept, rescued=rescued, healed=healed, capabilities=capabilities, capabilities_withdrawn=capabilities_withdrawn, used_bytes=used_bytes, sharing=sharing, groups=groups, groups_withdrawn=groups_withdrawn, revisions=revisions, retention=retention,
               retention_applied=retention_applied, quota_override=quota_override, quota_default=quota_default, archives=archives, ui_seed=ui_seed, ui_verify=ui_verify, prepare=prepare, setup=setup, transfer=transfer, structure=structure, isolation=isolation, quota=quota,
               interrupted=interrupted, resumed=resumed, expiring=expiring, expired=expired, performance=performance,

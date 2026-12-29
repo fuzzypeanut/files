@@ -534,7 +534,7 @@ pub async fn trash(State(app): State<Arc<App>>, headers: HeaderMap, bytes: Bytes
     let who = actor(&app, &headers).await?;
     let request: Ids = body(&headers, &bytes)?;
     batch(&request.ids)?;
-    let mut tx = app.db.begin().await?;
+    let mut tx = crate::long(&app.db).await?;
     for id in &request.ids { trash_one(&mut tx, &who, *id).await?; }
     tx.commit().await?;
     audit(&app.db, &who, "node.trash", None, &request.ids.len().to_string()).await?;
@@ -565,7 +565,7 @@ pub async fn restore(State(app): State<Arc<App>>, headers: HeaderMap, bytes: Byt
     let who = actor(&app, &headers).await?;
     let request: Ids = body(&headers, &bytes)?;
     batch(&request.ids)?;
-    let mut tx = app.db.begin().await?;
+    let mut tx = crate::long(&app.db).await?;
     let mut restored = Vec::new();
     for id in &request.ids {
         let node = owned(&mut tx, &who, *id).await?;
@@ -609,7 +609,7 @@ pub async fn delete(State(app): State<Arc<App>>, headers: HeaderMap, bytes: Byte
     let who = actor(&app, &headers).await?;
     let request: Ids = body(&headers, &bytes)?;
     batch(&request.ids)?;
-    let mut tx = app.db.begin().await?;
+    let mut tx = crate::long(&app.db).await?;
     for id in &request.ids {
         // An item in an external folder has no trash (PRD 0048): whoever may detach it deletes it permanently.
         if let Ok((node, _)) = access(&mut tx, &who, *id).await && node.external && node.trashed_at.is_none() {
@@ -631,7 +631,7 @@ pub async fn delete(State(app): State<Arc<App>>, headers: HeaderMap, bytes: Byte
 
 pub async fn empty_trash(State(app): State<Arc<App>>, headers: HeaderMap) -> Reply {
     let who = actor(&app, &headers).await?;
-    let mut tx = app.db.begin().await?;
+    let mut tx = crate::long(&app.db).await?;
     let roots: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM node WHERE organization=$1 AND owner=$2 AND id=trash_root ORDER BY id FOR UPDATE")
         .bind(&who.organization).bind(who.id).fetch_all(&mut *tx).await?;
     for id in &roots { purge(&mut tx, &who.organization, who.id, *id).await?; }

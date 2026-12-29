@@ -104,7 +104,7 @@ pub async fn put_policy(State(app): State<Arc<App>>, headers: HeaderMap, Path(le
     if request.to_string() != change.request_id || change.values.is_empty() ||
         !(0..=MAX_REVISION).contains(&change.revision) { return Err(INVALID) }
     let input = serde_json::to_string(&change).map_err(|_| INVALID)?;
-    let mut tx = app.db.begin().await?;
+    let mut tx = crate::long(&app.db).await?;
     sqlx::query("SELECT scope FROM retention_policy WHERE scope='' FOR UPDATE").fetch_one(&mut *tx).await?;
     let prior: Option<(bool, String, bool)> = sqlx::query_as(
         "SELECT request=$4::text::jsonb,response::text,confirmation IS NOT NULL

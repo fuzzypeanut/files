@@ -280,14 +280,9 @@ SQL
     exit 0
 fi
 
-# Many hostile requests at once, within the memory that the package declares (package.py: memoryMiB).
-if [ "${FP_TEST_SUITE:-api}" = hostile ]; then
-    limit=$(sed -n 's/.*"memoryMiB": \([0-9]*\).*/\1/p' package.py)
-    [[ "$(docker inspect "$project-files" --format '{{.HostConfig.Memory}} {{.HostConfig.MemorySwap}}')" == "$((limit * 1048576)) $((limit * 1048576))" ]] \
-        || { echo "FAIL the test container does not have the declared limit of $limit MiB" >&2; exit 1; }
-    # Every connection of the pool (src/main.rs: 16) must still be there: requests that wait for this lock use them all.
-    pool_complete() {
-        as_admin >/dev/null <<'SQL' &
+# Every connection of the pool (src/main.rs: 16) must still be there: requests that wait for this lock use them all.
+pool_complete() {
+    as_admin >/dev/null <<'SQL' &
 DO $$
 DECLARE waiting int;
 BEGIN
@@ -301,10 +296,28 @@ BEGIN
     IF waiting <> 16 THEN RAISE EXCEPTION 'only % of 16 connections are in use', waiting; END IF;
 END $$;
 SQL
-        local lock=$!
-        run_phase pool
-        wait "$lock"
-    }
+    local lock=$!
+    run_phase pool
+    wait "$lock"
+}
+
+# Clients that go away while their statements wait, until PostgreSQL ends the statements (src/main.rs: lock_timeout).
+if [ "${FP_TEST_SUITE:-api}" = connections ]; then
+    run_phase pool_ready
+    echo "BEGIN; LOCK TABLE node IN ACCESS EXCLUSIVE MODE; SELECT pg_sleep(60); COMMIT;" | as_admin >/dev/null &
+    lock=$!
+    run_phase given_up
+    wait "$lock"
+    pool_complete || { echo "FAIL connections are missing from the pool after requests that were given up" >&2; exit 1; }
+    echo 'PASS all connections work at the same time again after requests that were given up'
+    exit 0
+fi
+
+# Many hostile requests at once, within the memory that the package declares (package.py: memoryMiB).
+if [ "${FP_TEST_SUITE:-api}" = hostile ]; then
+    limit=$(sed -n 's/.*"memoryMiB": \([0-9]*\).*/\1/p' package.py)
+    [[ "$(docker inspect "$project-files" --format '{{.HostConfig.Memory}} {{.HostConfig.MemorySwap}}')" == "$((limit * 1048576)) $((limit * 1048576))" ]] \
+        || { echo "FAIL the test container does not have the declared limit of $limit MiB" >&2; exit 1; }
     run_phase slow_line
     for wave in names chunks held xml archives readers; do
         run_phase "hostile_$wave"

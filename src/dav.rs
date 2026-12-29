@@ -511,7 +511,7 @@ async fn put(app: Arc<App>, who: &Actor, path: &[String], headers: &HeaderMap, b
 
 async fn delete(app: &App, who: &Actor, path: &[String]) -> Dav {
     if path.is_empty() { return Err(StatusCode::FORBIDDEN) }
-    let mut tx = app.db.begin().await.map_err(Fault::from)?;
+    let mut tx = crate::long(&app.db).await.map_err(Fault::from)?;
     let entry = resolve(&mut tx, who, path).await?.ok_or(StatusCode::FORBIDDEN)?;
     nodes::trash_one(&mut tx, who, entry.id).await?;
     tx.commit().await.map_err(Fault::from)?;
@@ -537,7 +537,7 @@ async fn relocate(app: &App, who: &Actor, path: &[String], headers: &HeaderMap, 
     if path.is_empty() { return Err(StatusCode::FORBIDDEN) }
     let (name, parent_path) = target.split_last().ok_or(StatusCode::FORBIDDEN)?;
     if path.last() != Some(name) { nodes::valid_name(name)?; }
-    let mut tx = app.db.begin().await.map_err(Fault::from)?;
+    let mut tx = crate::long(&app.db).await.map_err(Fault::from)?;
     let source = resolve(&mut tx, who, path).await?.ok_or(StatusCode::FORBIDDEN)?;
     let parent = container(&mut tx, who, parent_path).await?;
     let existing = child(&mut tx, who, parent, name).await?;
